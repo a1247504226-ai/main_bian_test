@@ -131,6 +131,7 @@ import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.header import Header
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 # Windows 控制台默认 GBK，遇到 ✓ ✗ 等字符会崩。强制 UTF-8 输出。
@@ -384,12 +385,23 @@ def _route_order() -> list[bool]:
     return [True, False] if _ROUTE["prefer"] == "proxy" else [False, True]
 
 
-def send_email(subject: str, body: str, cfg: dict | None = None) -> bool:
-    """发送邮件。失败时按 max_retries 重试，全部失败返回 False（不影响主流程）。"""
+def send_email(subject: str, body: str, cfg: dict | None = None,
+               html: str | None = None) -> bool:
+    """
+    发送邮件。失败时按 max_retries 重试，全部失败返回 False（不影响主流程）。
+
+    给了 html 就发 multipart/alternative：邮件客户端优先渲染 HTML 版
+    （手机上是自适应的表格），纯文本版作为兜底（老客户端 / 纯文本阅读器）。
+    """
     cfg = dict(EMAIL_CONFIG, **(cfg or {}))
     # 允许用环境变量覆盖密码，避免明文硬编码
     pwd = os.environ.get("MACDX_MAIL_PASSWORD") or cfg["password"]
-    msg = MIMEText(body, "plain", "utf-8")
+    if html:
+        msg = MIMEMultipart("alternative")
+        msg.attach(MIMEText(body, "plain", "utf-8"))
+        msg.attach(MIMEText(html, "html", "utf-8"))
+    else:
+        msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = Header(subject, "utf-8")
     msg["From"] = cfg["from"]
     msg["To"] = cfg["to"]
@@ -433,118 +445,358 @@ def _load_state() -> dict:
     return {}
 
 
-def _save_state(key: str, hold: bool, date: str) -> None:
+def _save_state(key: str, hold: bool, date: str, entry: dict | None = None) -> None:
+    """
+    写入状态（原子写：先写 .tmp 再 replace，断电不会写坏 JSON）。
+
+    entry: 持仓信息 dict（entry_price / entry_date / invest / qty）。
+           买入时传入，之后每天读出来算浮动盈亏；
+           卖出时传 None（配合 hold=False），自动清掉旧持仓信息。
+    """
     st = _load_state()
-    st[key] = {"hold": hold, "date": date, "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+    rec = st.get(key, {})
+    rec["hold"] = hold
+    rec["date"] = date
+    rec["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if entry:
+        rec.update(entry)
+    elif not hold:
+        for k in ("entry_price", "entry_date", "invest", "qty"):
+            rec.pop(k, None)
+    st[key] = rec
     try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATE_FILE)
     except Exception as e:
         print(f"  [警告] 状态文件写入失败：{e}")
 
 
-def notify_if_changed(symbol: str, interval: str, sg: dict,
-                      capital: float = 1000.0, frac: float = 1.0,
-                      src: str = "api", stale: float = 0.0,
-                      total_capital: float | None = None,
-                      n_symbols: int = 1) -> None:
-    """信号状态发生变化才发邮件。首次运行只记录不发，避免误报。"""
+# ══════════════════════════ 邮件渲染 ══════════════════════════
+# 每封信同时给两个版本：
+#   · HTML   —— 主版本。数据全部用自适应表格（width:100%，不写死像素），
+#               手机上不会错位；字号 ≥13px，不需要左右滑动。
+#   · 纯文本 —— 兜底。老客户端、纯文本阅读器、被剥离 HTML 的转发场景。
+# 颜色遵循国内习惯：涨 / 盈利 = 红，跌 / 亏损 = 绿。
+_C_RED = "#c62828"
+_C_GREEN = "#2e7d32"
+_C_SLATE = "#37474f"
+
+
+def _esc(s) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def _dwidth(s: str) -> int:
+    """字符串显示宽度（CJK 算 2 格），用于纯文本版对齐。"""
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in str(s))
+
+
+def _ljust(s: str, width: int) -> str:
+    return str(s) + " " * max(0, width - _dwidth(s))
+
+
+def build_mail_text(title: str, subtitle: str, head: str, rows: list,
+                    note: str, ind_rows: list, warn: str, footer: str) -> str:
+    """纯文本兜底版。rows=(标签, 数值, 备注[, 颜色])，颜色在这里忽略。"""
+    body = [head, ""]
+    for r in rows:
+        label, value = r[0], r[1]
+        sub = r[2] if len(r) > 2 else ""
+        line = f"{_ljust(label, 12)}: {value}"
+        if sub:
+            line += f"   （{sub}）"
+        body.append(line)
+    if note:
+        body += ["", note]
+    body += ["", "信号依据"]
+    for r in ind_rows:
+        label, value = r[0], r[1]
+        judge = r[2] if len(r) > 2 else ""
+        line = f"{_ljust(label, 12)}: {_ljust(value, 14)}"
+        if judge:
+            line += f" {judge}"
+        body.append(line)
+    body.append("判定条件：收盘价 > EMA200 且 DIF 快线 > 0")
+    if warn:
+        body += ["", warn.strip()]
+    body += ["", "─" * 34, footer,
+             "本邮件自动生成，仅供研究，不构成投资建议。"]
+    return "\n".join(body)
+
+
+def build_mail_html(title: str, subtitle: str, head: str, rows: list,
+                    note: str, ind_rows: list, warn: str, footer: str,
+                    accent: str = _C_SLATE) -> str:
+    """HTML 版。所有表格 width:100%，手机端自适应。"""
+    FONT = ("-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,"
+            "'PingFang SC','Microsoft YaHei',Arial,sans-serif")
+
+    # ── 行动数据表（两列）──
+    tr = []
+    for i, r in enumerate(rows):
+        label, value = r[0], r[1]
+        sub = r[2] if len(r) > 2 else ""
+        color = r[3] if len(r) > 3 else None
+        bg = "#ffffff" if i % 2 == 0 else "#fafafa"
+        vstyle = f"color:{color};" if color else "color:#1a1a1a;"
+        sub_html = (f'<div style="font-size:12px;color:#8a8a8a;font-weight:400;'
+                    f'margin-top:3px;line-height:1.4">{_esc(sub)}</div>') if sub else ""
+        tr.append(
+            f'<tr style="background:{bg}">'
+            f'<td style="padding:10px;border-bottom:1px solid #ededed;'
+            f'font-size:13px;color:#666;vertical-align:top;white-space:nowrap">'
+            f'{_esc(label)}</td>'
+            f'<td style="padding:10px;border-bottom:1px solid #ededed;'
+            f'font-size:16px;font-weight:700;text-align:right;vertical-align:top;'
+            f'{vstyle}">{value}{sub_html}</td></tr>')
+    act_table = ('<table width="100%" cellpadding="0" cellspacing="0" '
+                 'style="border-collapse:collapse;width:100%">'
+                 + "".join(tr) + '</table>')
+
+    # ── 信号依据表（三列：指标 / 数值 / 判定）──
+    itr = ['<tr style="background:#f5f6f8">'
+           '<td style="padding:7px 10px;font-size:12px;color:#888">指标</td>'
+           '<td style="padding:7px 10px;font-size:12px;color:#888;'
+           'text-align:right">数值</td>'
+           '<td style="padding:7px 10px;font-size:12px;color:#888;'
+           'text-align:right">判定</td></tr>']
+    for i, r in enumerate(ind_rows):
+        label, value = r[0], r[1]
+        judge = r[2] if len(r) > 2 else ""
+        jcolor = r[3] if len(r) > 3 else ""
+        bg = "#ffffff" if i % 2 == 0 else "#fafafa"
+        jstyle = f"color:{jcolor};font-weight:700;" if jcolor else "color:#bbb;"
+        itr.append(
+            f'<tr style="background:{bg}">'
+            f'<td style="padding:8px 10px;border-top:1px solid #ededed;'
+            f'font-size:13px;color:#555;white-space:nowrap">{_esc(label)}</td>'
+            f'<td style="padding:8px 10px;border-top:1px solid #ededed;'
+            f'font-size:14px;color:#1a1a1a;text-align:right;'
+            f'font-variant-numeric:tabular-nums">{_esc(value)}</td>'
+            f'<td style="padding:8px 10px;border-top:1px solid #ededed;'
+            f'font-size:12px;text-align:right;{jstyle}">{_esc(judge)}</td></tr>')
+    ind_table = ('<table width="100%" cellpadding="0" cellspacing="0" '
+                 'style="border-collapse:collapse;width:100%;'
+                 'border:1px solid #ededed;border-radius:6px">'
+                 + "".join(itr) + '</table>')
+
+    note_html = (f'<div style="font-size:13px;color:#555;line-height:1.6;'
+                 f'margin-top:10px">{_esc(note)}</div>') if note else ""
+    warn_html = (f'<div style="margin:14px 16px 0;padding:10px 12px;'
+                 f'background:#fff8e1;border-left:3px solid #f9a825;'
+                 f'font-size:13px;color:#6d4c00;line-height:1.55">'
+                 f'{_esc(warn.strip())}</div>') if warn else ""
+
+    return f"""<div style="margin:0;padding:14px 10px;background:#f4f5f7">
+<div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:10px;overflow:hidden;font-family:{FONT};color:#1a1a1a">
+
+  <div style="background:{accent};padding:14px 16px">
+    <div style="font-size:17px;font-weight:700;color:#ffffff;line-height:1.3">{_esc(title)}</div>
+    <div style="font-size:12px;color:#ffffff;opacity:.85;margin-top:4px">{_esc(subtitle)}</div>
+  </div>
+
+  <div style="padding:16px 16px 0">
+    <div style="font-size:15px;font-weight:700;color:{accent};margin-bottom:10px">{_esc(head)}</div>
+    {act_table}
+    {note_html}
+  </div>
+
+  <div style="padding:18px 16px 0">
+    <div style="font-size:14px;font-weight:700;color:#333;margin-bottom:9px">信号依据</div>
+    {ind_table}
+    <div style="font-size:12px;color:#8a8a8a;margin-top:8px;line-height:1.5">
+      判定条件：收盘价 &gt; EMA200 且 DIF 快线 &gt; 0
+    </div>
+  </div>
+{warn_html}
+  <div style="padding:14px 16px 16px;margin-top:18px;border-top:1px solid #eee;font-size:11px;color:#9a9a9a;line-height:1.6">
+    {_esc(footer)}<br>
+    本邮件自动生成，仅供研究，不构成投资建议。
+  </div>
+
+</div>
+</div>"""
+
+
+def notify_signal(symbol: str, interval: str, sg: dict,
+                  capital: float = 1000.0, frac: float = 1.0,
+                  src: str = "api", stale: float = 0.0,
+                  total_capital: float | None = None,
+                  n_symbols: int = 1,
+                  daily: bool = True,
+                  fill_price: float | None = None) -> None:
+    """
+    发送信号邮件。有两种：
+
+      · 状态变化时 —— 「买入信号」/「离场信号」，含完整下单指令（立即发）
+      · 状态不变时 —— 「持仓中」/「空仓中」日报，含开仓价与浮动盈亏
+                      （daily=True 时每天都发；daily=False 则静默，退回旧行为）
+
+    fill_price: 实盘成交均价。给了就用它当开仓价（最准）；
+                没给（手动下单）就用「收盘价 × (1+滑点)」当参考开仓价。
+    """
     key = f"{symbol}_{interval}"
     st = _load_state()
-    prev = st.get(key, {}).get("hold")
+    rec = st.get(key, {})
+    prev = rec.get("hold")
     now = bool(sg["should_hold"])
-
-    if prev is None:
-        _save_state(key, now, sg["date"])
-        print(f"  [邮件] 首次运行，已记录 {symbol} 状态为【{'持有' if now else '空仓'}】；"
-              f"下次状态变化时才推送。")
-        return
-
-    if prev == now:
-        _save_state(key, now, sg["date"])
-        print(f"  [邮件] {symbol} 状态未变化（{'持有' if now else '空仓'}），不推送。")
-        return
-
-    # ── 状态变化，构造邮件 ──
-    action = "买入" if now else "卖出"
     p = PARAMS
+    base = symbol.replace("USDT", "")
+
     fill = sg["close"] * (1 + p["slip"])
     invest = capital * frac
     qty = invest * (1 - p["fee"]) / fill if fill > 0 else 0.0
 
-    # 资金分配说明：区分「总资金」和「本标的分配额」，避免用户误以为
-    # 每个标的都要投一整套本金（5 个标的各 1000U = 5000U，远超账户余额）
-    if total_capital and n_symbols > 1:
-        alloc = (f"  资金分配：总资金 {total_capital:,.0f} U ÷ {n_symbols} 个标的 "
-                 f"= 本标的 {capital:,.0f} U\n")
-    else:
-        alloc = ""
+    first_run = prev is None
+    changed = (not first_run) and (prev != now)
 
+    # ── 首次运行：只记录，不发交易信号（否则一上来就误报一笔「买入」）──
+    if first_run:
+        entry = None
+        if now:
+            ep = fill_price if fill_price else fill
+            entry = {"entry_price": ep, "entry_date": sg["date"],
+                     "invest": invest, "qty": qty}
+        _save_state(key, now, sg["date"], entry)
+        print(f"  [邮件] 首次运行，已记录 {symbol} 状态为【{'持有' if now else '空仓'}】；"
+              f"下次起每天推送。")
+        return
+
+    # ── 状态未变 且 关闭了每日推送：静默 ──
+    if not changed and not daily:
+        _save_state(key, now, sg["date"])
+        print(f"  [邮件] {symbol} 状态未变化（{'持有' if now else '空仓'}），不推送。")
+        return
+
+    cash_note = "满仓" if frac >= 1.0 else f"留 {(1-frac)*100:.0f}% 现金"
+    cur = sg["close"]
+
+    # ══════════ 开仓价判定 ══════════
+    # 优先级：① 实盘成交均价（最准）② 状态文件里记录的 ③ 本次刚入场 → 推荐价
+    #         ④ 都没有（日报上线前就已持仓）→ 不编造，标「未记录」
+    have_entry = False
+    ep, ep_src = None, ""
     if now:
-        cash_note = "满仓" if frac >= 1.0 else f"留 {(1-frac)*100:.0f}% 现金"
-        subject = f"[MACD-X] {symbol} 现货买入信号 · {sg['date'][:10]}"
-        detail = (f"★ 建议动作：买入（市价单）\n"
-                  f"{alloc}"
-                  f"  本标的分配：{capital:,.0f} U\n"
-                  f"  建议投入：{invest:,.0f} U（{frac*100:.0f}% 仓位，{cash_note}）\n"
-                  f"  成交价参考：{fill:,.2f}（含 {p['slip']*100:.3f}% 滑点）\n"
-                  f"  买入数量：约 {qty:.6f} {symbol.replace('USDT','')}\n"
-                  f"  手续费：约 {invest*p['fee']:.2f} U")
-    else:
-        subject = f"[MACD-X] {symbol} 离场信号 · {sg['date'][:10]}"
-        detail = (f"★ 建议动作：卖出（市价单）\n"
-                  f"  卖出：全部持仓\n"
-                  f"  成交价参考：{sg['close']*(1-p['slip']):,.2f}（含滑点）\n"
-                  f"  卖出后持有 USDT 等待下一次信号")
+        if fill_price:
+            ep, ep_src, have_entry = float(fill_price), "实盘成交均价", True
+        elif rec.get("entry_price"):
+            ep, ep_src, have_entry = float(rec["entry_price"]), "开仓当日记录", True
+        elif changed:
+            ep, ep_src, have_entry = fill, "推荐开仓价", True
 
-    mark = lambda b: "在均线上方 ✓" if b else "在均线下方 ✗"
+    # ══════════ 主题 + 结构化数据 ══════════
+    # rows     = 行动数据 (标签, 数值, 备注, 颜色)
+    # ind_rows = 信号依据 (指标, 数值, 判定文字, 判定颜色)
+    note = ""
+    if changed and now:
+        subject = f"[MACD-X 现货] {symbol} 买入信号 · {sg['date'][:10]}"
+        title, accent, action = f"{symbol} · 买入信号", _C_RED, "买入"
+        if fill_price:
+            head = "★ 已买入成交（市价单）"
+            rows = [("实际开仓价", f"{ep:,.4f}", "实盘成交均价")]
+        else:
+            head = "★ 立即买入（市价单）"
+            rows = [("推荐开仓价", f"{fill:,.4f}",
+                     f"收盘 {cur:,.2f} ×(1+{p['slip']*100:.3f}% 滑点)")]
+        rows.append(("买入数量", f"{qty:.6f} {base}", ""))
+        rows.append(("投入金额", f"{invest:,.0f} U",
+                     f"{cash_note} · 无杠杆 · 手续费约 {invest*p['fee']:.2f} U"))
+        if total_capital and n_symbols > 1:
+            rows.append(("资金分配",
+                         f"总资金 {total_capital:,.0f} U ÷ {n_symbols} 标的",
+                         f"本标的 {capital:,.0f} U"))
+        note = "下单后不设止盈止损、不挂条件单、不加杠杆，等离场信号。"
+
+    elif changed and not now:
+        subject = f"[MACD-X 现货] {symbol} 离场信号 · {sg['date'][:10]}"
+        title, accent, action = f"{symbol} · 离场信号", _C_GREEN, "卖出"
+        head = "★ 立即卖出（市价单，全部持仓）"
+        rows = [("推荐成交价", f"{cur*(1-p['slip']):,.4f}",
+                 f"收盘 {cur:,.2f} ×(1-{p['slip']*100:.3f}% 滑点)"),
+                ("卖出数量", "全部持仓", "换回 USDT")]
+        note = "不要反手做空（本策略只做多现货），等下一次买入信号。"
+
+    elif now:
+        subject = f"[MACD-X 现货] {symbol} 持仓中 · {sg['date'][:10]}"
+        title, accent, action = f"{symbol} · 持仓中", _C_SLATE, "持仓"
+        head = "★ 继续持有，无需操作"
+        if have_entry:
+            inv = rec.get("invest") or invest
+            q = rec.get("qty") or qty
+            ed = rec.get("entry_date") or sg["date"]
+            pnl_pct = (cur / ep - 1) * 100
+            pnl_u = inv * (cur / ep - 1)
+            pnl_color = _C_RED if pnl_pct >= 0 else _C_GREEN
+            try:
+                held = max(0, (datetime.strptime(sg["date"][:10], "%Y-%m-%d")
+                               - datetime.strptime(ed[:10], "%Y-%m-%d")).days)
+            except Exception:
+                held = 0
+            rows = [("开仓价", f"{ep:,.4f}", ep_src),
+                    ("当前价", f"{cur:,.4f}", ""),
+                    ("浮动盈亏", f"{pnl_pct:+.2f}%",
+                     f"{pnl_u:+,.2f} U / 投入 {inv:,.0f} U", pnl_color),
+                    ("持有", f"{held} 天", f"约 {q:.6f} {base}")]
+            note = "等离场信号，中途不干预。"
+        else:
+            gap_ep = (cur / sg["ema_trend"] - 1) * 100 if sg["ema_trend"] else 0.0
+            rows = [("开仓价", "未记录", "日报上线前已持仓，不编造"),
+                    ("当前价", f"{cur:,.4f}", ""),
+                    ("距 EMA200", f"{gap_ep:+.2f}%", "")]
+            note = (f'想显示盈亏 → 在 signal_state.json 的 {key} 里补一行 '
+                    f'"entry_price": 你的实际买入均价')
+
+    else:
+        subject = f"[MACD-X 现货] {symbol} 空仓中 · {sg['date'][:10]}"
+        title, accent, action = f"{symbol} · 空仓中", _C_SLATE, "空仓"
+        head = "★ 继续空仓，无需操作"
+        gap = (cur / sg["ema_trend"] - 1) * 100 if sg["ema_trend"] else 0.0
+        rows = [("当前价", f"{cur:,.4f}", ""),
+                ("距 EMA200", f"{gap:+.2f}%", "")]
+        note = "重新入场条件：收盘价站上 EMA200 且 DIF 快线 > 0。"
+
+    # ── 信号依据（三种线全列，用户曾因只看柱子而误判）──
+    ema_ok = bool(sg["price_above_ema"])
+    dif_ok = bool(sg["macd_above_zero"])
+    ind_rows = [
+        ("收盘价", f"{cur:,.4f}", "", ""),
+        ("EMA200", f"{sg['ema_trend']:,.4f}",
+         "✓ 站上" if ema_ok else "✗ 跌破", _C_RED if ema_ok else _C_GREEN),
+        ("DIF 快线", f"{sg['macd']:+,.4f}",
+         "✓ > 0" if dif_ok else "✗ < 0", _C_RED if dif_ok else _C_GREEN),
+        ("DEA 慢线", f"{sg['dea']:+,.4f}", "", ""),
+        ("MACD 柱", f"{sg['hist']*2:+,.4f}", "", ""),
+    ]
+
     warn = ""
     if stale > 2:
-        warn = (f"\n⚠ 注意：本次数据来自本地缓存（联网失败），最后一根 K 线"
-                f"距今 {stale:.1f} 天，信号可能不是最新的，请人工核对后再下单。\n")
+        warn = (f"⚠ 数据来自本地缓存（联网失败），最后一根 K 线距今 "
+                f"{stale:.1f} 天，信号可能不是最新，请人工核对后再下单。")
 
-    body = f"""MACD-X 策略信号提醒
-{'='*44}
+    footer = f"{symbol} · {interval} · 信号日 {sg['date'][:10]} · 推送 {now_cn()}"
+    subtitle = f"信号日 {sg['date'][:10]} · 推送 {now_cn()}"
 
-标的：{symbol}   周期：{interval}
-信号日期：{sg['date']}（日线收盘 UTC 00:00 / 北京时间 08:00）
-状态变化：{'空仓 → 持有' if now else '持有 → 空仓'}
-推送时间：{now_cn()}（北京时间）
-数据来源：{src}
-{warn}
-── 行情数据 ──
-收盘价    : {sg['close']:,.4f}
-EMA(200)  : {sg['ema_trend']:,.4f}   {mark(sg['price_above_ema'])}
-ATR(14)   : {sg['atr']:,.4f}
-
-── MACD 三条线（对照币安图表看）──
-DIF 快线  : {sg['macd']:+.4f}   {'在零轴上方 ✓' if sg['macd_above_zero'] else '在零轴下方 ✗'}
-              ↑ 策略判定用的就是这一条（要求 > 0）
-DEA 慢线  : {sg['dea']:+.4f}
-MACD 柱   : {sg['hist']*2:+.4f}   ← 币安图表上最显眼的那根柱子就是这个（显示值 ×2）
-              = 2 × (DIF - DEA) = 2 × ({sg['macd']:+.4f} - {sg['dea']:+.4f})
-
-  ⚠ 常见误会：DIF 和「柱」的符号经常相反，两个都是对的。
-     柱为正 = 动能在加速；DIF 为正 = 中期动能方向向上。
-     柱翻脸比 DIF 频繁约 2.5 倍，所以策略用 DIF 而不用柱做过滤。
-
-{detail}
-
-── 操作提示 ──
-1. 请在收盘后尽快下单（策略按「次日开盘价成交」回测）
-2. 不要设止盈、不要设止损、不要挂条件单
-3. 本策略无杠杆（现货），不要上杠杆
-4. 胜率约 37%，连续亏损 3~4 笔属正常，请按规则执行
-
-── 下次提醒 ──
-本邮件只在信号状态变化时发送，状态不变不会打扰。
-{'='*44}
-本邮件由 macdx_strategy.py 自动生成，仅供研究，不构成投资建议。
-"""
-    ok = send_email(subject, body)
+    body = build_mail_text(title, subtitle, head, rows, note, ind_rows,
+                           warn, footer)
+    html = build_mail_html(title, subtitle, head, rows, note, ind_rows,
+                           warn, footer, accent)
+    ok = send_email(subject, body, html=html)
     if ok:
         print(f"  [邮件] 已发送【{action}】提醒到 {EMAIL_CONFIG['to']}")
-        _save_state(key, now, sg["date"])
+        # 持仓时把开仓价等写回状态文件，之后每天读出来算浮动盈亏；
+        # 空仓时传 None（hold=False）会自动清掉旧持仓信息。
+        if now and have_entry:
+            _save_state(key, now, sg["date"],
+                        {"entry_price": ep,
+                         "entry_date": rec.get("entry_date") or sg["date"],
+                         "invest": rec.get("invest") or invest,
+                         "qty": rec.get("qty") or qty})
+        else:
+            # 空仓，或持仓但开仓价未知（老仓位）→ 只更新状态，不动 entry_*
+            _save_state(key, now, sg["date"])
     else:
         print(f"  [邮件] 发送失败，状态未更新（下次运行会重试推送）")
 
@@ -1105,6 +1357,8 @@ def main():
     ap.add_argument("--trend-ema", type=int, default=None, help="覆盖趋势均线周期")
     ap.add_argument("--confirm", type=int, default=None, help="覆盖离场确认根数")
     ap.add_argument("--no-mail", action="store_true", help="本次不发送邮件")
+    ap.add_argument("--no-daily", action="store_true",
+                    help="关闭每日推送：只在方向变化时发信（默认每天都发一条）")
     ap.add_argument("--include-today", action="store_true",
                     help="把尚未收盘的最新一根 K 线也算进信号（默认剔除，避免盘中误报）")
     ap.add_argument("--no-proxy", action="store_true", help="本次不走代理（强制直连）")
@@ -1161,12 +1415,12 @@ def main():
         RETRY["per_page"] = max(1, args.retries)
 
     if args.signal:
-        print(f"\n[MACD-X] {now_cn()}（北京时间）  代理: "
+        print(f"\n[MACD-X 现货] {now_cn()}（北京时间）  代理: "
               f"{'开 ' + PROXY['http'] if PROXY['enabled'] else '关'}   "
               f"重试: {RETRY['per_page']} 次/页")
 
     if args.test_mail:
-        ok = send_email("[MACD-X] 邮件推送测试",
+        ok = send_email("[MACD-X 现货] 邮件推送测试",
                         "如果你收到这封邮件，说明 MACD-X 的邮件推送配置正常。\n"
                         f"发件：{EMAIL_CONFIG['from']}\n"
                         f"收件：{EMAIL_CONFIG['to']}\n"
@@ -1230,18 +1484,27 @@ def main():
             print(f"  MACD 柱        : {sg['hist']*2:+.4f}   ← 币安图表那根柱子（显示值 ×2）")
             print(f"  ATR(14)        : ${sg['atr']:,.4f}")
             print(f"  →  策略动作     : 【{sg['action']}】")
-            if not args.no_mail:
-                notify_if_changed(sym, args.interval, sg,
-                                  capital=per_cap, frac=args.frac,
-                                  src=src, stale=stale,
-                                  total_capital=args.total_capital,
-                                  n_symbols=len(symbols))
-            # 实盘下单：每天都跑（幂等），默认演练
+            # 实盘下单：每天都跑（幂等），默认演练。
+            # 【顺序很重要】先下单拿到真实成交均价，再发邮件，
+            #   这样邮件里的「开仓价（下单价）」就是交易所的实际成交价，而不是估算值。
+            fill_price = None
             if TRADE_CONFIG["enabled"]:
                 if stale > 2:
                     print("  [交易] 数据来自本地缓存且已滞后，为安全起见本次不下单。")
                 else:
-                    trade_if_needed(sym, sg, per_cap, args.frac)
+                    rep = trade_if_needed(sym, sg, per_cap, args.frac)
+                    if rep:
+                        # 只有真的成交（BUY/SELL）才采信它的均价
+                        if rep.get("action") in ("BUY", "SELL") and rep.get("avg_price"):
+                            fill_price = float(rep["avg_price"])
+            if not args.no_mail:
+                notify_signal(sym, args.interval, sg,
+                              capital=per_cap, frac=args.frac,
+                              src=src, stale=stale,
+                              total_capital=args.total_capital,
+                              n_symbols=len(symbols),
+                              daily=not args.no_daily,
+                              fill_price=fill_price)
         else:
             print_result(sym, bars, p)
 

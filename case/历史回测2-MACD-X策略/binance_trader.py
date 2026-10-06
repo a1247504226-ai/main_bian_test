@@ -377,6 +377,7 @@ def execute_signal(client: BinanceSpot, symbol: str, should_hold: bool,
             rep["action"] = "BUY"
             rep["qty"] = qty
             rep["spend"] = spend
+            rep["avg_price"] = px          # 真实成交后会用实际均价覆盖
             rep["detail"] = (f"买入 {fmt_num(qty)} {base}（约 {spend:.2f} USDT @ {px:,.4f}）")
 
             if live:
@@ -384,6 +385,16 @@ def execute_signal(client: BinanceSpot, symbol: str, should_hold: bool,
                 rep["order"] = {k: r.get(k) for k in
                                 ("orderId", "clientOrderId", "status",
                                  "executedQty", "cummulativeQuoteQty", "transactTime")}
+                # 用真实成交量/成交额反算均价（最准的下单价）
+                try:
+                    eq = float(r.get("executedQty") or 0)
+                    cq = float(r.get("cummulativeQuoteQty") or 0)
+                    if eq > 0 and cq > 0:
+                        rep["avg_price"] = cq / eq
+                        rep["qty"] = eq
+                        rep["spend"] = cq
+                except (TypeError, ValueError):
+                    pass
             else:
                 rep["detail"] = "[演练] " + rep["detail"]
 
@@ -397,6 +408,7 @@ def execute_signal(client: BinanceSpot, symbol: str, should_hold: bool,
 
             rep["action"] = "SELL"
             rep["qty"] = qty
+            rep["avg_price"] = px          # 真实成交后会用实际均价覆盖
             rep["detail"] = (f"卖出 {fmt_num(qty)} {base}（约 {qty*px:.2f} USDT @ {px:,.4f}）")
 
             if live:
@@ -404,6 +416,13 @@ def execute_signal(client: BinanceSpot, symbol: str, should_hold: bool,
                 rep["order"] = {k: r.get(k) for k in
                                 ("orderId", "clientOrderId", "status",
                                  "executedQty", "cummulativeQuoteQty", "transactTime")}
+                try:
+                    eq = float(r.get("executedQty") or 0)
+                    cq = float(r.get("cummulativeQuoteQty") or 0)
+                    if eq > 0 and cq > 0:
+                        rep["avg_price"] = cq / eq
+                except (TypeError, ValueError):
+                    pass
             else:
                 rep["detail"] = "[演练] " + rep["detail"]
         else:

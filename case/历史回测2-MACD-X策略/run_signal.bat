@@ -7,6 +7,11 @@ REM  Binance daily candles close at UTC 00:00 = 08:00 Beijing, so 08:01 picks up
 REM  the just-closed daily bar, and 1 minute is enough for the API to update.
 REM
 REM  Logging: ONE FILE PER MONTH -> logs\macdx_YYYYMM.log
+REM  Email:   DAILY=1 (default) sends one report per symbol EVERY day, whether or
+REM           not the direction changed. The report always shows the current
+REM           direction, the entry price (the actual fill price when trading is
+REM           on) and the floating PnL. A direction flip still sends a distinct
+REM           BUY / EXIT alert with the full order instruction.
 REM  Every run appends to the same monthly file, so nothing is ever replaced.
 REM  On the 1st of a new month the name changes automatically
 REM  (e.g. macdx_202609.log -> macdx_202610.log) and a fresh file is created.
@@ -54,6 +59,14 @@ REM which is what the backtest assumes. Anything less dilutes returns and
 REM does NOT improve risk-adjusted return (verified: Calmar 0.93 -> 0.89).
 set FRAC=1.0
 
+REM ==== DAILY EMAIL SWITCH ====
+REM   DAILY=1 -> send an email EVERY day (recommended). Direction unchanged
+REM              still gets a report showing current state + entry price + PnL.
+REM   DAILY=0 -> only email when the direction actually flips (old behaviour).
+set DAILY=1
+set DAILYARGS=
+if "%DAILY%"=="0" set DAILYARGS=--no-daily
+
 REM ==== TRADING SWITCH ====
 REM   TRADE=0  -> signals + email only, NEVER touches your account  (DEFAULT)
 REM   TRADE=1  -> dry run: logs what it WOULD order, places nothing
@@ -99,7 +112,7 @@ if errorlevel 1 set LOGMONTH=unknown
 set LOG=logs\macdx_%LOGMONTH%.log
 
 REM ==== Run. Python writes the log itself (UTF-8 with BOM); no redirection here. ====
-"%PY%" macdx_strategy.py --symbols %SYMBOLS% --signal --total-capital %TOTALCAPITAL% --frac %FRAC% --max-order %MAXORDER% %TRADEPROXY% %TRADEARGS% --log-file "%LOG%"
+"%PY%" macdx_strategy.py --symbols %SYMBOLS% --signal --total-capital %TOTALCAPITAL% --frac %FRAC% --max-order %MAXORDER% %TRADEPROXY% %DAILYARGS% %TRADEARGS% --log-file "%LOG%"
 set RC=%ERRORLEVEL%
 
 exit /b %RC%
