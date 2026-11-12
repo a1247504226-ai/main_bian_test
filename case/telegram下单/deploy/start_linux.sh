@@ -50,6 +50,7 @@ if [ -z "$CHOICE" ]; then
     echo "  [3] 回放历史消息         离线验证解析和下单逻辑"
     echo "  [4] 检查配置             看环境/密钥/余额"
     echo "  [5] 主网 + 真实下单      真实资金，谨慎"
+    echo "  [6] 拉 TG 历史消息       直接从频道拉，验证解析"
     echo
     read -r -p "请输入序号 [1]: " CHOICE
     CHOICE="${CHOICE:-1}"
@@ -72,6 +73,10 @@ case "$CHOICE" in
      read -r -p "输入 YES 继续: " C
      [ "$C" = "YES" ] || { echo "已取消"; exit 0; }
      $PY trader.py --mainnet --live ;;
+  6)
+     read -r -p "拉多少条历史消息 [50]: " N
+     N="${N:-50}"
+     $PY trader.py --fetch "$N" ;;
   *) echo "无效选择"; exit 1 ;;
 esac
 
