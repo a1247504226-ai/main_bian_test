@@ -29,6 +29,28 @@ LOG_PATH = os.path.join(L.HERE, "trade.log")
 LOCK_PATH = os.path.join(L.HERE, ".order.lock")
 
 
+def cfg_bool(v, default=False, name="配置"):
+    """严格解析布尔配置。
+
+    [坑50] `bool("false")` 是 True —— 配置写成字符串 "false" 时，
+    `not enabled` 检查会通过仍照常下单；`allow_mainnet="false"` 更会误连主网。
+    只认真 bool / 0,1 / true,false,yes,no,on,off；无法识别的直接报错，不猜。
+    """
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off", ""):
+            return False
+    raise ValueError(f"{name} 布尔值无法识别：{v!r}（JSON 里请写 true/false，不要加引号）")
+
+
 class OrderLock:
     """跨进程下单互斥锁（Windows / Linux 通用，纯标准库）。
 
@@ -106,15 +128,20 @@ def build_client(cfg, allow_disabled=False):
     status 命令传 allow_disabled=True。
     """
     e = cfg.get("exchange") or {}
-    if not e.get("enabled") and not allow_disabled:
+    enabled = cfg_bool(e.get("enabled"), default=False, name="exchange.enabled")
+    if not enabled and not allow_disabled:
         sys.exit("[拒绝] config.json 里 exchange.enabled = false，下单已禁用"
                  "（查看持仓可用 trade.py status）")
     if not e.get("api_key") or not e.get("api_secret"):
         sys.exit("[拒绝] exchange.api_key / api_secret 未配置")
+
+    testnet = cfg_bool(e.get("testnet"), default=True, name="exchange.testnet")
+    allow_mainnet = cfg_bool(e.get("allow_mainnet"), default=False,
+                             name="exchange.allow_mainnet")
     ex = BinanceFutures(
         e["api_key"], e["api_secret"],
-        testnet=bool(e.get("testnet", True)),
-        allow_mainnet=bool(e.get("allow_mainnet", False)),
+        testnet=testnet,
+        allow_mainnet=allow_mainnet,
         log_file=LOG_PATH,
     )
     ex.min_interval = float(e.get("min_interval_sec", 1.0))
@@ -236,6 +263,12 @@ def cmd_sync(ex, e, cfg):
 
 def cmd_open(ex, e, cfg, direction, notional, lev):
     symbol = cfg.get("symbol", "BTCUSDT")
+    # 本机先拦非法数值：notional=0 这类会被 `or 150` 吞掉的 bug 已修，
+    # 但万一传入 0/负数，必须在连交易所之前就拒绝，绝不向下传递。
+    if not (notional and notional > 0):
+        sys.exit(f"[拒绝] 开仓名义必须大于 0，收到 {notional}")
+    if not (lev and lev > 0):
+        sys.exit(f"[拒绝] 杠杆倍数必须大于 0，收到 {lev}")
     pos = ex.position(symbol)
     if pos["side"] != "flat":
         sys.exit(f"[拒绝] 已有持仓 {_fmt_pos(pos)}，请先 close 或 sync")
@@ -291,18 +324,38 @@ def main():
             sys.exit("[拒绝] STOP.flag 存在（本机已停用）。要开仓请先删除 live/STOP.flag")
 
         ex, e = build_client(cfg, allow_disabled=(args.cmd == "status"))
+
+        # [坑51] 主网下单必须在日志和控制台都高亮告警。
+        # status 已有「⚠ 主网」字样，但 sync/open/close 的下单日志与测试网
+        # 长得一模一样——容易在「反正是测试网」的心态下放松警惕而误操作。
+        if not ex.testnet:
+            banner = ("[主网警告] ⚠⚠⚠ 当前连接【主网 fapi.binance.com】，"
+                      "本命令将动用真实资金！⚠⚠⚠")
+            print(banner, flush=True)
+            log(banner)
+            log("[主网警告] 请再次确认：symbol、名义、杠杆、方向都正确；"
+                "测试请用 test_order.py（只连测试网）")
+
         if args.cmd == "status":
             cmd_status(ex, e, cfg)
         elif args.cmd == "sync":
             cmd_sync(ex, e, cfg)
         elif args.cmd == "open":
-            cmd_open(ex, e, cfg, args.direction,
-                     args.notional or float(e.get("notional_usdt", 150)),
-                     args.lev or float(e.get("leverage", 2.0)))
+            # [坑49] 不能用 `x or default`：用户传 0 会被静默换成默认值，
+            # 本该被拒绝的单会按默认名义下出去。
+            top_lev = float(cfg.get("leverage", 2.0))
+            notional = (args.notional if args.notional is not None
+                        else float(e.get("notional_usdt", 150)))
+            lev = (args.lev if args.lev is not None
+                   else float(e.get("leverage", top_lev)))
+            cmd_open(ex, e, cfg, args.direction, notional, lev)
         elif args.cmd == "close":
             cmd_close(ex, e, cfg)
     except RuntimeError as err:               # 锁未获取 / 其他并发保护
         log(f"[跳过] {err}")
+        rc = 2
+    except ValueError as err:                 # 配置值非法（如布尔写成字符串）
+        log(f"[配置错误] {err}")
         rc = 2
     except BinanceError as err:
         log(f"[错误] {err}")

@@ -66,6 +66,7 @@ _ENDPOINT_WEIGHT = {
     ("POST", "/fapi/v1/leverage"): 1,
     ("POST", "/fapi/v1/marginType"): 1,
     ("GET", "/fapi/v1/userTrades"): 5,
+    ("GET", "/fapi/v1/income"): 5,
     ("GET", "/fapi/v1/positionSide/dual"): 30,
 }
 
@@ -150,9 +151,11 @@ class BinanceFutures:
         self._cache_ttl = 1.5
         self._bal_cache = None                # (时间戳, dict)
         self._pos_cache = None                # (时间戳, list)
-        # 杠杆/保证金模式只需按币种设一次，避免每笔开仓都发两个请求
-        self._lev_set = set()                 # {(symbol, leverage)}
-        self._mt_set = set()                  # {symbol}
+        # 杠杆/保证金模式：带 TTL 的缓存（省权重，又能感知外部改动）
+        # 永久跳过会让另一台机器/手动改的杠杆或逐仓模式永远不被发现 → 风控全错。
+        self._config_cache_ttl = 300          # 5 分钟复核一次（每币每 5 分钟多 2 权重，可接受）
+        self._lev_set = {}                    # {(symbol, leverage): 上次设置时间戳}
+        self._mt_set = {}                     # {(symbol, isolated): 上次设置时间戳}
         # 持仓模式：None=未探测，False=单向(One-way)，True=双向(Hedge)
         # 单向模式下报单不能带 positionSide（会 -4061），双向模式下必须带且不能用 reduceOnly
         self._dual_side: Optional[bool] = None
@@ -195,6 +198,8 @@ class BinanceFutures:
             sym = (params or {}).get("symbol", "")
             px = self._off_positions.get(sym, {}).get("mark", 1.0)
             return {"symbol": sym, "markPrice": str(px)}
+        if path == "/fapi/v1/income":
+            return []   # 离线回放没有已实现盈亏流水
         if path == "/fapi/v1/order":
             qty = float((params or {}).get("quantity", 0) or 0)
             sym = (params or {}).get("symbol", "")
@@ -613,6 +618,36 @@ class BinanceFutures:
         self._bal_cache = (now, out)
         return dict(out)
 
+    def get_realized_pnl(self, symbol: str, since_ms: int,
+                         limit: int = 20) -> float:
+        """某币自 since_ms 起的净盈亏（已实现盈亏 + 手续费 + 资金费）。
+
+        用途：仓位被交易所止盈/止损单平掉时（不在 Executor.close 路径里），
+        把盈亏补记进风控，否则连亏/日亏熔断在这条主要离场路径上完全失效。
+        必须把 COMMISSION（手续费）和 FUNDING_FEE（资金费）一起算进来 ——
+        只算 REALIZED_PNL 会低估亏损，导致熔断该触发时不触发。
+        币安 income 接口的 incomeType 不支持传多个，所以不传该参数、拉全量后本地过滤。
+        查不到返回 0.0，由调用方决定是否记为一笔。
+        """
+        params = {"symbol": symbol.upper(), "startTime": int(since_ms),
+                  "limit": min(1000, max(1, limit))}
+        try:
+            rows = self._request("GET", "/fapi/v1/income", params)
+        except Exception:
+            return 0.0
+        PNL_TYPES = ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE")
+        total = 0.0
+        for r in rows or []:
+            if r.get("incomeType") not in PNL_TYPES:
+                continue
+            if symbol and r.get("symbol", "").upper() != symbol.upper():
+                continue
+            try:
+                total += float(r.get("income", 0))
+            except (ValueError, TypeError):
+                continue
+        return total
+
     def get_positions(self, symbol: Optional[str] = None,
                       fresh: bool = False) -> List[Dict[str, Any]]:
         """持仓。带 1.5 秒缓存；下单/撤单后由 _invalidate() 立即失效"""
@@ -647,15 +682,15 @@ class BinanceFutures:
             return [r for r in rows if r["symbol"] == up]
         return [dict(r) for r in rows]
 
-    def get_position_mode(self) -> bool:
-        """账户是双向持仓(hedge)还是单向(one-way)。结果缓存，只查一次
+    def get_position_mode(self, force: bool = False) -> bool:
+        """账户是双向持仓(hedge)还是单向(one-way)。结果缓存，force 时强制重查
 
         这个区别很关键：
           单向：报单**不能**带 positionSide（带了报 -4061），平仓用 reduceOnly
           双向：报单**必须**带 positionSide，且不能同时用 reduceOnly
         搞错了 → 开仓成功但止盈止损全部挂不上（裸仓）
         """
-        if self._dual_side is None:
+        if self._dual_side is None or force:
             try:
                 d = self._request("GET", "/fapi/v1/positionSide/dual")
                 self._dual_side = bool(d.get("dualSidePosition"))
@@ -667,19 +702,40 @@ class BinanceFutures:
         return self._dual_side
 
     def set_leverage(self, symbol: str, leverage: int):
-        """同一币种同一杠杆只需设一次，之后直接跳过（省 1 权重/笔）"""
+        """设置杠杆。同一币种同一杠杆短时间内跳过（省权重），带 TTL 复核。
+
+        - 吞掉 -4046（"已设为该值"）：与 set_margin_type 对称。
+          币安端杠杆可能已被手动/另一台机器设成同值，第一次下发会被 -4046 拒，
+          以前当异常抛出 → executor 放弃开仓 → 明明杠杆正确却丢单。
+        - 缓存带 TTL：永久跳过会让外部改动（手动、双机共用账户、币安风控重置）
+          永远不被感知，程序以为 3x 实际可能是 5x，风控全算错。
+        """
         key = (symbol.upper(), int(leverage))
-        if key in self._lev_set:
+        now = time.time()
+        cached = self._lev_set.get(key)
+        if cached is not None and now - cached < self._config_cache_ttl:
             return {"msg": "cached"}
-        r = self._request("POST", "/fapi/v1/leverage",
-                          {"symbol": symbol.upper(), "leverage": leverage})
-        self._lev_set.add(key)
+        try:
+            r = self._request("POST", "/fapi/v1/leverage",
+                              {"symbol": symbol.upper(), "leverage": leverage})
+        except BinanceError as e:
+            if e.code == -4046:   # No need to change leverage
+                self._lev_set[key] = now
+                return {"msg": "leverage unchanged"}
+            raise
+        self._lev_set[key] = now
         return r
 
     def set_margin_type(self, symbol: str, isolated: bool = True):
-        """设置逐仓/全仓。已是该模式时币安返回 -4046，忽略即可"""
+        """设置逐仓/全仓。带 TTL 缓存；已是该模式时币安返回 -4046，忽略。
+
+        逐仓是风控根基（单仓爆仓不牵连其它仓），所以缓存不能永久：
+        另一台机器或手动把模式改成全仓后，必须在 TTL 内重新下发纠正。
+        """
         key = (symbol.upper(), bool(isolated))
-        if key in self._mt_set:
+        now = time.time()
+        cached = self._mt_set.get(key)
+        if cached is not None and now - cached < self._config_cache_ttl:
             return {"msg": "cached"}
         try:
             r = self._request("POST", "/fapi/v1/marginType", {
@@ -688,10 +744,10 @@ class BinanceFutures:
             })
         except BinanceError as e:
             if e.code == -4046:  # No need to change margin type
-                self._mt_set.add(key)
+                self._mt_set[key] = now
                 return {"msg": "margin type unchanged"}
             raise
-        self._mt_set.add(key)
+        self._mt_set[key] = now
         return r
 
     # ------------------------------------------------------------------
@@ -752,9 +808,11 @@ class BinanceFutures:
             self._invalidate()          # 持仓变了，余额/持仓缓存立即失效
             return r
         except BinanceError as e:
-            # 账户在运行中被切换了持仓模式 → 参数对不上，翻一下模式重试一次
+            # -4061：持仓模式参数对不上（可能被外部切换）。
+            # 以前直接取反并永久缓存，若 -4061 是别的原因（参数错）会把正确模式翻错。
+            # 改为强制重查交易所真实模式，按真实值重试。
             if e.code == -4061:
-                self._dual_side = not hedge
+                self._dual_side = self.get_position_mode(force=True)
                 if self._dual_side:
                     params.pop("reduceOnly", None)
                     ps = position_side or ("LONG" if side.upper() == "BUY" else "SHORT")
@@ -770,11 +828,32 @@ class BinanceFutures:
                 return r
             if e.code == -4116:
                 log.warning("订单 %s 已存在（幂等命中），查询实际状态", client_order_id)
+                # 幂等命中说明这笔订单状态已变（第一次提交过），缓存的持仓/余额
+                # 可能是提交前的旧快照，必须失效，否则风控在 1.5 秒窗口内看到陈旧持仓。
+                self._invalidate()
                 try:
                     return self.get_order(symbol, client_order_id)
                 except Exception as e2:
-                    log.error("查询已有订单失败: %s", e2)
-            raise
+                    # 市价单成交后已不在 open orders，origClientOrderId 常查不到。
+                    # -4116 明确表示「这个 clientOrderId 提交过」，第一次很可能已成交。
+                    # 此时绝不能简单 raise：上层会当开仓失败、不挂保护 → 裸仓。
+                    # 改查持仓：若本方向有仓，说明第一次成功了，合成成交结果返回，
+                    # 让上层照常挂保护单、写 pending。
+                    log.warning("按订单号查询失败(%s)，改查持仓确认是否已成交", e2)
+                    try:
+                        want_long = side.upper() == "BUY"
+                        for p in self.get_positions(symbol, fresh=True):
+                            amt = abs(float(p.get("amount", 0)))
+                            is_long = float(p.get("amount", 0)) > 0
+                            if amt > 0 and (is_long == want_long or reduce_only):
+                                return {
+                                    "orderId": -1, "executedQty": amt,
+                                    "avgPrice": float(p.get("entry", 0)) or 1,
+                                    "status": "FILLED", "idempotent_recovered": True,
+                                }
+                    except Exception as e3:
+                        log.error("幂等核对持仓也失败: %s", e3)
+                raise
 
     def get_order(self, symbol: str, client_order_id: str) -> Dict[str, Any]:
         """按 clientOrderId 查订单，用于幂等重试后确认实际状态。
@@ -847,9 +926,9 @@ class BinanceFutures:
             self._invalidate()
             return _norm(r)
         except BinanceError as e:
-            # 模式判断错了：币安说方向不匹配 → 翻一下模式重试一次
+            # -4061：强制重查真实持仓模式再重试（不盲目取反，避免翻错）
             if e.code == -4061:
-                self._dual_side = not hedge
+                self._dual_side = self.get_position_mode(force=True)
                 if self._dual_side:
                     params["positionSide"] = position_side.upper()
                 else:

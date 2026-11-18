@@ -52,8 +52,14 @@ class Config:
     max_consecutive_losses: int = 3
     min_order_notional: float = 5.0
     allowed_symbols: Optional[List[str]] = None
-    # 信号文本含这些词就跳过不开仓（这些票需要人工补仓/轻仓判断，自动化跟不了）
+    # 信号文本含这些词就跳过不开仓（这些票需要人工补仓判断，自动化跟不了）
+    # 注意：轻仓不再跳过，改用 light_* 小仓位尝试（见下）
     skip_keywords: Optional[List[str]] = None
+    # 轻仓信号：不跳过，用小仓位尝试。命中 light_keywords 时用
+    # light_leverage 杠杆 + light_margin_pct 保证金，其余（止盈止损/入场位）照常
+    light_keywords: Optional[List[str]] = None
+    light_margin_pct: float = 0.10        # 轻仓保证金=权益的10%
+    light_leverage: int = 3               # 轻仓杠杆，默认 3x（和常规一样，只仓位小）
     # 挂单（限价）信号是否跳过。频道发「挂单多 分批进场：3.13-3.08」时，
     # 市价开仓会开在当前价、偏离区间，默认跳过
     skip_limit_orders: bool = True
@@ -103,6 +109,16 @@ class Config:
     @property
     def active_api_secret(self) -> str:
         return self.api_secret if self.testnet else self.mainnet_api_secret
+
+    @property
+    def has_active_keys(self) -> bool:
+        """当前环境的 key + secret 是否都配齐（缺一不可）。
+
+        主网首单前必须用它校验：只配 key 漏了 secret，能连上币安但签名必失败
+        （-1022），到真下单才发现就晚了。
+        """
+        return bool((self.api_key and self.api_secret) if self.testnet
+                    else (self.mainnet_api_key and self.mainnet_api_secret))
 
     @property
     def base_url(self) -> str:
@@ -231,10 +247,10 @@ def load_config(path: str = "config.yaml") -> Config:
             f"max_consecutive_losses({cfg.max_consecutive_losses}) 太小，"
             f"至少设 2（3x 下每笔止损亏 {single_loss_pct*100:.1f}% 权益）")
 
-    # 环境自检：切到主网必须配主网 key，否则一路报 -2015 很难排查
-    if not cfg.testnet and not cfg.mainnet_api_key:
+    # 环境自检：切到主网必须 key+secret 都配齐，否则一路报 -2015/-1022 很难排查
+    if not cfg.testnet and not cfg.has_active_keys:
         import logging
         logging.getLogger(__name__).warning(
-            "当前是主网模式，但没配置 BINANCE_MAINNET_API_KEY，下单会失败")
+            "当前是主网模式，但主网 key/secret 没配齐，下单会失败（-2015/-1022）")
 
     return cfg

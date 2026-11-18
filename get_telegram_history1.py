@@ -1,3 +1,6 @@
+## 频道 ID
+#CHANNEL_ID = -1001976446916
+
 import asyncio
 from datetime import timezone, timedelta
 
@@ -22,11 +25,11 @@ PROXY_PORT = 7897
 # 频道 ID
 CHANNEL_ID = -1001976446916
 
-# 获取最近 1000 条
+# 获取最近 10000 条
 MESSAGE_LIMIT = 10000
 
 # 输出文件
-OUTPUT_FILE = "telegram_history_10000.txt"
+OUTPUT_FILE = "telegram_history1_10000.txt"
 
 
 # ============================================================
@@ -58,14 +61,15 @@ client = TelegramClient(
 # UTC -> 上海时间
 # ============================================================
 
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
 def to_shanghai(dt):
 
     if not dt:
         return ""
 
-    shanghai_tz = timezone(timedelta(hours=8))
-
-    return dt.astimezone(shanghai_tz).strftime(
+    return dt.astimezone(SHANGHAI_TZ).strftime(
         "%Y-%m-%d %H:%M:%S"
     )
 
@@ -92,7 +96,39 @@ async def get_history():
     print(f"数量：{MESSAGE_LIMIT}")
     print()
 
-    count = 0
+    # --------------------------------------------------------
+    # 第一步：按默认顺序（最新 -> 最旧）抓最近 MESSAGE_LIMIT 条
+    # 只保留 id / 时间 / 正文，避免把整个 Message 对象留在内存
+    # --------------------------------------------------------
+
+    records = []
+
+    async for message in client.iter_messages(
+        entity,
+        limit=MESSAGE_LIMIT
+    ):
+
+        text = (message.message or "").strip()
+
+        if not text:
+            continue
+
+        records.append(
+            (message.id, message.date, text)
+        )
+
+        if len(records) % 100 == 0:
+            print(f"已抓取：{len(records)} 条")
+
+    # --------------------------------------------------------
+    # 第二步：翻转为 旧 -> 新
+    # --------------------------------------------------------
+
+    records.reverse()
+
+    # --------------------------------------------------------
+    # 第三步：写入，每行前面带时间戳
+    # --------------------------------------------------------
 
     with open(
         OUTPUT_FILE,
@@ -100,33 +136,17 @@ async def get_history():
         encoding="utf-8"
     ) as f:
 
-        async for message in client.iter_messages(
-            entity,
-            limit=MESSAGE_LIMIT
-        ):
+        for message_id, date, text in records:
 
-            text = message.message or ""
-
-#             f.write("=" * 70 + "\n")
-
- #            f.write(
- #                f"Message ID: {message.id}\n"
- #            )
-
- #            f.write(
- #                f"Time: {to_shanghai(message.date)}\n"
- #            )
+            stamp = to_shanghai(date)
 
             f.write("=" * 70 + "\n")
 
-            f.write(text)
+            for line in text.splitlines():
 
-            f.write("\n\n")
+                f.write(f"[{stamp}] {line}\n")
 
-            count += 1
-
-            if count % 100 == 0:
-                print(f"已保存：{count} 条")
+            f.write("\n")
 
     print()
     print("=" * 70)
@@ -134,7 +154,7 @@ async def get_history():
     print("=" * 70)
 
     print(f"频道：{channel_name}")
-    print(f"实际保存：{count} 条")
+    print(f"实际保存：{len(records)} 条")
     print(f"文件：{OUTPUT_FILE}")
 
 

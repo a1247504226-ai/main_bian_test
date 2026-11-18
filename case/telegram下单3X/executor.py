@@ -117,9 +117,21 @@ class PendingStore:
         if os.path.exists(self.path):
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
-                    self._data = json.load(f)
+                    data = json.load(f)
+                # 文件合法 JSON 但类型错（[]/null/值非 dict）会让 stale()/all()
+                # 抛 AttributeError，housekeeping 每轮在首行中断 → 全部管理失效。
+                # 这里校验类型，非法就当空并备份原文件，避免静默停摆。
+                if not isinstance(data, dict) or any(
+                        not isinstance(v, dict) for v in data.values()):
+                    raise ValueError(f"pending 结构非法（{type(data).__name__}）")
+                self._data = data
             except Exception as e:
-                log.warning("读取 pending 状态失败: %s", e)
+                log.warning("读取 pending 状态失败: %s，按空状态启动", e)
+                try:
+                    os.replace(self.path, self.path + ".corrupt")
+                except Exception:
+                    pass
+                self._data = {}
 
     def _save(self):
         d = os.path.dirname(self.path)
@@ -146,6 +158,26 @@ class PendingStore:
 
     def all(self) -> Dict[str, Dict[str, Any]]:
         return dict(self._data)
+
+    def on_disk(self, symbol: str) -> bool:
+        """从磁盘权威确认这个 symbol 的 pending 是否还在。
+
+        多进程场景：常驻进程内存里有 A，但用户用 CLI 手动 close 平了 A，
+        CLI 会删磁盘 pending，常驻进程内存不知道。巡检发现仓位消失时，
+        必须先用这个方法确认磁盘上是否还在，否则会对同一笔平仓重复记账
+        （CLI 记一次 + 巡检 income 补记一次 → 连亏翻倍、熔断误触发）。
+        """
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                disk = json.load(f)
+            return symbol.upper() in disk
+        except Exception:
+            # 读不到磁盘时退回内存状态（不因为读失败就跳过补记）
+            return symbol.upper() in self._data
+
+    def sync_from_disk(self):
+        """把磁盘状态同步进内存（别的进程改过 state 时调用）"""
+        self._load()
 
     def provisional(self) -> Dict[str, Dict[str, Any]]:
         """还在等真实止盈止损的（只有兜底保护）"""
@@ -447,6 +479,20 @@ class Executor:
                 return OrderResult(False, sym, direction,
                                    error=f"下单数量取整后为 0（预算名义 {notional:.2f}U，"
                                          f"价格 {mark:.6g}，低于该交易对最小下单量）")
+
+            # 名义价值低于该交易对 minNotional → 币安 -1013 拒单。
+            # exchangeInfo 里已解析出 minNotional（部分币是 20/100U，不是默认 5U），
+            # 这里提前拦掉并说明阈值，避免用户只看到「下单失败」摸不着头脑。
+            try:
+                min_notional = float(self.c.get_filters(sym).get("minNotional") or 0)
+            except Exception:
+                min_notional = 0.0
+            if min_notional > 0 and est_notional < min_notional:
+                return OrderResult(
+                    False, sym, direction,
+                    error=f"{sym} 名义 {est_notional:.2f}U 低于币安最小 "
+                          f"{min_notional:.2f}U（数量 {qty}，价格 {mark:.6g}），"
+                          f"需加大保证金或换币种")
 
             # 取整会让实际名义偏离目标：高价币（BTC）stepSize 粗，偏差可能很大。
             # 权益越小偏差越大，必须提示，否则以为开了 150% 实际只有 80%
@@ -1011,7 +1057,14 @@ class Executor:
                     self.c.cancel_all(sym)
                 except Exception:
                     pass
-                self.pending.remove(sym)
+                # 无持仓可能是「交易所止盈/止损单刚平掉」，此时离场信号比巡检先到。
+                # 以前直接删 pending → 这笔盈亏永远不会被巡检用 income 补记 →
+                # 连亏/日亏熔断漏触发。保留 pending 交给巡检补记后清理。
+                had = self.pending.get(sym) is not None
+                if had:
+                    log.info("%s 离场时已无持仓，保留 pending 交巡检补记盈亏", sym)
+                else:
+                    self.pending.remove(sym)
                 return OrderResult(False, sym, "", error="无持仓")
             if len(positions) > 1:
                 return OrderResult(
@@ -1121,9 +1174,11 @@ class Executor:
             return OrderResult(True, sym, p["side"].lower(), abs(p["amount"]), p["mark"])
 
         except Exception as e:
-            # 平仓抛异常时仓位可能还在，必须邮件告警，不能只记日志
-            self._critical(f"❌ 平仓失败 {sym}: {e}\n   仓位可能仍在，请手动检查",
-                           key=f"close_{sym}")
+            # 平仓抛异常时仓位可能还在，必须邮件告警，不能只记日志。
+            # key 用 close_exc_ 与「平仓后查询失败 close_verify_」「剩余仓位 close_left_」
+            # 区分：以前三处共用 close_{sym}，60 秒限流会把更严重的异常吞掉。
+            self._critical(f"❌ 平仓异常 {sym}: {e}\n   仓位可能仍在，请手动检查",
+                           key=f"close_exc_{sym}")
             return OrderResult(False, sym, "", error=str(e))
 
     # ------------------------------------------------------------------

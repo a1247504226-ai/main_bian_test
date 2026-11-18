@@ -52,12 +52,19 @@ CLOSE_KEYS = (
 # 明确表示「这条别跟」的词，直接忽略，避免把讨论性内容当信号
 SKIP_KEYS = ("不要跟", "别跟", "勿跟", "不要追", "仅供参考", "已经过了", "已错过")
 
-SYMBOL_RE = re.compile(r"#([A-Z0-9]{2,15})")
+# 允许 1 字符币种（#H / #B 这种真实存在），否则会漏掉后跨句抓到别的币
+# （实测：#H 现价多 … #DRIFT 现价多 → 旧版抓成 DRIFT 并把 H 的止损挂上去）
+SYMBOL_RE = re.compile(r"#([A-Z0-9]{1,15})")
 # 止盈：0.425-0.41-0.3925  /  止盈: 74500-73000  /  止盈：70000 71000 72000
 # 只允许行内空格（\t 和普通空格），不能用 \s —— \s 会跨行把下一行止损价吃进来
 TP_RE = re.compile(r"止盈\s*[：:]\s*([\d.,\- \t]+)")
 SL_RE = re.compile(r"止损\s*[：:]\s*([\d.,]+)")
-COMP_RE = re.compile(r"补仓\s*[：:]\s*([\d.,]+)")
+# 入场参考价：频道写法多样（补仓/进场/入场/入场位），用户明确说常规消息是
+# 「方向 + 止盈止损 + 入场位」。以前只认「补仓」，历史里「进场」出现 221 次
+# 全部丢失 entry → 方向校验(sl<entry<tp)和取现价失败的 fallback 都没了基准价。
+# 注意：挂单信号的「分批进场：3.13-3.08」是区间，但挂单已被 skip_limit_orders
+# 跳过，这里取首价不影响。
+COMP_RE = re.compile(r"(?:补仓|进场|入场位|入场)\s*[：:]\s*([\d.,]+)")
 # 纯数字列表，如 "0.425-0.41-0.3925"
 NUM_LIST_RE = re.compile(r"^\s*([\d.,]+(?:\s*-\s*[\d.,]+)+)\s*$")
 
@@ -137,7 +144,12 @@ def extract_symbol_near_direction(text: str) -> str:
               if m.group(1).upper() not in ("USDT", "TP1", "TP2", "TP3", "SL", "VIP")]
         if ms:
             return ms[-1].group(1).upper()
-        m = SYMBOL_RE.search(text[p:])
+        # 方向词前面没币时，才往后找「紧邻」的币（如「现价空 #BTCUSDT」）。
+        # 必须限制在同一行且紧跟方向词：否则多币种消息会跨句抓到下一个币，
+        # 把 A 的止盈止损挂到 B 上（实测 #H 现价多 … #DRIFT 现价多 抓错成 DRIFT）。
+        tail = text[p + len(key):]
+        tail_line = tail.split("\n", 1)[0][:24]   # 只看同一行、紧跟的一小段
+        m = SYMBOL_RE.search(tail_line)
         if m and m.group(1).upper() not in ("USDT", "TP1", "TP2", "TP3", "SL", "VIP"):
             return m.group(1).upper()
     return ""
@@ -205,7 +217,11 @@ def parse(text: str) -> ParsedEvent:
 
     # ---------- 1. 开仓信号：必须有 symbol + 方向 ----------
     # 含「离场/止损了」的不当开仓信号（频道有时会写「现价多 已离场」）
-    if symbol and direction and not any(k in t for k in CLOSE_KEYS):
+    # 关键：必须先排掉战绩/广告/VIP 群消息。这些消息形如
+    # 「傲冠VIP内部群今日获利第5单 #BIRB 现价空单 +109% 🚀 恭喜收米」，
+    # 同样带 symbol + 方向词，旧版会当成新信号真开仓（历史实测 15 条）。
+    # 止盈止损分支早就有 is_noise 判断，这里之前漏了。
+    if symbol and direction and not is_noise(t) and not any(k in t for k in CLOSE_KEYS):
         norm = normalize_symbol(symbol)
         if not norm:
             # 非 USDT 本位（BTCUSDC/BTCBUSD 之类），不接
@@ -268,6 +284,15 @@ def parse(text: str) -> ParsedEvent:
     # ---------- 4. 平仓通知 ----------
     # 只有「离场 / 平仓 / 止损了」这类明确指令才市价平仓。
     # TP1/TP2 到达只是减仓通知，不平仓 —— 止盈挂的是 TP3，让利润跑完。
+    #
+    # 不能用 is_noise() 整体过滤：NOISE_KEYS 含「离场/减仓」，而真实离场通知
+    # 恰好都带这些词（历史 110 条 CLOSE 里 105 条带 noise 词，全是真离场）。
+    # 但「战绩公开/战绩统计」消息会顺带写「#XXX 多单 成本离场」，被误判成
+    # CLOSE 该币 → 实盘持着这个币就会被误平仓。用战绩标题精确拦截这类回顾消息。
+    PERFORMANCE_KEYS = ("战绩公开", "战绩统计", "盈利战绩", "战绩回顾",
+                        "今日策略", "本周策略", "发车战绩")
+    if any(k in t for k in PERFORMANCE_KEYS):
+        return ParsedEvent(IGNORE, raw=raw, note="战绩回顾消息，非平仓指令")
     if symbol and any(k in t for k in CLOSE_KEYS):
         norm = normalize_symbol(symbol)
         if norm:

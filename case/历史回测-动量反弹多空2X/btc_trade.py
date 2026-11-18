@@ -1578,6 +1578,10 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
     # 止损价被击穿时 _sync_stop 会直接市价平仓；标记一下，让调用方重取快照，
     # 否则落盘的 last_fut_amt 还是平仓前的旧值（--status 会显示「还持有空头」）。
     stop_closed = {"v": False}
+    # 「已对齐」退出时，最后一轮循环开头刚成功读过账户（含真实成本价），
+    # 循环外不必再读一次。以前无条件重读，多出的这 2 个请求正是 2026-11-17
+    # 真跑撞上 418 的地方 —— 仓位开好了，止损却因为多读一次而没挂成。
+    aligned_break = {"v": False}
 
     def _sync_stop(snap):
         """
@@ -1704,6 +1708,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                     return False, rounds, snap
                 save_trade_state(tst)
                 return True, rounds, snap
+            # 第 2 轮及以后才对齐（典型：第 1 轮刚开完仓）：本轮 snap 已是成交后
+            # 的最新状态（含成本价），标记一下让循环外直接复用，不再多读账户。
+            aligned_break["v"] = True
             break
 
         M.log("      待执行 %d 个动作：" % len(acts))
@@ -1779,7 +1786,37 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                                 "→ 请重跑，或到币安手动对齐"],
                              bar_date)
 
-    snap = snapshot(bnc, price)
+    # ⚠ 挂止损必须知道「真实持仓 + 成本价」。若本轮是「已对齐」退出（aligned_break），
+    #   最后一轮循环开头刚成功 snapshot 过，直接复用 —— 省掉 2 个请求，也避开
+    #   2026-11-17 那种「开完仓、多读一次就撞 418、止损没挂成」的裸奔。
+    #   跑满轮数仍有动作时才需要重读；此刻若 API 断了，仍按下面的补丁兜住告警。
+    if not aligned_break["v"]:
+        try:
+            snap = snapshot(bnc, price)
+        except Exception as e:
+            M.log("")
+            M.log("      ✘ 下单后读账户失败：%s" % e)
+            M.log("      ⚠ 仓位可能已开/已平，但止损单尚未挂 → 请立即到币安核对！")
+            if live:
+                send_trade_alert(
+                    cfg, "stop_fail", "下单后读账户失败，止损可能未挂（仓位可能裸奔）",
+                    ["异常：%s" % e,
+                     "已完成 %d 轮对账 / %d 个动作"
+                     % (len(rounds), sum(len(r.get("actions", [])) for r in rounds)),
+                     "→ 请立即登录币安核对持仓与止损单；若空头无止损，手动挂 "
+                     "成本价 × %.2f" % (1 + to_float(cfg["strategy"].get("short_stop")))],
+                    bar_date)
+            log_rows.append([M.fdt(), bar_date, sig_label, "stop_alert", "futures", "-",
+                             "-", "%.2f" % price, "0.00", "-", "FAIL",
+                             "下单后读账户失败，止损可能未挂（详见邮件 / trade_run.log）"])
+            append_trade_log(log_rows)
+            tst["last_run"] = M.fdt()
+            tst["last_bar"] = bar_date
+            tst["last_error"] = "下单后读账户失败，止损可能未挂：%s" % e
+            save_trade_state(tst)
+            # 绝不写 last_live_bar —— 这一根没真正搞定，重跑还会继续补挂止损
+            return False, rounds + [{"round": "stop", "actions": [],
+                                     "notes": ["下单后读账户失败，止损可能未挂（仓位可能裸奔）"]}], snap
     ok_stop = _sync_stop(snap)
     if not ok_stop:
         # 止损单没就位也要在 csv 里留一行 FAIL，否则事后只看成交明细

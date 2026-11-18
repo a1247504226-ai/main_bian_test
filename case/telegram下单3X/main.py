@@ -129,6 +129,18 @@ def cmd_check(cfg: Config, client: BinanceFutures, notifier):
 
 
 def cmd_open(cfg: Config, executor: Executor, args):
+    # 两种口径二选一，不能都填：_calc_size 里 margin_pct 优先于 position_pct。
+    # 以前无条件把 margin_pct 填成 cfg 默认（0.50），导致 --pct 永远被忽略：
+    # 用户按 help 传 --pct 0.3 以为开 30% 名义，实际开 50%×3=150%（5 倍意外大仓）。
+    if args.margin_pct is not None:
+        margin_pct = args.margin_pct
+        position_pct = 0.10   # 未被使用，仅占位
+    elif args.pct is not None:
+        margin_pct = None     # 让 _calc_size 走 position_pct 分支
+        position_pct = args.pct
+    else:
+        margin_pct = cfg.margin_pct
+        position_pct = 0.10
     sig = Signal(
         symbol=args.symbol,
         direction=args.side,
@@ -136,8 +148,8 @@ def cmd_open(cfg: Config, executor: Executor, args):
         tp1=args.tp,
         sl=args.sl,
         leverage=args.leverage if args.leverage is not None else cfg.leverage,
-        margin_pct=args.margin_pct if args.margin_pct is not None else cfg.margin_pct,
-        position_pct=args.pct if args.pct is not None else 0.10,
+        margin_pct=margin_pct,
+        position_pct=position_pct,
         signal_id=args.id or "",
         provisional_sl_pct=(args.provisional_sl if args.provisional_sl is not None
                             else cfg.provisional_sl_pct),
@@ -340,7 +352,7 @@ def main():
 
     if not cfg.testnet:
         print(f"⚠️  主网模式（{cfg.base_url}）：真实资金")
-        if not cfg.mainnet_api_key:
+        if not cfg.has_active_keys:
             print(f"❌ {cfg.missing_key_hint()}")
             sys.exit(1)
 

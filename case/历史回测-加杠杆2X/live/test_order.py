@@ -25,18 +25,27 @@ SYMBOL = "BTCUSDT"
 
 
 def load_credentials():
-    """[坑48] 优先读 config.json 的 exchange 段。
+    """测试网专用 Key —— 绝不读 config.json 的 Key。
 
-    原来把 Key 硬编码在脚本里，用户在 config 换 Key 后，
-    测试脚本仍用旧 Key（报签名错，甚至误连别的账户）。
+    [坑52] 本脚本强制连测试网（见 _run 里 testnet=True）。如果照旧从
+    config 读 Key，那么用户把 config 切成主网配置（换上主网 Key）后，
+    这里就会拿【主网 Key 去连测试网】——签名必然失败，测试完全失效。
+
+    因此测试脚本的 Key 必须与其固定的测试网目标绑定，与 config 解耦。
+    config 里专门放 testnet_api_key / testnet_api_secret 供这里读取；
+    没有则用本脚本内置的测试网 Key 兜底。永远不去读 exchange.api_key
+    （那是主网/实盘下单用的）。
     """
     try:
         with open(os.path.join(HERE, "config.json"), encoding="utf-8") as f:
             e = json.load(f).get("exchange", {})
-        if e.get("api_key") and e.get("api_secret"):
-            return e["api_key"], e["api_secret"]
+        tk = e.get("testnet_api_key") or e.get("testnet_key")
+        ts = e.get("testnet_api_secret") or e.get("testnet_secret")
+        if tk and ts:
+            return tk, ts
     except Exception:                                # noqa: BLE001
         pass
+    # 兜底：内置测试网 Key（与实盘 Key 严格分离）
     return KEY, SEC
 
 
@@ -61,7 +70,9 @@ def _run():
     lev = float(sys.argv[3]) if len(sys.argv) > 3 else 2.0
 
     key, sec = load_credentials()
-    ex = BinanceFutures(key, sec, log_file=LOG_PATH)   # 默认测试网
+    # [坑52] 显式写死 testnet=True：测试脚本无论 config 怎么改都只连测试网，
+    # 绝不可能因为配置误改而连到主网。
+    ex = BinanceFutures(key, sec, testnet=True, log_file=LOG_PATH)
     pre = ex.preflight(SYMBOL, leverage=lev)
     show("1) 下单前体检", pre)
 

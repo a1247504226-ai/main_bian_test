@@ -109,6 +109,7 @@ class Trader:
         self.stats = {"msg": 0, "open": 0, "amend": 0, "trail": 0, "close": 0,
                       "ignore": 0, "skip": 0, "fail": 0}
         self._warned: set = set()   # 已告警过的 symbol，避免重复刷屏
+        self._unmanaged_warned: set = set()  # 有仓无 pending 的告警去重（重启遗留裸仓）
         # 同币种开仓冷却：TG 重连重放、消息重复、编辑再解析都可能重复触发开仓
         self._recent_opens: Dict[str, float] = {}
         self.open_cooldown = 30.0
@@ -192,10 +193,10 @@ class Trader:
             ev = sp.parse(text)
 
             if ev.kind == sp.OPEN:
-                # 先记录最近一条开仓信号（哪怕后面被排除词/风控跳过），
-                # 后面无币种的止盈止损要靠它确认归属
-                self._last_open_sym = ev.symbol
-                self._last_open_ts = self._now()
+                # 归属标记只在「开仓真正成功」时更新（在 _handle_open 里做）。
+                # 不能在这里无条件记：一条被风控拒/保证金不足/排除词跳过的开仓信号
+                # 若也写进来，会把真正仓位的无币种止盈止损顶掉——
+                # 实盘日志实测：A 开仓成功 → B 开仓失败 → A 的止盈止损被判给 B 而跳过。
                 await self._handle_open(ev, from_edit=from_edit)
             elif ev.kind == sp.TPSL:
                 await self._handle_tpsl(ev)
@@ -230,9 +231,14 @@ class Trader:
             self.stats["skip"] += 1
             return
 
-        # 含「轻仓」「补仓」的票跳过：这类信号需要人工判断补仓时机和仓位大小，
-        # 自动化跟不了，硬跟容易在补仓环节失控
-        if self.cfg.skip_keywords:
+        # 轻仓信号优先豁免：含 light_keywords（如「轻仓」）的票不跳过，
+        # 改用小仓位尝试。轻仓消息常同时带「补仓」（预留补仓位），
+        # 所以必须先判轻仓，否则会被 skip_keywords 里的「补仓」误跳。
+        light_words = self.cfg.light_keywords or []
+        is_light = any(k in ev.raw for k in light_words)
+
+        # 含「补仓」等非轻仓排除词的票跳过：需要人工判断补仓时机，自动化跟不了
+        if not is_light and self.cfg.skip_keywords:
             hit = [k for k in self.cfg.skip_keywords if k in ev.raw]
             if hit:
                 log.info("跳过 %s（信号含排除词 %s）：%s",
@@ -299,8 +305,17 @@ class Trader:
                 self.stats["ignore"] += 1
                 return
 
-        log.info("📥 开仓信号 %s %s%s", sym, ev.direction,
-                 "（来自消息编辑）" if from_edit else "")
+        log.info("📥 开仓信号 %s %s%s%s", sym, ev.direction,
+                 "（来自消息编辑）" if from_edit else "",
+                 " 🟡轻仓小仓位" if is_light else "")
+        # 轻仓单：用 light_* 覆盖杠杆/保证金，其余（止盈止损、入场位、tp_all、
+        # 兜底百分比）完全照常。常规单仍用 config 的 leverage/margin_pct。
+        use_lev = self.cfg.light_leverage if is_light else self.cfg.leverage
+        use_margin = self.cfg.light_margin_pct if is_light else self.cfg.margin_pct
+        if is_light:
+            log.info("%s 轻仓模式：%dx 杠杆 / %.0f%% 保证金（常规 %dx / %.0f%%）",
+                     sym, use_lev, use_margin * 100,
+                     self.cfg.leverage, self.cfg.margin_pct * 100)
         sig = Signal(
             symbol=sym,
             direction=ev.direction,
@@ -308,8 +323,8 @@ class Trader:
             tp1=ev.tp,
             sl=ev.sl,
             tp_all=list(ev.tp_all or []),
-            leverage=self.cfg.leverage,
-            margin_pct=self.cfg.margin_pct,
+            leverage=use_lev,
+            margin_pct=use_margin,
             signal_id=f"tg-{int(time.time())}",
             provisional_sl_pct=self.cfg.provisional_sl_pct,
             provisional_tp_pct=self.cfg.provisional_tp_pct,
@@ -319,6 +334,10 @@ class Trader:
         if r.ok:
             self.stats["open"] += 1
             self._recent_opens[sym] = self._now()   # 只有开成功才进冷却
+            # 归属标记只在真正开仓成功时更新：后续无币种的止盈止损靠它确认归属。
+            # 失败/跳过的信号不写，否则会把已有仓位的止盈止损顶掉（实盘 bug）。
+            self._last_open_sym = sym
+            self._last_open_ts = self._now()
         else:
             self.stats["fail"] += 1
             log.error("开仓失败 %s %s: %s", sym, ev.direction, r.error)
@@ -605,32 +624,36 @@ class Trader:
                 if len(_ready) > 3:
                     log.warning("待重试改单 %d 个，本轮只处理 3 个（控制 API 权重）",
                                 len(_ready))
-                for sym, data in _ready[:3]:
-                    if sym not in self.ex.pending.all():
-                        self.buf.drop(sym)
-                        continue
-                    if data.get("retry", 0) > 3:
-                        self.buf.drop(sym)
-                        self.ex._critical(
-                            f"❌ {sym} 止盈止损改单连续失败 3 次，"
-                            f"当前仍是兜底保护，请手动执行 amend",
-                            key=f"amend_retry_{sym}")
-                        continue
-                    log.info("重试 amend %s (第 %d 次)", sym, data.get("retry", 0))
-                    # 必须带 tp_all 和 relaxed：
-                    #  - 不带 tp_all 会丢掉 TP1/TP2 目标价，后续无法移动止损
-                    #  - 不带 relaxed 时「移动止损」会被严格价位校验拒掉
-                    relaxed = bool(data.get("relaxed"))
-                    r = await asyncio.to_thread(
-                        self.ex.amend_protection, sym, data["tp"], data["sl"],
-                        data.get("tp_all") or [], relaxed)
-                    api_calls += 1
-                    if r.ok:
-                        self.buf.drop(sym)
-                        self.stats["amend"] += 1
-                    else:
-                        self.buf.restore(sym, data["tp"], data["sl"],
-                                         data.get("tp_all"), relaxed)
+                # 必须持锁：amend 是「撤旧保护单→挂新保护单」的非原子操作。
+                # 以前巡检不持锁，与 on_message 的 TPSL 改单/TP移损在线程池并发，
+                # 两个 cancel_all→挂单 交错会互相撤掉对方的止损 → 裸仓。
+                async with self._lock:
+                    for sym, data in _ready[:3]:
+                        if sym not in self.ex.pending.all():
+                            self.buf.drop(sym)
+                            continue
+                        if data.get("retry", 0) > 3:
+                            self.buf.drop(sym)
+                            self.ex._critical(
+                                f"❌ {sym} 止盈止损改单连续失败 3 次，"
+                                f"当前仍是兜底保护，请手动执行 amend",
+                                key=f"amend_retry_{sym}")
+                            continue
+                        log.info("重试 amend %s (第 %d 次)", sym, data.get("retry", 0))
+                        # 必须带 tp_all 和 relaxed：
+                        #  - 不带 tp_all 会丢掉 TP1/TP2 目标价，后续无法移动止损
+                        #  - 不带 relaxed 时「移动止损」会被严格价位校验拒掉
+                        relaxed = bool(data.get("relaxed"))
+                        r = await asyncio.to_thread(
+                            self.ex.amend_protection, sym, data["tp"], data["sl"],
+                            data.get("tp_all") or [], relaxed)
+                        api_calls += 1
+                        if r.ok:
+                            self.buf.drop(sym)
+                            self.stats["amend"] += 1
+                        else:
+                            self.buf.restore(sym, data["tp"], data["sl"],
+                                             data.get("tp_all"), relaxed)
 
                 # 已解决的移出告警集合
                 active = set(self.ex.pending.all())
@@ -646,7 +669,25 @@ class Trader:
                     last_pos_check = now
                     api_calls += 1
                     try:
-                        live = {p["symbol"] for p in self.ex.c.get_positions()}
+                        all_pos = self.ex.c.get_positions()
+                        live = {p["symbol"] for p in all_pos}
+                        # 清理已恢复的：仓位进入 pending 或已平掉 → 移出去重集合，
+                        # 这样同一币以后再出现无管理仓时还能告警。
+                        self._unmanaged_warned &= (live - active)
+                        # 反向对账：交易所有仓、pending 却没有（重启/崩溃窗口导致）。
+                        # 这种仓没有任何程序管理，可能连保护单都没有 = 裸仓。
+                        # 不擅自补挂（价位无法可靠推断），但必须告警让人介入。
+                        for p in all_pos:
+                            sym = p["symbol"]
+                            if sym in active or sym in self._unmanaged_warned:
+                                continue
+                            self._unmanaged_warned.add(sym)
+                            self.ex._critical(
+                                f"🚨 {sym} 交易所有持仓但本地无 pending（重启/崩溃遗留）\n"
+                                f"   {p['side']} {abs(p['amount'])} @ {p['entry']}\n"
+                                f"   仓位无程序管理，请手动检查保护单或平仓："
+                                f"python main.py positions",
+                                key=f"unmanaged_{sym}")
                         for sym in list(active):
                             if sym in live:
                                 continue
@@ -660,8 +701,35 @@ class Trader:
                                 age = 999
                             if age < 120:
                                 continue
+                            # 多进程防重复记账：如果磁盘 pending 已被别的进程删掉
+                            # （如用户 CLI 手动 close 平了这仓），说明那笔已经记过账，
+                            # 这里绝不能再用 income 补记，否则连亏翻倍、熔断误触发。
+                            if not self.ex.pending.on_disk(sym):
+                                log.info("%s 的 pending 已被其它进程处理，跳过巡检补记", sym)
+                                self.ex.pending.remove(sym)   # 同步掉内存残留
+                                continue
                             log.info("仓位已了结（开仓 %.0f 秒后查无持仓），清理 pending: %s",
                                      age, sym)
+                            # 关键：交易所止盈/止损单平掉的仓位不走 Executor.close，
+                            # 以前只删 pending 不记盈亏 → 连亏/日亏熔断在这条
+                            # 主要离场路径上完全失效，亏损会持续放大。
+                            # 用币安 income（已实现盈亏+手续费+资金费）补记这笔净盈亏。
+                            try:
+                                created_ms = int(datetime.fromisoformat(
+                                    info["created_at"]).timestamp() * 1000) - 5000
+                            except Exception:
+                                created_ms = int((time.time() - max(age, 0)) * 1000) - 5000
+                            pnl = self.ex.c.get_realized_pnl(sym, created_ms)
+                            bal = self.ex.c.get_balance()
+                            # 只有查到真实流水才记（查不到时记 0 会污染胜率/连亏统计）
+                            if pnl != 0.0:
+                                self.ex.risk.record_trade(pnl, bal["total"])
+                                self.ex._alert(
+                                    f"📊 {sym} 被交易所止盈/止损平掉，已补记盈亏 "
+                                    f"{pnl:+.2f}U（风控熔断统计已更新）")
+                            else:
+                                log.warning("%s 已了结但未查到已实现盈亏流水，"
+                                            "本笔不记入熔断统计", sym)
                             self.ex.pending.remove(sym)
                     except Exception as e:
                         # 连接类错误限流：连不上时不要每轮刷一条
@@ -950,11 +1018,21 @@ def main():
     print(f"  杠杆:   {cfg.leverage}x | 每仓保证金 {cfg.margin_pct*100:.0f}% "
           f"→ 名义 {cfg.margin_pct*cfg.leverage*100:.0f}%")
     print(f"  兜底:   SL {cfg.provisional_sl_pct}% / TP {cfg.provisional_tp_pct}%")
+    # 告警通道状态：主网无人值守时邮件是最后一道防线，必须启动时就可见。
+    # 以前漏配 SMTP 时 _critical 会静默跳过邮件，用户以为有告警其实一封都收不到。
+    mail_ok = bool(cfg.smtp_server and cfg.smtp_user
+                   and cfg.smtp_password and cfg.smtp_to)
+    tg_ok = bool(cfg.tg_token and cfg.tg_chat_id)
+    print(f"  告警:   邮件{'✅已配' if mail_ok else '❌未配置(收不到告警!)'} / "
+          f"TG{'✅已配' if tg_ok else '❌未配置'}")
     print("=" * 64)
 
     if not cfg.testnet:
         print("\n⚠️  主网模式：所有下单都是真实资金，请确认配置无误")
-        if not cfg.mainnet_api_key:
+        if not mail_ok:
+            print("⚠️  警告：告警邮件未配置！裸仓/平仓失败时你不会收到任何邮件，"
+                  "请补配 .env.bot 的 SMTP_*")
+        if not cfg.has_active_keys:
             print(f"❌ {cfg.missing_key_hint()}")
             sys.exit(1)
         if cfg.dry_run:

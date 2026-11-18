@@ -138,8 +138,11 @@ class TgListener:
             os.makedirs(d, exist_ok=True)
         # 只保留最近 5000 条，避免无限增长
         recent = list(self._seen)[-5000:]
-        with open(self._seen_file, "w", encoding="utf-8") as f:
+        # 原子写：崩溃时不会留下半个 json 导致重启后去重记录全丢
+        tmp = self._seen_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(recent, f)
+        os.replace(tmp, self._seen_file)
 
     # ---------------- 主循环 ----------------
     async def run(self, on_message: Callable[[str, int], Awaitable[None]]):
@@ -226,9 +229,9 @@ class TgListener:
             except Exception as e:
                 log.exception("处理消息异常: %s", e)
             finally:
-                # 落盘去重记录：太稀疏的话进程被杀会重复处理旧消息
-                if len(self._seen) % 5 == 0:
-                    self._save_seen()
+                # 每条立即落盘：以前每 5 条才写，进程被杀会重放最多 4 条旧消息，
+                # 重启后冷却又清零 → 可能重复开仓。一天几十条消息，IO 可忽略。
+                self._save_seen()
 
         # 频道经常编辑消息修正止盈止损，不监听的话会一直用错的价位
         @self.client.on(events.MessageEdited(chats=entity))

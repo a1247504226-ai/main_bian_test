@@ -93,6 +93,11 @@ class RiskManager:
     # ---------------- 记录 ----------------
     def record_trade(self, pnl: float, equity_after: float):
         self._ensure_today()
+        # 当日首笔如果是「亏损平仓」（如隔夜仓被止盈止损单平掉），
+        # set_start_equity 还没被调用过、start_equity=0，日亏熔断会被跳过。
+        # 用「平仓后权益 - 本笔盈亏」反推这笔交易前的权益作为当日基线。
+        if self.stats.start_equity <= 0:
+            self.stats.start_equity = max(0.0, equity_after - pnl)
         self.stats.trades += 1
         self.stats.realized_pnl += pnl
         if pnl > 0:
