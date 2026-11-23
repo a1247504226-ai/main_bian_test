@@ -169,6 +169,34 @@ def short_size_factor(lev, expo=1.0):
 # ==============================================================================
 # 0. 工具
 # ==============================================================================
+def strict_bool(v, name="开关", default=False):
+    """
+    严格解析配置里的布尔开关。
+
+    ⚠ 绝不能直接用 bool(v)：bool("false") == True（非空字符串为真）！
+      用户把 enabled 从 true 改成带引号的 "false" 想关闭下单，
+      bool("false") 却当成开启 → 意外真实下单，直接违背「宁愿不下单」。
+    只认：真正的 bool；大小写不敏感的 "true"/"false"（可带空格）；
+    以及 1/0 数字。其它一律返回 default 并记录警告。
+    """
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "yes", "1", "on"):
+            return True
+        if s in ("false", "no", "0", "off", ""):
+            return False
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if v == 1:
+            return True
+        if v == 0:
+            return False
+    log("  ⚠ 配置 %s = %r 不是合法布尔值 → 按 %s 处理（请改成 true/false 不带引号）"
+        % (name, v, default))
+    return default
+
+
 def deep_merge(base, over):
     out = dict(base)
     for k, v in (over or {}).items():
@@ -891,12 +919,16 @@ def execute_plan(pos, cfg, binance, price, live, bar_date=None, sig_label=None):
     （这样「每日检测 --live」和「一键下单.bat」走的是同一段代码，不会出现两套逻辑。）
     """
     b = cfg["binance"]
-    if not (b["enabled"] and live):
+    if not (strict_bool(b.get("enabled"), "binance.enabled", default=False) and live):
         return ["未启用真实下单（需配置 enabled=true 且命令行加 --live）"]
     if not binance.has_keys():
         return ["缺少 API Key，取消下单"]
 
     import btc_trade as T                      # 延迟 import，避免循环依赖
+    # 下单前配置合法性闸：和 btc_trade.main() 同一套检查，防止改错参数静默下错仓
+    _bad = T.config_problems(cfg)
+    if _bad:
+        return ["✘ 配置不合法，取消下单（怕下错仓）："] + ["   · " + x for x in _bad]
     if bar_date is None:
         bar_date = fdt()[:10]
     if sig_label is None:
@@ -1703,7 +1735,9 @@ def main():
     # 想让它自己下单就把 binance.auto_live 改成 true。默认 false，安全优先。
     # ⚠ 但「只读」参数（--no-mail / --dump-html）必须挡住 auto_live ——
     #   否则用户只想看一眼（比如 --no-mail 检查数据），却真的开了仓。
-    if not live and bool((cfg.get("binance") or {}).get("auto_live")):
+    _auto_live = strict_bool((cfg.get("binance") or {}).get("auto_live"),
+                             "binance.auto_live", default=False)
+    if not live and _auto_live:
         # ⚠ --json / --dump-html / --no-mail / --no-trade 是「只读/导出」语义，
         #   --refresh（仅重拉行情）/ --force-mail（仅重发信）/ --reset-state（仅清本地状态）
         #   都不是「我要下单」的指令。这些参数单独出现时，用户意图都是查/维护，
@@ -1969,9 +2003,10 @@ def main():
     else:
         orders, notes = build_order_plan(pos, cfg, bnc, ref_price)
         block_live = stale or price_anomaly
-    live_enabled = bool(cfg["binance"]["enabled"] and live
-                        and not block_live and bnc is not None)
-    if cfg["binance"]["enabled"] and live and block_live:
+    # ⚠ enabled 必须严格解析：bool("false")==True 会让「想关闭」变成「真下单」
+    _enabled_ok = strict_bool(cfg["binance"].get("enabled"), "binance.enabled", default=False)
+    live_enabled = _enabled_ok and bool(live) and not block_live and bnc is not None
+    if _enabled_ok and live and block_live:
         log("[6/6] %s，已跳过真实下单（只给计划）"
             % ("数据滞后 %.1f 天" % lag_days if stale else "价格疑似错位"))
     if live_enabled:

@@ -26,8 +26,11 @@ TP_HIT = "TP_HIT"    # 到达某个止盈目标（TP1/TP2/TP3）
 IGNORE = "IGNORE"    # 忽略
 
 # 方向关键词
-SHORT_KEYS = ("现价空", "挂单空", "市价空", "限价空")
-LONG_KEYS = ("现价多", "挂单多", "市价多", "限价多")
+SHORT_KEYS = ("现价空", "挂单空", "市价空", "限价空",
+               # 「市價短空」= 短线做空，中间夹个「短」不算另一个方向
+               "现价短空", "挂单短空", "市价短空", "限价短空")
+LONG_KEYS = ("现价多", "挂单多", "市价多", "限价多",
+              "现价短多", "挂单短多", "市价短多", "限价短多")
 
 # 干扰词：出现这些说明是结果通知/广告，不是新信号
 NOISE_KEYS = (
@@ -47,6 +50,9 @@ CLOSE_KEYS = (
     "离场", "全平", "出局", "扫损",
     "止损了", "已止损", "到达止损", "打止损",
     "已平仓", "平仓了", "手动平仓", "平仓止盈", "平仓离场", "全部平仓",
+    # 用户 2026-11-19 定稿：这些也是亏损平仓，必须落盘平掉，不能当广告忽略。
+    # 繁体已在 _clean() 归一化，这里只写简体。
+    "跑了", "成本出了", "成本出来", "成本走了", "成本附近", "成本出", "扫保本",
 )
 
 # 明确表示「这条别跟」的词，直接忽略，避免把讨论性内容当信号
@@ -54,11 +60,22 @@ SKIP_KEYS = ("不要跟", "别跟", "勿跟", "不要追", "仅供参考", "已�
 
 # 允许 1 字符币种（#H / #B 这种真实存在），否则会漏掉后跨句抓到别的币
 # （实测：#H 现价多 … #DRIFT 现价多 → 旧版抓成 DRIFT 并把 H 的止损挂上去）
-SYMBOL_RE = re.compile(r"#([A-Z0-9]{1,15})")
+# 大小写都要认：频道常写小写（#xrp / #ai16z / #grass，历史 65 行），
+# 只认大写会把整条信号丢掉（extract_symbol 内部统一 upper）
+SYMBOL_RE = re.compile(r"#([A-Za-z0-9]{1,15})")
 # 止盈：0.425-0.41-0.3925  /  止盈: 74500-73000  /  止盈：70000 71000 72000
 # 只允许行内空格（\t 和普通空格），不能用 \s —— \s 会跨行把下一行止损价吃进来
 TP_RE = re.compile(r"止盈\s*[：:]\s*([\d.,\- \t]+)")
 SL_RE = re.compile(r"止损\s*[：:]\s*([\d.,]+)")
+# 无冒号写法（新频道真实高频，历史里「止損 0.145」81 条、「止盈535-560-600」数十条）：
+#   止盈535-560-600 / 止盈0.59-0.6 / 止盈放67500-68500 / 止損 0.145
+# 只认「紧跟数字」的形式；「止盈2单」「止损600点」这类战绩/点数说法由
+# _loose_price() 挡掉（后面跟 单/点 或单个小整数都不算价位）。
+TP_LOOSE_RE = re.compile(r"止盈[ \t]*(?:放|到|至|在)?[ \t]*([\d][\d.,\-~ \t]*)")
+SL_LOOSE_RE = re.compile(r"止损[ \t]*(?:放|到|至|在)?[ \t]*([\d][\d.,]*)")
+# 价位后面跟这些字 = 不是价格（单/点/个/次/笔/成），emoji 键帽同理
+_BAD_PRICE_TAIL = ("单", "單", "点", "點", "个", "個", "次", "笔", "筆", "成",
+                   "\ufe0f", "\u20e3")
 # 入场参考价：频道写法多样（补仓/进场/入场/入场位），用户明确说常规消息是
 # 「方向 + 止盈止损 + 入场位」。以前只认「补仓」，历史里「进场」出现 221 次
 # 全部丢失 entry → 方向校验(sl<entry<tp)和取现价失败的 fallback 都没了基准价。
@@ -107,7 +124,7 @@ def _clean(text: str) -> str:
     t = text.replace("\u200b", "").replace("\ufeff", "")
     # 繁体 → 简体（信号关键词 + 战绩/通知词，确保 is_noise 也能识别）
     _T2S = str.maketrans({
-        "價": "价", "損": "损", "進": "进", "離": "离", "減": "减",
+        "價": "价", "現": "现", "損": "损", "進": "进", "離": "离", "減": "减",
         "場": "场", "倉": "仓", "單": "单", "買": "买", "賣": "卖",
         "長": "长", "戰": "战", "會": "会", "員": "员", "內": "内",
         "聯": "联", "趙": "赵", "點": "点", "讚": "赞", "觸": "触",
@@ -140,11 +157,33 @@ def _to_float(s: str) -> Optional[float]:
 def _parse_num_list(s: str) -> List[float]:
     """'0.425-0.41-0.3925' / '70000 71000 72000' → [0.425, 0.41, 0.3925]"""
     out = []
-    for part in re.split(r"[-\s]+", s.strip()):
+    for part in re.split(r"[-\s~]+", s.strip()):
         v = _to_float(part)
         if v is not None:
             out.append(v)
     return out
+
+
+def _loose_price(m, text: str, min_int: float = 1000.0) -> Optional[List[float]]:
+    """无冒号写法提取价位；不像价格的返回 None
+
+    「止盈535-560-600」→ [535,560,600]   「止損 0.145」→ [0.145]
+    「止盈2单」「止損600点」→ None（战绩/点数，不是价位）
+    """
+    s = m.group(1).strip()
+    tail = text[m.end():m.end() + 2]
+    if any(tail.startswith(b) for b in _BAD_PRICE_TAIL):
+        return None
+    nums = _parse_num_list(s)
+    if not nums:
+        return None
+    if len(nums) >= 2:                  # 多档/区间，几乎不可能是「2单」
+        return nums
+    if ("." in s) or ("," in s):        # 带小数点 = 价格
+        return nums
+    if nums[0] >= min_int:              # 67500 这种大整数当价格
+        return nums
+    return None
 
 
 def extract_symbol(text: str) -> str:
@@ -243,6 +282,17 @@ def parse(text: str) -> ParsedEvent:
     sl_m = SL_RE.search(t)
     comp_m = COMP_RE.search(t)
 
+    # 无冒号写法兜底：只有冒号形式没匹配上时才试，避免重复取数
+    tp_loose = sl_loose = None
+    if not tp_m:
+        _m = TP_LOOSE_RE.search(t)
+        if _m:
+            tp_loose = _loose_price(_m, t)
+    if not sl_m:
+        _m = SL_LOOSE_RE.search(t)
+        if _m:
+            sl_loose = _loose_price(_m, t)
+
     # ---------- 1. 开仓信号：必须有 symbol + 方向 ----------
     # 含「离场/止损了」的不当开仓信号（频道有时会写「现价多 已离场」）
     # 关键：必须先排掉战绩/广告/VIP 群消息。这些消息形如
@@ -263,13 +313,13 @@ def parse(text: str) -> ParsedEvent:
         # 少数情况开仓消息里直接带了止盈止损（取最远目标 TP3 挂单，
         # 但必须保留全部目标价：后续 TP1/TP2 到达时要按 tp_all 取对应价位移损，
         # 只存 TP3 会让 TP1 直接按 TP3 移损 → 止损过早/方向错）
-        if tp_m:
-            nums = _parse_num_list(tp_m.group(1))
+        if tp_m or tp_loose:
+            nums = _parse_num_list(tp_m.group(1)) if tp_m else (tp_loose or [])
             if nums:
                 ev.tp = nums[-1]
                 ev.tp_all = nums
-        if sl_m:
-            ev.sl = _to_float(sl_m.group(1))
+        if sl_m or sl_loose:
+            ev.sl = _to_float(sl_m.group(1)) if sl_m else (sl_loose or [None])[0]
         if comp_m:
             ev.entry = _to_float(comp_m.group(1))
             ev.note = "补仓价作入场参考"
@@ -282,7 +332,7 @@ def parse(text: str) -> ParsedEvent:
         return ev
 
     # ---------- 2. 止盈止损：有冒号+数字，且不是结果通知 ----------
-    if (tp_m or sl_m) and not is_noise(t):
+    if (tp_m or sl_m or tp_loose or sl_loose) and not is_noise(t):
         # 战绩统计消息形如「获利：24单 止损：4单」，真实价格不会带「单」字。
         # 不拦的话止损价会被解析成 4.0，等于把止损设在 4 美元（形同裸奔）
         if re.search(r"[\d.,]+\s*单", t):
@@ -303,16 +353,16 @@ def parse(text: str) -> ParsedEvent:
                 return ParsedEvent(IGNORE, raw=raw,
                                    note=f"{symbol} 不是 USDT 本位合约，跳过")
             ev.symbol = norm
-        if tp_m:
-            nums = _parse_num_list(tp_m.group(1))
+        if tp_m or tp_loose:
+            nums = _parse_num_list(tp_m.group(1)) if tp_m else (tp_loose or [])
             if nums:
                 # 取最后一个 = TP3（最远目标）挂单，同时保留全部用于移动止损
                 ev.tp = nums[-1]
                 ev.tp_all = nums
                 if len(nums) > 1:
                     ev.note = f"止盈多目标 {nums}，挂 TP3={nums[-1]}"
-        if sl_m:
-            ev.sl = _to_float(sl_m.group(1))
+        if sl_m or sl_loose:
+            ev.sl = _to_float(sl_m.group(1)) if sl_m else (sl_loose or [None])[0]
         if ev.tp is not None or ev.sl is not None:
             return ev
 

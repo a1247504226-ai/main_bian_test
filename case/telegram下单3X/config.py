@@ -63,6 +63,9 @@ class Config:
     # 挂单（限价）信号是否跳过。频道发「挂单多 分批进场：3.13-3.08」时，
     # 市价开仓会开在当前价、偏离区间，默认跳过
     skip_limit_orders: bool = True
+    # 有未平仓位就不再开新仓（用户 2026-11-19 定稿，两频道同口径）。
+    # 当天没平不开、隔天没平也不开 —— 只要账户还有仓，新信号一律跳过。
+    skip_new_if_position_open: bool = True
     # 同币反向信号是否自动反手（先平旧仓再开新仓）。
     # false = 只告警跳过，避免误判导致双向亏损
     allow_reverse: bool = False
@@ -86,6 +89,10 @@ class Config:
     tg_session: str = "tg_session"
     tg_proxy: str = ""           # 形如 http://127.0.0.1:7897，留空表示直连
     tpsl_ttl_sec: int = 90        # 止盈止损只收到一半时的等待秒数
+    # 开仓信号最大时效（秒）。0 = 不检查。
+    # 断线重连时 TG 会补发停机期间的旧消息，频道喊单价与现价可能差几个百分点，
+    # 照着市价开进去等于一开仓就浮亏，还可能瞬间打穿止损 → 超时就跳过开仓
+    max_signal_age_sec: int = 600
     # 巡检查真实持仓的间隔（秒）。只在有待管理仓位时才查，
     # 空闲时一个币安请求都不发。默认 5 分钟
     pos_check_interval: int = 300
@@ -95,6 +102,7 @@ class Config:
     # 运维
     state_dir: str = "state"
     log_dir: str = "logs"
+    service_name: str = "tradebot"   # systemd 服务名（setup_full.sh 读取）
     health_port: int = 8080
     # serve 模式下主动 ping 币安做存活检测的间隔秒数。0 = 不主动 ping，
     # 完全「有信号才连币安」；>0 才每 N 秒探一次（探测失败会告警）。
@@ -149,6 +157,7 @@ def load_config(path: str = "config.yaml") -> Config:
         valid = {f.name for f in _dc_fields(Config)}
         # 布尔字段强制转换：yaml 里写 "false"（带引号）会被当成真值
         bool_fields = {"testnet", "dry_run", "skip_limit_orders",
+                       "skip_new_if_position_open",
                        "allow_reverse", "print_positions_on_start"}
         for k, v in data.items():
             if k not in valid:
@@ -199,6 +208,7 @@ def load_config(path: str = "config.yaml") -> Config:
         ("BALANCE_ALERT_THRESHOLD", "balance_alert_threshold", float),
         ("BALANCE_ALERT_STEP", "balance_alert_step", float),
         ("SKIP_LIMIT_ORDERS", "skip_limit_orders", _bool),
+        ("SKIP_NEW_IF_POSITION_OPEN", "skip_new_if_position_open", _bool),
         ("ALLOW_REVERSE", "allow_reverse", _bool),
         ("POS_CHECK_INTERVAL", "pos_check_interval", int),
         ("PRINT_POSITIONS_ON_START", "print_positions_on_start", _bool),

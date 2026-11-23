@@ -125,6 +125,22 @@ def to_float(x, default=0.0):
         return default
 
 
+def finite_float(x, default=0.0, label=""):
+    """
+    像 to_float，但额外挡住 NaN / Inf —— 它们会被 float() 正常接受，
+    却在后续计算里变成「权益 NaN 穿透闸门」「持仓 NaN 被当空仓撤止损」。
+    交易所 API 偶发返回 NaN/空字符串时，绝不能当普通数字用。
+    返回 (值, 是否异常)：异常时调用方应停止，而不是拿默认值继续算仓位。
+    """
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return default, True
+    if v != v or v in (float("inf"), float("-inf")):
+        return default, True
+    return v, False
+
+
 def _num(x):
     """紧凑数字：去掉无意义的尾零（0.0001 -> '0.0001'，100.0 -> '100'）。
     别用 %.3f —— 测试网合约 stepSize 是 0.0001，会被显示成 0.000，看着像 0。"""
@@ -598,7 +614,23 @@ class Binance:
         #   {"code":-5000,"msg":"Path ... Method GET is invalid"}（主网可能还兼容，别依赖）。
         data = self._request("GET", self.fut, "/fapi/v2/positionRisk",
                              {"symbol": sym}, signed=True)
-        active = [p for p in data if abs(to_float(p.get("positionAmt"))) > 0]
+        if not isinstance(data, list) or not data:
+            raise RuntimeError("positionRisk 返回异常（%r）→ 拒绝把账户当空仓，避免撤错止损"
+                               % (data,))
+        # ⚠ 严查字段：positionAmt 读不到/NaN 时若按默认 0 处理，真实持仓会被当空仓，
+        #   后续 sync_stop_order 因为「不是空头」把全部止损单撤掉 → 仓位裸奔还显示已对齐。
+        #   币安对确实无持仓的品种返回字符串 "0"，不会缺字段；缺字段/异常一律报错停止。
+        parsed = []
+        for p in data:
+            if not isinstance(p, dict) or "positionAmt" not in p:
+                raise RuntimeError("positionRisk 缺 positionAmt 字段（%r）→ 拒绝继续，防止误判空仓"
+                                   % (p,))
+            amt, bad = finite_float(p.get("positionAmt"))
+            if bad:
+                raise RuntimeError("positionRisk 的 positionAmt=%r 异常（NaN/Inf/空）→ 拒绝把持仓当 0"
+                                   % p.get("positionAmt"))
+            parsed.append((p, amt))
+        active = [(p, amt) for p, amt in parsed if abs(amt) > 0]
         # 双向持仓模式（Hedge Mode）下会同时返回多单和空单两条，本脚本按单向逻辑处理，
         # 直接拒绝比「随便取一条」安全得多。
         if len(active) > 1:
@@ -606,18 +638,30 @@ class Binance:
                 "检测到 %s 处于「双向持仓」模式（同时有多单和空单）。"
                 "请到币安合约设置里改成「单向持仓」后重跑。" % sym)
         if active:
-            p = active[0]
-            return {"amt": to_float(p.get("positionAmt")),
-                    "entry": to_float(p.get("entryPrice")),
-                    "upnl": to_float(p.get("unRealizedProfit")),
-                    "lev": int(to_float(p.get("leverage"), 1)),
-                    "margin": to_float(p.get("isolatedMargin")),
-                    "liq": to_float(p.get("liquidationPrice")),
-                    # 标记价格：判断「止损价是否已被击穿」必须用它，
-                    # 因为条件单默认按 MARK_PRICE 触发，用最新成交价会被插针骗。
-                    "mark": to_float(p.get("markPrice"))}
+            p, amt = active[0]
+            entry, e_bad = finite_float(p.get("entryPrice"))
+            upnl, u_bad = finite_float(p.get("unRealizedProfit"))
+            lev, l_bad = finite_float(p.get("leverage"), 1)
+            mark, m_bad = finite_float(p.get("markPrice"))
+            # 有持仓却读不到成本价/标记价 → 止损会算错，必须报错而不是拿 0 继续
+            if e_bad or u_bad or l_bad or m_bad:
+                raise RuntimeError("positionRisk 关键字段异常（entry=%r upnl=%r lev=%r mark=%r）"
+                                   "→ 拒绝用错误价格算止损" % (p.get("entryPrice"),
+                                    p.get("unRealizedProfit"), p.get("leverage"), p.get("markPrice")))
+            # isolated 是交易所真实保证金模式：true=逐仓 false=全仓。保留下来，
+            # 让 --status 能显示实况、发现「配置写全仓但交易所实际逐仓」的危险错配。
+            _iso = p.get("isolated")
+            isolated = bool(_iso) if isinstance(_iso, bool) else None
+            return {"amt": amt,
+                    "entry": entry,
+                    "upnl": upnl,
+                    "lev": int(lev),
+                    "margin": finite_float(p.get("isolatedMargin"))[0],
+                    "liq": finite_float(p.get("liquidationPrice"))[0],
+                    "mark": mark,
+                    "isolated": isolated}
         return {"amt": 0.0, "entry": 0.0, "upnl": 0.0, "lev": None,
-                "margin": 0.0, "liq": 0.0, "mark": 0.0}
+                "margin": 0.0, "liq": 0.0, "mark": 0.0, "isolated": None}
 
     def order_status(self, market, order_id):
         base = self.spot if market == "spot" else self.fut
@@ -845,10 +889,17 @@ def snapshot(bnc, price):
 
     # 合约账户的钱必须计入权益：现货和合约的 USDT 是两个独立账户，
     # 空头平仓后保证金会留在合约账户里，漏掉就会把权益算成 0 → 目标仓位归零。
-    fut_wallet = to_float(acc.get("totalWalletBalance"))
-    available = to_float(acc.get("availableBalance"))
+    fut_wallet, w_bad = finite_float(acc.get("totalWalletBalance"))
+    available, a_bad = finite_float(acc.get("availableBalance"))
+    # ⚠ NaN 权益会穿透后面所有 equity<=0 的闸门（NaN 比较恒为 False），
+    #   算出 NaN 数量、发出无效单；这里直接拒绝，宁可停下也不错算仓位。
+    if w_bad or a_bad:
+        raise RuntimeError("合约账户余额异常（wallet=%r available=%r，NaN/Inf/缺失）→ 拒绝算仓位"
+                           % (acc.get("totalWalletBalance"), acc.get("availableBalance")))
 
     equity = usdt["total"] + spot_val + fut_wallet + fut["upnl"]
+    if equity != equity or equity in (float("inf"), float("-inf")):
+        raise RuntimeError("算出的账户权益异常（%r）→ 拒绝下单" % equity)
 
     return {
         "spot_qty": spot_qty, "spot_free": btc["free"], "spot_val": spot_val,
@@ -856,12 +907,93 @@ def snapshot(bnc, price):
         "fut_amt": fut["amt"], "fut_entry": fut["entry"], "fut_upnl": fut["upnl"],
         "fut_lev": fut["lev"], "fut_margin": fut["margin"], "fut_liq": fut["liq"],
         "fut_mark": fut.get("mark", 0.0),
+        "fut_isolated": fut.get("isolated"),   # 交易所真实保证金模式（None=未读到）
         "fut_wallet": fut_wallet,
         "equity": equity,
         "available": available,
         "wallet": fut_wallet,
         "price": price,
     }
+
+
+def config_problems(cfg):
+    """
+    下单前的配置合法性检查 —— 返回问题列表（空 = 可以下单）。
+
+    为什么必须拦：这些参数写错不会崩，而是「静默跑出完全错误的仓」——
+    primary_set 写反会全仓反向下单；leverage>3 多头爆仓线抬到 -25% 会被打到；
+    short_stop 写 0/负数会让空头裸奔。用户的核心原则是「宁可不下单，也不要下错单」，
+    所以这里只报问题、由调用方拒绝下单，绝不「自动改个值继续跑」（那样用户不知道被改了）。
+    """
+    bad = []
+    b = cfg.get("binance") or {}
+    s = cfg.get("strategy") or {}
+
+    # 布尔开关：合法值 = 真 bool / 大小写不敏感的 true,false,yes,no,1,0,on,off 字符串 / 数字 1,0。
+    # 重点拦 "maybe" 之类——strict_bool 会按「关闭」兜底，但用户本意可能是开，必须提示。
+    # 注意 "false"/"true" 带引号也能被 strict_bool 正确解析，属合法，不该拦。
+    _bool_strs = ("true", "false", "yes", "no", "1", "0", "on", "off", "")
+    for key in ("enabled", "auto_live", "auto_stop_order"):
+        v = b.get(key)
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, str) and v.strip().lower() in _bool_strs:
+            continue
+        if isinstance(v, (int, float)) and v in (0, 1):
+            continue
+        bad.append("binance.%s=%r 不是合法布尔（必须是 true/false，或可解析的字符串/1、0）；"
+                   "含糊值会被按「关闭」处理，请明确写 true/false → 拒绝下单" % (key, v))
+    # 均线参数：必须两个正整数且 fast < slow，否则多空信号整体反转 / ema 除零
+    ps = s.get("primary_set")
+    try:
+        ps = [int(x) for x in ps]
+    except Exception:
+        ps = []
+    if len(ps) != 2 or ps[0] <= 0 or ps[1] <= 0:
+        bad.append("strategy.primary_set 必须是两个正整数（当前 %s）" % (s.get("primary_set"),))
+    elif ps[0] >= ps[1]:
+        bad.append("strategy.primary_set 快线必须小于慢线（当前 %s）——写反会让多空信号整体反转"
+                   % (ps,))
+
+    # 杠杆：1~3×（>3 多头爆仓线 -25%，历史验证会被打到）
+    try:
+        lev = float(b.get("leverage"))
+    except Exception:
+        lev = 0.0
+    if lev <= 0:
+        bad.append("binance.leverage 必须 > 0（当前 %s）" % b.get("leverage"))
+    elif lev > 3:
+        bad.append("binance.leverage=%.1f 超过 3×：多头爆仓线只差 %.0f%%，历史验证会被打到"
+                   % (lev, 100.0 / lev))
+
+    # 敞口与杠杆：敞口上限 > 杠杆时开不出来，会被静默缩仓（实盘≠回测）
+    try:
+        cap = float(s.get("exposure_cap"))
+    except Exception:
+        cap = 0.0
+    if cap <= 0:
+        bad.append("strategy.exposure_cap 必须 > 0（当前 %s）" % s.get("exposure_cap"))
+    elif cap > lev > 0:
+        bad.append("exposure_cap=%.2f > leverage=%.1f：敞口会被保证金卡在 %.1f×，"
+                   "实盘与回测不一致（请提高杠杆或降低敞口）" % (cap, lev, lev))
+
+    # 空头止损：0/负数 = 裸奔，必须显式确认才允许
+    try:
+        ss = float(s.get("short_stop", 0))
+    except Exception:
+        ss = -1.0
+    if ss <= 0:
+        bad.append("strategy.short_stop=%s：空头没有止损保护（仓位会裸奔）；"
+                   "确要关闭请先把策略改为多头专用并确认风险" % s.get("short_stop"))
+
+    # 保证金占用比例：1.0 会被 clamp 到 0.999，这里直接提示配置错误
+    try:
+        mr = float(b.get("margin_use_ratio", 0.995))
+    except Exception:
+        mr = 1.0
+    if mr >= 1.0:
+        bad.append("binance.margin_use_ratio=%s 必须 < 1（满仓会被拒单）" % b.get("margin_use_ratio"))
+    return bad
 
 
 def target_of(cfg, bars, sig):
@@ -1436,9 +1568,17 @@ def sync_stop_order(cfg, bnc, snap, price):
         return acts, notes, errors
 
     orders = bnc.fut_open_orders()
+    # ⚠ Algo 单带 algoStatus。若 openAlgoOrders 返回一条正在撤销/已触发/被拒的
+    #   条件单（PENDING_CANCEL / TRIGGERED / REJECTED / FINISHED / EXPIRED），
+    #   它虽然还挂在列表里、字段也匹配，但已经提供不了保护。必须排除，
+    #   否则 keep 命中 → 报「止损单已在」→ 实际裸奔还被判成功。
+    #   采用「排除明确的非活跃状态」而非「只认 NEW」，避免某平台用别的活跃状态名而误撤。
+    DEAD_ALGO = {"PENDING_CANCEL", "REJECTED", "FINISHED", "TRIGGERED",
+                 "EXPIRED", "CANCELED", "CANCELLED"}
     stops = [o for o in orders
              if o.get("type") in ("STOP_MARKET", "STOP")
-             and str(o.get("closePosition")).lower() == "true"]
+             and str(o.get("closePosition")).lower() == "true"
+             and str(o.get("algoStatus") or "").upper() not in DEAD_ALGO]
 
     amt = snap["fut_amt"]
     entry = snap["fut_entry"]
@@ -1493,13 +1633,21 @@ def sync_stop_order(cfg, bnc, snap, price):
     want = math.ceil(want / tick) * tick
     want_s = ("%.8f" % want).rstrip("0").rstrip(".")
 
+    wt = b.get("stop_working_type") or "MARK_PRICE"
+    # 触发基准：条件单按 MARK_PRICE 触发时，判断「是否已击穿」也必须用标记价，
+    # 否则会被一根插针骗着提前平仓（或反过来该平不平）。
+    basis = to_float(snap.get("fut_mark")) if wt == "MARK_PRICE" else to_float(price)
+    breached = basis > 0 and basis >= want
+
     # 挑出「方向正确（BUY 平空）+ 触发价匹配」的那一张留下，其余算旧单。
     # 以前不校验 side：一张 SELL 的 closePosition 单挂在空头上是孤儿单，
     # 触发方向反了，会变成「平仓不成还加仓」。
+    # ⚠ 若标记价已击穿止损价，这张单本就该触发（或已失效），不能再当「有效止损」
+    #   直接 return —— 否则绕过下面的击穿平仓分支，仓位裸奔却报成功。
     keep, stale = None, []
     for o in stops:
         sp = to_float(o.get("stopPrice"))
-        if keep is None and str(o.get("side", "")).upper() == "BUY" \
+        if keep is None and not breached and str(o.get("side", "")).upper() == "BUY" \
                 and sp > 0 and abs(sp / want - 1.0) < 0.003:
             keep = o
         else:
@@ -1512,11 +1660,6 @@ def sync_stop_order(cfg, bnc, snap, price):
             acts.append("撤销多余止损单 #%s（方向/触发价不匹配，触发价 %s）"
                         % (o["orderId"], o.get("stopPrice")))
         return acts, notes, errors
-
-    wt = b.get("stop_working_type") or "MARK_PRICE"
-    # 触发基准：条件单按 MARK_PRICE 触发时，判断「是否已击穿」也必须用标记价，
-    # 否则会被一根插针骗着提前平仓（或反过来该平不平）。
-    basis = to_float(snap.get("fut_mark")) if wt == "MARK_PRICE" else to_float(price)
 
     # 止损价已经被击穿 → 这张单挂上去必然被 -2021（Order would immediately trigger）拒掉，
     # 而且它本来也救不了仓位。正确动作 = 立刻市价平仓，等价于止损单触发。
@@ -1543,19 +1686,6 @@ def sync_stop_order(cfg, bnc, snap, price):
                 except Exception:
                     _st = {}
             filled = max(to_float(_st.get("executedQty")), _r_filled)
-            if filled <= 0:
-                # -2022 表示仓位已不在（可能刚被条件单自己打掉），重读确认
-                try:
-                    _left = to_float(bnc.futures_position().get("amt"))
-                except Exception:
-                    _left = None
-                if _left is not None and abs(_left) < 1e-9:
-                    filled = 0.0  # 仓位确实没了，视为已平
-                else:
-                    errors.append("止损击穿后市价平仓单 #%s 返回但成交量为 0，"
-                                  "当前持仓 %s → 仓位可能仍在，请立即手动平仓！"
-                                  % (oid, "%+.6f" % _left if _left is not None else "未知"))
-                    return acts, notes, errors
         except Exception as e:
             _m = str(e)
             if "-2022" in _m or "ReduceOnly" in _m:
@@ -1571,6 +1701,24 @@ def sync_stop_order(cfg, bnc, snap, price):
                     return acts, notes, errors
             else:
                 errors.append("止损击穿后市价平仓失败：%s → 请立即手动平仓！" % e)
+                return acts, notes, errors
+        # ⚠ 部分成交绝不能当全平！否则撤光止损后剩余仓位裸奔（比全不平更危险）。
+        # filled 必须覆盖几乎全部持仓（留一个 step 的取整余量）才算平完。
+        _need = abs(amt)
+        if 0 < filled < _need - rule["step"]:
+            errors.append("止损击穿后市价平仓只部分成交：成交 %.6f / 持仓 %.6f，"
+                          "剩余 %.6f 空头 → 已【保留全部止损单】不撤，请立即手动平仓！"
+                          % (filled, _need, _need - filled))
+            return acts, notes, errors
+        if filled <= 0:
+            # 走到这里说明下单没抛异常但成交是 0，重读仓位确认
+            try:
+                _left = to_float(bnc.futures_position().get("amt"))
+            except Exception:
+                _left = None
+            if not (_left is not None and abs(_left) < 1e-9):
+                errors.append("止损击穿后市价平仓单 #%s 成交 0 且仓位仍在（%s）→ 请立即手动平仓！"
+                              % (oid, "%+.6f" % _left if _left is not None else "未知"))
                 return acts, notes, errors
         acts.append("⚠ 止损价 %.2f 已被击穿（%s %.2f）→ 已市价买入平空 %s（#%s）"
                     % (want, wt, basis, qs, oid))
@@ -1602,9 +1750,17 @@ def sync_stop_order(cfg, bnc, snap, price):
                 % (want_s, wt, r.get("algoId") or r.get("orderId")))
     for o in stale:
         try:
-            _cancel(o)
-            acts.append("撤销旧止损单 #%s（触发价 %s，已不匹配）"
-                        % (o["orderId"], o.get("stopPrice")))
+            gone = _cancel(o)
+            if gone is False:
+                # -2011/-2013：撤单时已经不在了 —— 多半是刚触发（可能平掉了仓位）
+                # 或已被手动撤。新单已挂上，但旧单若触发过，仓位可能已变，
+                # 必须提示人工核对，不能谎报「撤销成功」。
+                notes.append("⚠ 旧止损单 #%s 撤单时已不存在（可能刚触发/已撤）；"
+                             "新止损单已挂，但请核对仓位是否仍为预期（防止旧单触发已平仓、"
+                             "新单变成空仓孤儿单）" % o["orderId"])
+            else:
+                acts.append("撤销旧止损单 #%s（触发价 %s，已不匹配）"
+                            % (o["orderId"], o.get("stopPrice")))
         except Exception as e:
             # 撤不掉不影响新单已生效；下一轮还会再尝试，留个记录即可。
             notes.append("⚠ 旧止损单 #%s 撤销失败（%s），下一轮重试" % (o["orderId"], e))
@@ -1940,6 +2096,16 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
         M.log("  合约 %-6s %+.3f @ %.2f · 浮盈 %+.2f · %d× %s · 保证金 %.2f · 强平价 %.2f"
               % (bnc.symbol, snap["fut_amt"], snap["fut_entry"], snap["fut_upnl"],
                  snap["fut_lev"] or 0, E.MARGIN_CN, _show_margin, snap["fut_liq"]))
+        # 交易所实际保证金模式 vs 配置：不符时逐仓强平价更近、更易爆仓，必须让人看见
+        _iso = snap.get("fut_isolated")
+        if _iso is not None:
+            _want_iso = (E.MARGIN_TYPE == "ISOLATED")
+            if _iso != _want_iso:
+                M.log("  ⚠⚠ 保证金模式错配：交易所实际是【%s】，但配置 margin_type=%s（程序按此算仓位）。"
+                      "逐仓爆仓线更近、更易强平，请立刻核对并在币安改回一致！"
+                      % ("逐仓" if _iso else "全仓", E.MARGIN_TYPE))
+            else:
+                M.log("  保证金模式（交易所实况）：%s ✓" % ("逐仓" if _iso else "全仓"))
     else:
         M.log("  合约 %-6s 无持仓" % bnc.symbol)
     # 空头止损价：查看账户时也直接看得到，不用翻邮件
@@ -2014,7 +2180,8 @@ def main():
     M.log("=" * 100)
 
     # ---- 闸门检查 ----
-    enabled = bool(b.get("enabled"))
+    # ⚠ 严格解析：bool("false")==True 会把「想关闭下单」误判成开启 → 意外真下单
+    enabled = M.strict_bool(b.get("enabled"), "binance.enabled", default=False)
     try:
         bnc = Binance(cfg, testnet_override)
     except Exception as e:
@@ -2107,6 +2274,17 @@ def main():
     # 少了这两道，缓存损坏 / 拉到错价时会按错价算数量 → 可能开出巨单。
     # --status 只读不写，允许看，不拦。
     if not status_only:
+        # 第 0 道闸：配置合法性。写错的参数不会崩，只会静默下错仓 —— 宁可拒绝下单。
+        _cfg_bad = config_problems(cfg)
+        if _cfg_bad:
+            M.log("")
+            M.log("  ✘ 配置不合法，拒绝下单（怕下错仓）：")
+            for x in _cfg_bad:
+                M.log("     · " + x)
+            M.log("    请修正 monitor_config.json 后重跑。")
+            M.log("")
+            M.log("=" * 100)
+            return 9
         _ref30 = sum(b["close"] for b in bars[-30:]) / float(min(30, len(bars)))
         if _ref30 > 0 and (price / _ref30 > 5.0 or price / _ref30 < 0.2):
             M.log("")

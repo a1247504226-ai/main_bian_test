@@ -1,0 +1,30 @@
+# ---- 敏感 / 运行态文件：绝不进仓库，git pull 也不会碰 ----
+# Telegram 登录态（换机器/重登会变，丢了要重新输验证码）
+*.session
+*.session-journal
+
+# 密钥与账号配置
+.env.bot
+.env.bot.local
+
+# 运行状态：持仓跟踪、熔断计数、日报统计
+# 这些是「实盘正在用」的数据，被覆盖会导致重复开仓 / 熔断失效
+state/
+state/*.json
+
+# 日志与虚拟环境
+logs/
+venv/
+.venv/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 编辑器 / 系统垃圾
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
