@@ -50,6 +50,10 @@ class Mailer:
             log.debug("[无邮件] %s | %s", subject, body.replace("\n", " ")[:120])
             return
         with self._lock:
+            # SMTP 挂掉时队列会堆积：限制上限，超了丢最老的（告警宁可少发也不能拖垮主流程）
+            if len(self._q) >= 100:
+                dropped = self._q.popleft()
+                log.warning("邮件队列已满(100)，丢弃最早一封: %s", str(dropped[0])[:50])
             self._q.append((subject, body))
 
     def send_sync(self, subject: str, body: str) -> bool:

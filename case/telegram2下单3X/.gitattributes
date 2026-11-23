@@ -1,0 +1,26 @@
+# Windows 提交、Linux 运行 —— 必须锁死换行符，否则 .sh 会报
+#   bash: $'\r': command not found
+# 统一规则：脚本/配置/代码一律 LF，只有 Windows 批处理用 CRLF。
+* text=auto eol=lf
+
+*.sh      text eol=lf
+*.py      text eol=lf
+*.md      text eol=lf
+*.yaml    text eol=lf
+*.yml     text eol=lf
+*.json    text eol=lf
+*.service text eol=lf
+*.timer   text eol=lf
+*.template text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Windows 批处理必须是 CRLF
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+
+# 二进制，不做换行转换
+*.session binary
+*.png binary
+*.jpg binary
+*.zip binary

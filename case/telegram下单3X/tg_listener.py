@@ -10,6 +10,7 @@ Telegram 频道监听
 需要：https://my.telegram.org 申请 api_id / api_hash
 """
 import asyncio
+import inspect
 import logging
 import os
 from typing import Awaitable, Callable, Dict, Optional
@@ -210,6 +211,14 @@ class TgListener:
         title = getattr(entity, "title", target)
         log.info("开始监听：%s", title)
 
+        # 回调是否接受 msg_dt（消息发出时间）：用来拦住断线补发的旧信号。
+        # 用签名探测而不是 try/except TypeError —— 后者会把回调内部的 TypeError
+        # 也当成「签名不兼容」，接着再调一次 → 同一条信号被处理两遍。
+        try:
+            _accepts_dt = "msg_dt" in inspect.signature(on_message).parameters
+        except (TypeError, ValueError):
+            _accepts_dt = False
+
         @self.client.on(events.NewMessage(chats=entity))
         async def _handler(event):
             text = (event.message.message or "").strip()
@@ -225,7 +234,10 @@ class TgListener:
                 keep = list(self._last_text)[-5000:]
                 self._last_text = {k: self._last_text[k] for k in keep}
             try:
-                await on_message(text, msg_id)
+                if _accepts_dt:
+                    await on_message(text, msg_id, msg_dt=event.message.date)
+                else:
+                    await on_message(text, msg_id)
             except Exception as e:
                 log.exception("处理消息异常: %s", e)
             finally:
@@ -254,11 +266,13 @@ class TgListener:
             ev = sp.parse(text)
             log.info("消息 #%d 正文变更（%s），重新解析", msg_id, ev.kind)
             try:
-                try:
+                # 同样按签名探测决定是否传 msg_dt：不能用 try/except TypeError 兜底，
+                # 那会把回调内部的 TypeError 当成签名问题再跑一遍 → 重复下单
+                if _accepts_dt:
+                    await on_message(text, msg_id, from_edit=True,
+                                     msg_dt=event.message.date)
+                else:
                     await on_message(text, msg_id, from_edit=True)
-                except TypeError:
-                    # 兼容只接受两个参数的回调
-                    await on_message(text, msg_id)
             except Exception as e:
                 log.exception("处理编辑消息异常: %s", e)
 

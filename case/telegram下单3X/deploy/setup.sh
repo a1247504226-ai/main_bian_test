@@ -10,7 +10,9 @@ set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_USER="${SUDO_USER:-$(id -un)}"
-SERVICE="tradebot"
+# 服务名从 config.yaml 读，避免两个频道都叫 tradebot 互相覆盖
+SERVICE="$(grep -E '^service_name:' "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.yaml" 2>/dev/null | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"' || true)"
+[ -n "$SERVICE" ] || SERVICE="tradebot"
 
 echo "=================================================="
 echo "  Binance TG Trader - Setup"
