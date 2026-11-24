@@ -53,9 +53,15 @@ CLOSE_KEYS = (
     # 用户 2026-11-19 定稿：这些也是亏损平仓，必须落盘平掉，不能当广告忽略。
     # 繁体已在 _clean() 归一化，这里只写简体。
     "跑了", "成本出了", "成本出来", "成本走了", "成本附近", "成本出", "扫保本",
+    # 2026-11-23：「全部止盈」是明确全平（区别于 TP1/TP2 减仓），
+    # 频道常写「#XXX 全部止盈拿下！」，以前没有这个词被当战绩忽略 → 仓位不落袋。
+    "全部止盈", "全仓止盈", "止盈出局", "止盈离场", "止盈平仓",
 )
 
 # 明确表示「这条别跟」的词，直接忽略，避免把讨论性内容当信号
+ADVICE_WORDS = ('可以', '稳健', '建議', '建议', '大家', '自行', '可选择', '可選擇', '要跑的', '伙伴', '夥伴', '兄弟', '入群', '咨询', '咨詢', '跟上的', '想跑', '要出的', '可出', '可成本', '仅供参考', '僅供參考', '不一定', '考慮', '考虑', '可以考慮', '未离场', '未離場', '策略统计', '策略統計', '回顾', '回顧', '看圖', '看图', '群友', '免费群', '免費群', '会员群', '會員群', '無料', '福利单', '福利單', '连胜', '連勝', '下單', '下单', '統計', '统计')
+DESCRIBE_WORDS = ('嚇跑', '吓跑', '賣飛', '卖飞', '可惜', '可惜了', '要不是', '遗憾', '遺憾', '后怕', '後怕', '已經離場', '已经离场', '史上', '假突破騙', '陪你盯盘', '陪你盯盤', '一对一', '一對一', '全程', '从进场到离场', '從進場到離場', '风险控制', '風險控制', '实盘执行', '實盤執行', '格局', '底仓', '底倉', '放飞', '放飛', '收益', '倍', '拿下', '盈利', '獲利', '获利', '涨幅', '漲幅', '跌幅', '收下', '收米', '恭喜', '昨天', '你們', '你们', '剛才', '刚才', '之前', '還喊', '还喊', '就是玩', '我就', '我們', '我们', '她發', '她发', '喊你們', '喊你们', '抢跑', '搶跑', '搶跑了', '抢跑了', '牛逼了', '無敵', '无敌', '下單', '下单')
+
 SKIP_KEYS = ("不要跟", "别跟", "勿跟", "不要追", "仅供参考", "已经过了", "已错过")
 
 # 允许 1 字符币种（#H / #B 这种真实存在），否则会漏掉后跨句抓到别的币
@@ -91,8 +97,24 @@ COMP_RE = re.compile(r"(?:补仓|进场|入场位|入场)\s*[：:]\s*([\d.,]+)")
 DIR_PRICE_RE = re.compile(r"(?:市价|现价|挂单|限价)\s*(?:多|空)\s*(?:单)?\s*[：:]?\s*([\d.]+)")
 # 「#XPL 市價多（開倉價0.2619）」——价格写在括号里的开仓价
 OPEN_PRICE_RE = re.compile(r"开仓价\s*[：:]?\s*([\d.]+)")
+# 新频道另一种开仓写法（历史 17 条，方向写在独立「多单/空单」，价格写在括号里）：
+#   「#AIXBT 多单 / 进场：市价（0.10307）-0.102」
+#   「#XAG  市价空单 / 进场：市价（87.36）-88」
+# 旧版只认「市价多 0.103」这种紧跟价格，括号价 + 独立方向整条被丢。
+# 只在「进场：市价（价）」存在时才认独立多单/空单 —— 战绩「#X 多单 +100%」不含它，不会误开。
+ENTRY_MKT_RE = re.compile(r"进场\s*[：:]?\s*市价\s*[（(]\s*([\d.,]+)\s*[)）]")
 # 纯数字列表，如 "0.425-0.41-0.3925"
 NUM_LIST_RE = re.compile(r"^\s*([\d.,]+(?:\s*-\s*[\d.,]+)+)\s*$")
+# 裸币名+市价多/空开仓（无#）：行首精确币名 + 方向，极严防战绩误开
+BARE_OPEN_RE = re.compile(
+    r"^\s*([A-Za-z][A-Za-z0-9]{1,14})"       # 行首裸币名
+    r"\s*(?:\d[\d.,]*\s*附近)?"                  # 可选「0.36附近」
+    r"\s*(?:轻仓|小仓|輕倉|短)?\s*"            # 可选仓位词
+    r"(?:市价|现价)\s*(多|空)"                 # 市价多/空
+)
+# 止损移位指令（频道真实写法：止损移至/上移到/提高到 X）：
+# 与首次挂止损不同，移损允许把止损放进盈利区，单独标记 sl_move。
+SL_MOVE_RE = re.compile(r"止损\s*(?:移至|移到|上移到|上移至|移动到|移动至|提高到|提高至|抬到|抬至|调到|调至|调为|改为|上移|提高|抬高)\s*[:：]?\s*([\d][\d.,]*)")
 
 
 @dataclass
@@ -108,6 +130,7 @@ class ParsedEvent:
     level: int = 0               # TP 级别（TP_HIT 时有效）
     tp_all: List[float] = field(default_factory=list)   # 全部止盈目标
     is_limit: bool = False       # 挂单（限价）信号：频道让你在特定区间挂单等成交
+    sl_move: bool = False        # 止损移位指令（允许止损进盈利区）
 
     def __repr__(self):
         return (f"<{self.kind} {self.symbol} {self.direction} "
@@ -140,6 +163,10 @@ def _clean(text: str) -> str:
         "開": "开", "閉": "闭",
     })
     t = t.translate(_T2S)
+    # 破折号 —— / — / – 统一成普通减号，否则多档止盈被截成单档
+    # （「止盈:3525——3620」以前只取到 3525，丢掉末档 3620）
+    t = t.replace("——", "-").replace("—", "-").replace("–", "-")
+    t = t.replace("－", "-")   # 全角减号
     t = t.replace("，", ",").replace("、", ",").replace("。", ".")
     t = t.replace("：", ":").replace("；", ";")
     # 数字之间的逗号当小数点：0,0269 → 0.0269
@@ -157,7 +184,8 @@ def _to_float(s: str) -> Optional[float]:
 def _parse_num_list(s: str) -> List[float]:
     """'0.425-0.41-0.3925' / '70000 71000 72000' → [0.425, 0.41, 0.3925]"""
     out = []
-    for part in re.split(r"[-\s~]+", s.strip()):
+    for part in re.split(r"[-\s~—–－]+", s.strip()):
+        part = part.strip().rstrip(",.")   # 去掉尾部逗号/点（正则把「3.12,止损」吃到的小尾巴）
         v = _to_float(part)
         if v is not None:
             out.append(v)
@@ -292,21 +320,67 @@ def parse(text: str) -> ParsedEvent:
         _m = SL_LOOSE_RE.search(t)
         if _m:
             sl_loose = _loose_price(_m, t)
+    # 止损移位：优先级低于标准止损，且要求带明确价位
+    sl_move = None
+    if not sl_m:
+        _mv = SL_MOVE_RE.search(t)
+        if _mv:
+            sl_move = _to_float(_mv.group(1))
+
+
+    # ===== 2026-11-23：裸币名 + 市价多/空 开仓（ch2 主流，无 # 号）=====
+    # 频道大量写「DOGE市价多」「portal0.36附近市价多」「XRP市价空」，没有 # 号，
+    # 以前 SYMBOL_RE 只认 #XXX → 整条丢。用户确认要认，但极严防误开：
+    # 只认「行首币名 + 市价/现价 + 多/空」精确结构；战绩词/描述词/非币名一律跳过。
+    if not symbol:
+        _bm = BARE_OPEN_RE.match(t)
+        if _bm:
+            _rawsym = _bm.group(1).upper()
+            _norm = normalize_symbol(_rawsym)
+            # 战绩/描述词一律不开（「XX市价多完美止盈」「市场情绪描述」）
+            _perfx = ("拿下", "倍", "收菜", "恭喜", "跟上", "入群", "会员", "内部群",
+                      "止盈", "盈利", "收益", "复盘", "连胜", "連勝", "无情", "無情",
+                      "完美", "可惜", "吓跑", "嚇跑", "卖飞", "賣飛", "结婚", "結婚",
+                      "涨麻", "漲麻", "起飞了", "起飛了", "已经", "已經", "昨晚")
+            # 「我的均价/进场价格」是开仓补充信息，不算战绩
+            if _norm and not any(k in t for k in _perfx):
+                if not direction:
+                    direction = "long" if _bm.group(2) == "多" else "short"
+                symbol = _rawsym
+                multi_note = "裸币名开仓（无#，行首精确匹配）"
+                log_nosym_open = True
+            else:
+                log_nosym_open = False
+        else:
+            log_nosym_open = False
+    else:
+        log_nosym_open = False
 
     # ---------- 1. 开仓信号：必须有 symbol + 方向 ----------
+    entry_mkt = ENTRY_MKT_RE.search(t)
+    _dir = direction
+    if not _dir and entry_mkt:
+        # 仅在「进场：市价（价）」存在时，认独立成词的 多单/空单 作方向
+        _has_long = bool(re.search(r"多单", t))
+        _has_short = bool(re.search(r"空单", t))
+        if _has_short and not _has_long:
+            _dir = "short"
+        elif _has_long and not _has_short:
+            _dir = "long"
+
     # 含「离场/止损了」的不当开仓信号（频道有时会写「现价多 已离场」）
     # 关键：必须先排掉战绩/广告/VIP 群消息。这些消息形如
     # 「傲冠VIP内部群今日获利第5单 #BIRB 现价空单 +109% 🚀 恭喜收米」，
     # 同样带 symbol + 方向词，旧版会当成新信号真开仓（历史实测 15 条）。
     # 止盈止损分支早就有 is_noise 判断，这里之前漏了。
-    if symbol and direction and not is_noise(t) and not any(k in t for k in CLOSE_KEYS):
+    if symbol and _dir and not is_noise(t) and not any(k in t for k in CLOSE_KEYS):
         norm = normalize_symbol(symbol)
         if not norm:
             # 非 USDT 本位（BTCUSDC/BTCBUSD 之类），不接
             return ParsedEvent(IGNORE, raw=raw,
                                note=f"{symbol} 不是 USDT 本位合约，跳过")
         ev = ParsedEvent(OPEN, symbol=norm,
-                         direction=direction, raw=raw, note=multi_note)
+                         direction=_dir, raw=raw, note=multi_note)
         # 挂单 = 限价单，频道给的「分批进场：3.13-3.08」是挂单区间。
         # 市价开仓会开在当前价，可能远离区间，所以单独标记出来交给上层决定
         ev.is_limit = "挂单" in t
@@ -326,13 +400,13 @@ def parse(text: str) -> ParsedEvent:
         else:
             # 「市價多 0.10089」这种紧跟方向的成交价：作入场参考，
             # 后续无币种止盈止损靠它反推归属（entry 为空时只能 FIFO 猜）
-            dp_m = DIR_PRICE_RE.search(t) or OPEN_PRICE_RE.search(t)
+            dp_m = entry_mkt or DIR_PRICE_RE.search(t) or OPEN_PRICE_RE.search(t)
             if dp_m:
                 ev.entry = _to_float(dp_m.group(1))
         return ev
 
     # ---------- 2. 止盈止损：有冒号+数字，且不是结果通知 ----------
-    if (tp_m or sl_m or tp_loose or sl_loose) and not is_noise(t):
+    if (tp_m or sl_m or tp_loose or sl_loose or sl_move) and not is_noise(t):
         # 战绩统计消息形如「获利：24单 止损：4单」，真实价格不会带「单」字。
         # 不拦的话止损价会被解析成 4.0，等于把止损设在 4 美元（形同裸奔）
         if re.search(r"[\d.,]+\s*单", t):
@@ -363,6 +437,10 @@ def parse(text: str) -> ParsedEvent:
                     ev.note = f"止盈多目标 {nums}，挂 TP3={nums[-1]}"
         if sl_m or sl_loose:
             ev.sl = _to_float(sl_m.group(1)) if sl_m else (sl_loose or [None])[0]
+        elif sl_move is not None:
+            ev.sl = sl_move
+            ev.sl_move = True
+            ev.note = (ev.note + " | 止损移位指令").strip(" |")
         if ev.tp is not None or ev.sl is not None:
             return ev
 
@@ -383,7 +461,41 @@ def parse(text: str) -> ParsedEvent:
                         "今日策略", "本周策略", "发车战绩")
     if any(k in t for k in PERFORMANCE_KEYS):
         return ParsedEvent(IGNORE, raw=raw, note="战绩回顾消息，非平仓指令")
-    if symbol and any(k in t for k in CLOSE_KEYS):
+
+    # ===== 2026-11-23：无币种的「明确离场指令」也能平仓 =====
+    # 频道喊「出局」「跑了」「成本出了」「已平仓」常不带 #币种。
+    # CLOSE 以前硬性要求 symbol → 这类全部 IGNORE → 频道喊走了程序还留仓。
+    # 用户设了 skip_new_if_position_open（一次一仓），无币种归属唯一持仓是安全的。
+    # 关键：只认「明确指令语气」，含建议/描述词的一律跳过，防止误平。
+    _nosym_exit = False
+    if not symbol:
+        _clear = any(k in t for k in (
+            "已平仓", "平仓了", "出局", "跑了", "成本出了", "成本出来",
+            "成本走了", "成本出", "扫保本", "已离场", "离场", "保本离场",
+            "全平", "清仓", "扫损"))
+        _advice = any(k in t for k in ADVICE_WORDS)
+        _describe = any(k in t for k in DESCRIBE_WORDS)
+        # 「离场」太泛（有「从进场到离场」这种广告），单独出现时要求短句
+        if _clear and not _advice and not _describe:
+            _nosym_exit = True
+    if _nosym_exit:
+        close_dir = ""
+        if "多单" in t or "做多" in t:
+            close_dir = "long"
+        elif "空单" in t or "做空" in t:
+            close_dir = "short"
+        return ParsedEvent(CLOSE, symbol="", direction=close_dir, raw=raw,
+                           note="无币种明确离场，交上层归属实际持仓")
+
+    # 2026-11-23：「TP3超额止盈 10倍收益已落袋 / TP2已触发平仓 五倍收益已落袋」
+    # 这类带精确币种 + 明确「已落袋」= 这一单彻底结束、全部平仓。
+    # 必须在 TP_HIT 分支之前判定，否则会被当成「只移损」→ 仓位没平、下一单来了旧仓还挂着。
+    # 反例「底仓格局…此单已完全落袋」带保留词 → 不判全平。
+    _done_exit = bool(symbol and any(k in t for k in ("已落袋", "落袋💵", "落袋💰"))
+                      and not any(k in t for k in
+                                  ("底仓", "底倉", "放飞", "放飛", "格局",
+                                   "留仓", "留倉", "继续持有", "繼續持有")))
+    if symbol and (any(k in t for k in CLOSE_KEYS) or _done_exit):
         norm = normalize_symbol(symbol)
         if norm:
             # 消息里明写方向时带上（「#BIO 空单出局」「多单提前止损离场」）。
@@ -398,13 +510,41 @@ def parse(text: str) -> ParsedEvent:
             return ParsedEvent(CLOSE, symbol=norm, direction=close_dir, raw=raw)
 
     # ---------- 5. 到达某个止盈目标 ----------
-    # 「TP1 止盈减仓」「TP2 已抵达」—— 不平仓，但要用来移动止损
-    tp_hit = re.search(r"TP\s*([123])", t, re.IGNORECASE)
-    if symbol and tp_hit:
-        norm = normalize_symbol(symbol)
-        if norm:
-            return ParsedEvent(TP_HIT, symbol=norm,
-                               level=int(tp_hit.group(1)), raw=raw)
+    # 频道三种写法都要认（2026-11-23 用户反馈「推送了到达TP1但日志没动静」）：
+    #   ① 「#SOL TP1」「TP2 已抵达」
+    #   ② 「止盈1單」「止盈2️⃣單」「止盈3拿下」= 第几档止盈成交
+    #   ③ 「#SOL 第一止盈拿下」「#AIO 第二止盈觸發」= 频道最常用的到达写法
+    #      （历史带币种 235 条，是 ch2 真正的主流写法）
+    # ② 的数字后面必须紧跟 单/️⃣/拿下/到/了，否则「止盈1.62-1.55」会被误判成 TP1
+    # ③ 要排除「接近第一止盈」（还没到）和「第一止盈修改為0.625」（那是价位）
+    level = 0
+    m = re.search(r"TP\s*([123])", t, re.IGNORECASE)
+    if m:
+        level = int(m.group(1))
+    if not level:
+        m = re.search(
+            r"止盈\s*([123])\s*(?:单|單|[️⃣]|拿下|到|了|✅)", t)
+        if m:
+            level = int(m.group(1))
+    if not level:
+        m = re.search(r"第\s*([123一二三])\s*次?\s*止盈", t)
+        if m:
+            _tail = t[m.end():m.end() + 6]
+            _before = t[max(0, m.start() - 6):m.start()]
+            _is_price = bool(re.search(r"[\d.,]", _tail))          # 后面跟数字 = 价位/修改
+            _not_yet = any(k in _before for k in
+                           ("接近", "臨近", "临近", "修改", "改為", "改为"))
+            if not _is_price and not _not_yet:
+                level = {"一": 1, "二": 2, "三": 3}.get(m.group(1)) or int(m.group(1))
+    if level:
+        if symbol:
+            norm = normalize_symbol(symbol)
+            if norm:
+                return ParsedEvent(TP_HIT, symbol=norm, level=level, raw=raw)
+        else:
+            # 没带币种：不猜归属（「止盈2單」也可能是别人的战绩），
+            # 但要把事件交出去，让 trader 打一行日志说明「为什么没动」
+            return ParsedEvent(TP_HIT, symbol="", level=level, raw=raw)
 
     return ParsedEvent(IGNORE, raw=raw, note="非信号消息")
 

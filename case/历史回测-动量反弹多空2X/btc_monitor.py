@@ -105,6 +105,9 @@ DEFAULT_CFG = {
         "server": "smtp.163.com", "port": 465, "use_ssl": True,
         "max_retries": 3,
         "strategy_label": "BTC动量策略 · SMA50过滤多头 1×做空",
+        # 邮件标题的短标签：标题刻意做短，避免 QQ 邮箱等客户端截断关键信息。
+        # 想改标题前缀就改这里（如 "BTC策略"）；完整策略名仍由 strategy_label 显示在正文。
+        "subject_tag": "BTC",
     },
     "binance": {
         "enabled": False, "use_testnet": True,
@@ -2033,14 +2036,20 @@ def main():
     }
 
     # ---- 邮件 ----
-    label = cfg["email"].get("strategy_label") or "BTC动量策略 · SMA50过滤多头 1×做空"
+    # 标题刻意做短：QQ 邮箱等客户端标题栏很窄，长标题会被截成「...持有做」，
+    # 关键信息（日期/信号/是否变仓）反而看不到。完整策略名和详情都在邮件正文里。
+    # 需要自定义短标签可配 email.subject_tag（默认 BTC）。
+    tag = cfg["email"].get("subject_tag") or "BTC"
+    _d = res["bar_date"]
+    _short_date = _d[5:] if len(_d) >= 10 else _d      # 2026-11-22 -> 11-22
+    _sig = sig_text(pos["dir"])
     if changes:
-        subject = "[%s] %s 【仓位变更】%s" % (label, res["bar_date"], "；".join(changes))
+        # changes 形如「做空 → 做多」，本身很短，直接放进标题
+        subject = "[%s] %s %s" % (tag, _short_date, "→".join(changes))
     elif pending:
-        subject = "[%s] %s 尚未参与 · 当前信号%s" % (
-            label, res["bar_date"], sig_text(pos["dir"]))
+        subject = "[%s] %s %s·未参与" % (tag, _short_date, _sig)
     else:
-        subject = "[%s] %s 持有%s · 仓位不变" % (label, res["bar_date"], sig_text(pos["dir"]))
+        subject = "[%s] %s %s·不变" % (tag, _short_date, _sig)
 
     log("      标题：%s" % subject)
 
