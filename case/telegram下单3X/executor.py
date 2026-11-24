@@ -143,9 +143,16 @@ class PendingStore:
         os.replace(tmp, self.path)
 
     def add(self, symbol: str, info: Dict[str, Any]):
-        self._data[symbol.upper()] = {
+        # 2026-11-24：amend 改单会再次 add 覆盖。以前每次都刷新 created_at，
+        # 导致「开仓后 N 分钟未收到真实止盈止损」的告警计时被改单重置（反复
+        # amend 就永远不告警），也让「仓位年龄」判断失真。改为保留首次创建时间。
+        key = symbol.upper()
+        prev = self._data.get(key) or {}
+        self._data[key] = {
             **info,
-            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "created_at": (info.get("created_at")
+                           or prev.get("created_at")
+                           or datetime.now().isoformat(timespec="seconds")),
         }
         self._save()
 
@@ -552,11 +559,21 @@ class Executor:
             tpp = sig.provisional_tp_pct / 100
 
             def calc_prov(base: float):
-                """兜底价位必须基于「实际成交价」算，否则 7% 会变成 5% 或 14%"""
-                if not provisional:
-                    return sig.sl, sig.tp1
+                """兜底价位基于实际成交价算；频道自带的止盈（末档 tp2）优先保留。
+
+                2026-11-23：以前只有 tp+sl 都齐（has_real_protection）才用频道止盈，
+                否则一律兜底 7% —— 导致「开仓自带止盈但缺止损」时 tp2 没挂上，
+                频道喊到末档时交易所挂的还是兜底价。现在 tp 与 sl 独立处理：
+                有频道止盈就用它（挂末档），只有缺失的那一边才用兜底。
+                """
                 s = base * (1 + slp) if direction == "short" else base * (1 - slp)
                 t = base * (1 - tpp) if direction == "short" else base * (1 + tpp)
+                # 频道自带止盈优先（无论 sl 是否齐全），避免 tp2 被兜底 7% 覆盖
+                if sig.tp1 is not None:
+                    t = sig.tp1
+                # 只有 tp+sl 都齐才用频道止损（方向校验要求两者都在）
+                if not provisional:
+                    return sig.sl, t
                 return s, t
 
             prov_sl, prov_tp = calc_prov(mark)   # dry-run 展示用，实盘会在成交后重算

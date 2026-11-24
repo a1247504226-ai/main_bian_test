@@ -42,6 +42,9 @@ class FakePending:
     def get(self, k):
         return dict(self._p[k]) if k in self._p else None
 
+    def all(self):
+        return {k: dict(v) for k, v in self._p.items()}
+
 
 class FakeEx:
     def __init__(self):
@@ -114,6 +117,276 @@ async def main():
     p1, p2 = await seq(t, ex, "TWO", [1, 2], "long", [100.0, 110.0])
     check("两档 TP1 止盈抬到111.1", p1 and abs(p1[1] - 111.1) < 1e-6, str(p1))
     check("两档 TP2 止盈=112.211", p2 and abs(p2[1] - 112.211) < 1e-4, str(p2))
+
+    # ---------------- 消息层：原文 → 移损（2026-11-23 用户反馈） ----------------
+    # 用户现象：频道 11:20 推「到达TP1」，日志里没有任何移动止损记录。
+    # 两个真因：① 「止盈1單」这种写法以前不认，整条 IGNORE；
+    #           ② 收到 TP_HIT 但没持仓/没币种时只打 debug，INFO 级别看不见。
+    import signal_parser as sp
+
+    e = sp.parse("止盈1單")
+    check("「止盈1單」识别为 TP1 到达", e.kind == sp.TP_HIT and e.level == 1,
+          f"kind={e.kind} level={e.level}")
+    e = sp.parse("止盈2️⃣單")
+    check("「止盈2️⃣單」识别为 TP2 到达", e.kind == sp.TP_HIT and e.level == 2,
+          f"kind={e.kind} level={e.level}")
+    e = sp.parse("#SOL TP1")
+    check("#SOL TP1 带币种", e.kind == sp.TP_HIT and e.symbol == "SOLUSDT",
+          f"{e.kind} {e.symbol}")
+
+    t, ex = make_trader()
+    ex.pending.add("SOLUSDT", {"direction": "long", "entry": 95.0, "sl": 90.0,
+                               "tp": 110.0, "tp_all": [100.0, 105.0, 110.0],
+                               "status": "protected"})
+    before = len(ex.amends)
+    await t.on_message("#SOL TP1", 1)
+    moved = ex.amends[before] if len(ex.amends) > before else None
+    check("原文「#SOL TP1」走完 → 真的移损到 99.5", moved and abs(moved[2] - 99.5) < 1e-6,
+          str(moved))
+
+    t, ex = make_trader()
+    ex.pending.add("SOLUSDT", {"direction": "long", "entry": 95.0, "sl": 90.0,
+                               "tp": 110.0, "tp_all": [100.0, 105.0, 110.0],
+                               "status": "protected"})
+    before = len(ex.amends)
+    n_skip = t.stats["skip"]
+    await t.on_message("止盈2單", 2)      # 没币种，不能猜归属
+    check("无币种「止盈2單」不乱移损（只记日志+跳过）",
+          len(ex.amends) == before and t.stats["skip"] == n_skip + 1,
+          f"amends={len(ex.amends)-before} skip+{t.stats['skip']-n_skip}")
+
+    e = sp.parse("#SOL 第一止盈拿下")
+    check("「#SOL 第一止盈拿下」= TP1 到达", e.kind == sp.TP_HIT and e.symbol == "SOLUSDT"
+          and e.level == 1, f"{e.kind} {e.symbol} L{e.level}")
+    e = sp.parse("#MU 接近第一止盈位")
+    check("「接近第一止盈」不算到达", e.kind != sp.TP_HIT, f"kind={e.kind}")
+    e = sp.parse("#EPIC 第一止盈修改為0.625")
+    check("「第一止盈修改為价」不算到达", e.kind != sp.TP_HIT, f"kind={e.kind}")
+
+    t, ex = make_trader()
+    ex.pending.add("SOLUSDT", {"direction": "long", "entry": 95.0, "sl": 90.0,
+                               "tp": 110.0, "tp_all": [100.0, 105.0, 110.0],
+                               "status": "protected"})
+    before = len(ex.amends)
+    await t.on_message("#SOL 第一止盈拿下", 9)
+    moved = ex.amends[before] if len(ex.amends) > before else None
+    check("原文「#SOL 第一止盈拿下」→ 止损真的到 99.5",
+          moved and abs(moved[2] - 99.5) < 1e-6, str(moved))
+
+    # 开仓写法「进场：市价（价）」+ 独立多单/空单（ch2 历史 17 条）
+    e = sp.parse("#AIXBT 多单\n进场：市价（0.10307）-0.102")
+    check("「#AIXBT 多单/进场：市价（价）」识别为多单开仓",
+          e.kind == sp.OPEN and e.direction == "long"
+          and abs((e.entry or 0) - 0.10307) < 1e-9,
+          f"{e.kind} {e.direction} entry={e.entry}")
+    e = sp.parse("#ARC 空单\n进场：市价（0.0478）-0.0485")
+    check("「#ARC 空单/进场：市价（价）」识别为空单开仓",
+          e.kind == sp.OPEN and e.direction == "short"
+          and abs((e.entry or 0) - 0.0478) < 1e-9,
+          f"{e.kind} {e.direction} entry={e.entry}")
+    e = sp.parse("#H 多单 +100% 恭喜收米")
+    check("战绩「#H 多单 +100%」不当开仓", e.kind != sp.OPEN, f"kind={e.kind}")
+
+    # ---- 止损移位（频道喊「止损移至X」，含移进盈利区）----
+    e = sp.parse("#SOL 获利中 止损移至80.2")
+    check("「止损移至80.2」识别为移损 sl_move",
+          e.kind == sp.TPSL and e.sl == 80.2 and getattr(e, "sl_move", False),
+          f"{e.kind} sl={e.sl} move={getattr(e, 'sl_move', False)}")
+    e = sp.parse("#X 止损：80000")
+    check("首次挂止损「止损：80000」不算移损",
+          e.kind == sp.TPSL and not getattr(e, "sl_move", False),
+          f"move={getattr(e, 'sl_move', False)}")
+    e = sp.parse("#X 接近止损位 80000")
+    check("「接近止损位」讨论不算移损", e.kind != sp.TPSL, f"kind={e.kind}")
+
+    t, ex = make_trader()
+    ex.pending.add("SOLUSDT", {"direction": "long", "entry": 75.0, "sl": 70.0,
+                               "tp": 90.0, "tp_all": [80.0, 85.0, 90.0],
+                               "status": "protected"})
+    before = len(ex.amends)
+    await t.on_message("#SOL 获利中 止损移至80.2", 90)
+    moved = ex.amends[before] if len(ex.amends) > before else None
+    # 单发 SL：用当前 TP=90 补齐，SL 更新到 80.2，relaxed=True（已在盈利区）
+    check("移损到盈利区：SL 真改到 80.2 且 relaxed",
+          moved and abs(moved[2] - 80.2) < 1e-6 and moved[4] is True,
+          str(moved))
+
+    # ---- 全平信号 vs 减仓信号 必须区分 ----
+    e = sp.parse("#CHZ 全部止盈拿下！")
+    check("「全部止盈拿下」= CLOSE 全平", e.kind == sp.CLOSE, f"kind={e.kind}")
+    e = sp.parse("#BTC 止盈出局")
+    check("「止盈出局」= CLOSE 全平", e.kind == sp.CLOSE, f"kind={e.kind}")
+    e = sp.parse("#SOL 第一止盈拿下")
+    check("「第一止盈拿下」仍是 TP_HIT 不是全平", e.kind == sp.TP_HIT, f"kind={e.kind}")
+    e = sp.parse("#BTC TP1 止盈减仓")
+    check("「TP1 止盈减仓」仍是 TP_HIT 不是全平", e.kind == sp.TP_HIT, f"kind={e.kind}")
+
+    # ---- 「已落袋 + 等下一单」= 确定性全平，不能被当 TP_HIT 只移损 ----
+    e = sp.parse("#AI16Z/USDT TP3超额止盈 10倍收益已落袋💵 兄弟们等待下一张新单布局")
+    check("「TP3超额止盈 10倍收益已落袋」= CLOSE 全平", e.kind == sp.CLOSE, f"kind={e.kind}")
+    e = sp.parse("#BROCCOLI/USDT TP2 已触发平仓 五倍收益已落袋💵 等我下一张新单")
+    check("「TP2已触发平仓 收益已落袋」= CLOSE 全平", e.kind == sp.CLOSE, f"kind={e.kind}")
+    e = sp.parse("#IN TP1止盈已触发 带好保本 没吃到等下一单")
+    check("「带好保本+等下一单」仍是 TP_HIT 不全平", e.kind == sp.TP_HIT, f"kind={e.kind}")
+    e = sp.parse("#H 底仓格局 此单已完全落袋 等明天重新发车")
+    check("「底仓格局…已完全落袋」不误全平", e.kind != sp.CLOSE, f"kind={e.kind}")
+
+    # ---- 无币种明确离场：归属唯一持仓（用户选的「离场没及时平」）----
+    e = sp.parse("出局 又被假突破骗了")
+    check("无币种「出局」识别为 CLOSE", e.kind == sp.CLOSE and not e.symbol,
+          f"{e.kind} sym={e.symbol}")
+    e = sp.parse("稳健sol可以成本出来")
+    check("建议「稳健可以成本出来」不是 CLOSE（防误平）", e.kind != sp.CLOSE, f"kind={e.kind}")
+    e = sp.parse("从进场到离场 真正一对一陪你盯盘")
+    check("广告「从进场到离场」不是 CLOSE（防误平）", e.kind != sp.CLOSE, f"kind={e.kind}")
+    e = sp.parse("突破出局")
+    check("无币种「突破出局」识别为 CLOSE", e.kind == sp.CLOSE, f"kind={e.kind}")
+
+    # ---- 裸币名+市价多/空开仓（ch2 主流，无#；极严防战绩误开）----
+    e = sp.parse("DOGE市价多")
+    check("裸币名「DOGE市价多」= OPEN long", e.kind == sp.OPEN
+          and e.symbol == "DOGEUSDT" and e.direction == "long",
+          f"{e.kind} {e.symbol} {e.direction}")
+    e = sp.parse("XRP市价空")
+    check("裸币名「XRP市价空」= OPEN short", e.kind == sp.OPEN
+          and e.symbol == "XRPUSDT" and e.direction == "short",
+          f"{e.kind} {e.symbol} {e.direction}")
+    e = sp.parse("portal0.36附近市价多")
+    check("裸币名+价位「portal0.36附近市价多」= OPEN", e.kind == sp.OPEN
+          and e.symbol == "PORTALUSDT", f"{e.kind} {e.symbol}")
+    # 战绩/描述绝不能误开
+    for _bad in ("MEW市价多完美止盈 6倍拿下", "RATS市价多单完美止盈",
+                 "屎币好猛啊 发个市价多都涨麻了", "昨晚给你们推荐了62000市价空单"):
+        check("战绩不误开「%s」" % _bad[:12], sp.parse(_bad).kind != sp.OPEN,
+              sp.parse(_bad).kind)
+
+    # ---- 频道特性：繁简混写（ch1 也有 42 条繁体止損，2026-11-23 补）----
+    e = sp.parse("止損：0.145")
+    check("繁体「止損：0.145」识别为 TPSL sl=0.145",
+          e.kind == sp.TPSL and e.sl == 0.145, f"{e.kind} sl={e.sl}")
+    e = sp.parse("止盈1單")
+    check("繁体「止盈1單」识别为 TP1 到达", e.kind == sp.TP_HIT and e.level == 1,
+          f"{e.kind} L{e.level}")
+    e = sp.parse("#BTC 止盈：70000 止損：68000")
+    check("繁简混写信号 tp/sl 都解析到",
+          e.kind == sp.TPSL and e.tp == 70000.0 and e.sl == 68000.0,
+          f"{e.kind} tp={e.tp} sl={e.sl}")
+
+    # ---- 频道喊的档位 > 信号档位数 → 钳制到末档（ch2 两档信号喊TP3）----
+    t, ex = make_trader()
+    ex.pending.add("CLAMP", {"direction": "long", "entry": 95.0, "sl": 90.0,
+                             "tp": 110.0, "tp_all": [100.0, 110.0],
+                             "status": "protected"})
+    before = len(ex.amends)
+    await t._handle_tp_hit(SimpleNamespace(symbol="CLAMP", level=3))
+    clamped = ex.amends[before] if len(ex.amends) > before else None
+    check("2档信号喊TP3→按末档TP2处理(sl=109.45,不跳过)",
+          clamped and abs(clamped[2] - 109.45) < 1e-6, str(clamped))
+    t, ex = make_trader()
+    ex.pending.add("E", {"direction": "long", "entry": 95.0, "sl": 90.0,
+                         "tp": 110.0, "tp_all": [], "status": "protected"})
+    before = len(ex.amends)
+    await t._handle_tp_hit(SimpleNamespace(symbol="E", level=3))
+    check("档位清单为空仍跳过（不误动）", len(ex.amends) == before,
+          f"amends+{len(ex.amends)-before}")
+
+    # ---- 开仓自带止盈时挂末档 tp2（即使缺止损也别降级成兜底7%）----
+    import executor as _ex
+    _sig = _ex.Signal(symbol="X", direction="long", tp1=115.0, sl=None,
+                      leverage=3, margin_pct=49)
+    check("只有tp的Signal保留末档tp1=115", _sig.tp1 == 115.0,
+          f"tp1={_sig.tp1}")
+    # 源码守卫：calc_prov 必须有「有sig.tp1就用它」这行，防止以后回退
+    import inspect as _ins
+    _src = _ins.getsource(_ex.Executor.open)
+    check("calc_prov 优先用频道止盈（不降级兜底）",
+          "if sig.tp1 is not None:" in _src and "t = sig.tp1" in _src,
+          "缺 sig.tp1 优先逻辑")
+
+    # ---- 破折号/尾逗号分隔的多档止盈（2026-11-23 找bug）----
+    e = sp.parse("止盈:3525——3620")
+    check("破折号「止盈:3525——3620」取末档3620且2档",
+          e.kind == sp.TPSL and e.tp == 3620.0 and e.tp_all == [3525.0, 3620.0],
+          f"tp={e.tp} all={e.tp_all}")
+    e = sp.parse("止盈：0.09935—0.10245—0.10624")
+    check("单破折号三档取末档0.10624且3档",
+          e.kind == sp.TPSL and e.tp == 0.10624 and len(e.tp_all) == 3,
+          f"tp={e.tp} all={e.tp_all}")
+    e = sp.parse("止盈3.06-3.12，止损2.85")
+    check("尾逗号「止盈3.06-3.12,止损」不丢末档3.12",
+          e.kind == sp.TPSL and e.tp == 3.12 and e.tp_all == [3.06, 3.12],
+          f"tp={e.tp} all={e.tp_all}")
+    e = sp.parse("止盈：0,0269-0,026-0,025")
+    check("欧洲小数逗号多档不受影响",
+          e.kind == sp.TPSL and e.tp == 0.025 and e.tp_all == [0.0269, 0.026, 0.025],
+          f"tp={e.tp} all={e.tp_all}")
+
+    # ---- 取现价失败不再永久放弃移损（网络抖动）----
+    import asyncio as _a
+    from types import SimpleNamespace as _SN
+    class _C:
+        def get_mark_price(self, sym):
+            raise Exception("网络抖动")
+    class _ExMark:
+        dry_run = False
+        def __init__(self):
+            self.amends = []
+            self.c = _C()
+        def amend_protection(self, sym, tp, sl, ta=None, relaxed=False):
+            self.amends.append((sym, tp, sl))
+            return _SN(ok=True, error="")
+        def _critical(self, *a, **k): pass
+        def _alert(self, *a, **k): pass
+    _cfg = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300,
+                           print_positions_on_start=False, max_signal_age_sec=600)
+    _exm = _ExMark()
+    _tm = tradermod.Trader.__new__(tradermod.Trader)
+    import time as _time
+    _tm.cfg = _cfg; _tm.ex = _exm; _tm.notify = None; _tm.notifier = None
+    _tm._lock = _a.Lock(); _tm.sim_close = False; _tm._msg_age = None
+    _tm._now = _time.time; _tm.buf = sp.TPSLBuffer(90)
+    _tm.stats = {k: 0 for k in ("msg","skip","close","fail","ignore","amend","open","trail")}
+    _tm._warned = set(); _tm._last_open_sym = ""; _tm._last_open_ts = 0.0
+    class _FP:
+        def __init__(s): s._p = {}
+        def add(s,k,v): s._p[k] = dict(v)
+        def get(s,k): return dict(s._p[k]) if k in s._p else None
+    _exm.pending = _FP()
+    _exm.pending.add("MKUSDT", {"direction":"long","entry":95.0,"sl":90.0,
+                                "tp":110.0,"tp_all":[100.0,105.0,110.0],
+                                "status":"protected"})
+    await _tm._handle_tp_hit(_SN(symbol="MKUSDT", level=1))
+    check("取现价失败仍执行移损（不永久放弃）",
+          len(_exm.amends) == 1 and _tm.stats["skip"] == 0,
+          f"amends={len(_exm.amends)} skip={_tm.stats['skip']}")
+
+    # ---- amend 不重置 created_at（否则告警计时/仓位年龄失真）----
+    import tempfile as _tf, time as _t2
+    import executor as _ex2
+    _pf = _tf.mktemp(suffix=".json")
+    _ps = _ex2.PendingStore(_pf)
+    _ps.add("CATEST", {"status": "provisional", "direction": "long", "entry": 100})
+    _c1 = _ps.get("CATEST")["created_at"]
+    _t2.sleep(1.05)
+    _ps.add("CATEST", {"status": "protected", "direction": "long", "entry": 100,
+                       "sl": 95, "tp": 110, "tp_all": [100, 110]})
+    _c2 = _ps.get("CATEST")["created_at"]
+    check("amend 后 created_at 不被重置", _c1 == _c2, f"{_c1} vs {_c2}")
+    check("amend 后 status 正确变 protected",
+          _ps.get("CATEST")["status"] == "protected", _ps.get("CATEST")["status"])
+    try:
+        os.unlink(_pf)
+    except Exception:
+        pass
+
+    # ---- _current_side 异常时返回 "" 不是 None ----
+    class _BadC:
+        def get_positions(self, sym):
+            raise Exception("查询失败")
+    _tm2 = tradermod.Trader.__new__(tradermod.Trader)
+    _tm2.ex = SimpleNamespace(dry_run=False, c=_BadC())
+    _cs = _tm2._current_side("XUSDT")
+    check("_current_side 异常时返回空串而非 None", _cs == "", repr(_cs))
 
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")

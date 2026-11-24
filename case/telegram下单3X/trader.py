@@ -34,6 +34,10 @@ from risk import RiskLimits, RiskManager
 LOG_FMT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 log = logging.getLogger("trader")
 
+# 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
+# （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
+BUILD = "2026-11-24.1"
+
 
 def setup_logging(cfg: Config, verbose=False):
     os.makedirs(cfg.log_dir, exist_ok=True)
@@ -170,15 +174,19 @@ class Trader:
         if entry <= 0 or (ev.sl is None and ev.tp is None):
             return False
         direction = (info.get("direction") or "").lower()
+        # 止损移位指令允许把止损放进盈利区（多单滑到 entry 上方 / 空单下方），
+        # 但距离校验仍保留：防止把别的币价位串过来（entry=75 收到 SL=800 直接拒）。
+        allow_move = bool(getattr(ev, "sl_move", False))
         if ev.sl is not None:
             d = abs(ev.sl - entry) / entry
-            if not (0.005 < d <= 0.25):
+            if not (0.001 < d <= (0.50 if allow_move else 0.25)):
                 return False
-            # 方向：多单 SL 应低于 entry，空单 SL 应高于 entry
-            if direction == "long" and ev.sl >= entry:
-                return False
-            if direction == "short" and ev.sl <= entry:
-                return False
+            if not allow_move:
+                # 首次挂止损：多单 SL 必须在 entry 下方，空单反之
+                if direction == "long" and ev.sl >= entry:
+                    return False
+                if direction == "short" and ev.sl <= entry:
+                    return False
         if ev.tp is not None:
             d = abs(ev.tp - entry) / entry
             if not (0.005 < d <= 0.60):
@@ -242,6 +250,19 @@ class Trader:
                     self._msg_age = None
             ev = sp.parse(text)
 
+            # 每条消息都留一行「解析结果」痕迹（2026-11-23 用户排查「推送TP1但日志没动静」）：
+            # 以前解析成 IGNORE 的消息完全不落日志，事后无法判断到底是没收到、
+            # 还是收到了没认出来。非 IGNORE 一律记；IGNORE 只在带止盈/TP 关键词时记。
+            _brief = (text or "").replace("\n", " ")[:70]
+            if ev.kind != sp.IGNORE:
+                log.info("📨 #%s %s %s%s | %s", msg_id, ev.kind,
+                         ev.symbol or "-",
+                         f" L{ev.level}" if ev.level else "", _brief)
+            elif any(k in (text or "") for k in
+                     ("TP", "tp", "止盈", "止損", "止损", "到達", "到达", "到TP")):
+                log.info("📨 #%s IGNORE（含止盈关键词但没识别成信号）| %s",
+                         msg_id, _brief)
+
             if ev.kind == sp.OPEN:
                 # 归属标记只在「开仓真正成功」时更新（在 _handle_open 里做）。
                 # 不能在这里无条件记：一条被风控拒/保证金不足/排除词跳过的开仓信号
@@ -271,7 +292,11 @@ class Trader:
                 return ""
             return (poss[0].get("side") or "").lower()
         except Exception as e:
+            # 2026-11-24：以前这里没有 return，隐式返回 None（函数签名承诺 str）。
+            # 当前调用点都靠 falsy 判断侥幸没崩，但类型是错的，且未来一旦有
+            # cur.upper() 之类的调用就会 AttributeError。返回 ""（未知=无仓语义）。
             log.debug("查询 %s 持仓失败: %s", sym, e)
+            return ""
             return ""
 
     def _open_positions(self):
@@ -422,9 +447,10 @@ class Trader:
                 self.stats["ignore"] += 1
                 return
 
-        log.info("📥 开仓信号 %s %s%s%s", sym, ev.direction,
+        log.info("📥 开仓信号 %s %s%s%s%s", sym, ev.direction,
                  "（来自消息编辑）" if from_edit else "",
-                 " 🟡轻仓小仓位" if is_light else "")
+                 " 🟡轻仓小仓位" if is_light else "",
+                 f" [{ev.note}]" if ev.note and "裸币名" in ev.note else "")
         # 轻仓单：用 light_* 覆盖杠杆/保证金，其余（止盈止损、入场位、tp_all、
         # 兜底百分比）完全照常。常规单仍用 config 的 leverage/margin_pct。
         use_lev = self.cfg.light_leverage if is_light else self.cfg.leverage
@@ -656,9 +682,38 @@ class Trader:
               下次同档到达可继续上移（追踪止盈）
         """
         sym = ev.symbol
+        if not sym:
+            # 以前这里什么都不记，用户看到频道喊「到达TP1」但日志一片空白。
+            # 但频道里「這個位置可以作為第一止盈對待」这类讨论占 1/4，
+            # 全部 INFO 会把日志刷满 → 只有带「完成语义」的才提到 INFO，
+            # 纯讨论留 DEBUG（不移动任何仓位，只计数）
+            _raw = ev.raw or ""
+            _real = any(k in _raw for k in
+                        ("拿下", "觸發", "触发", "到達", "到达", "抵達", "抵达",
+                         "止盈了", "落袋", "\u2705"))
+            _brief = _raw[:60].replace("\n", " ")
+            if _real:
+                log.info("📈 收到 TP%d 到达通知，但消息里没带币种（原文：%s）—— "
+                         "无法确定是哪个仓，本次不移动止损", ev.level, _brief)
+            else:
+                log.debug("TP%d 讨论性消息，无币种，忽略：%s", ev.level, _brief)
+            self.stats["skip"] += 1
+            return
+        log.info("📈 收到 TP%d 到达通知：%s", ev.level, sym)
+
+        # 旧通知不追：断线重连时 TG 会补发停机期间的「第一止盈拿下」，
+        # 若这期间我们已经反手开了新仓，拿旧 TP 去移损等于给新仓挂错止损
+        max_age = getattr(self.cfg, "max_signal_age_sec", 0) or 0
+        if max_age > 0 and self._msg_age is not None and self._msg_age > max_age:
+            log.warning("跳过 %s TP%d 移动止损：通知已发出 %.0f 秒（上限 %d 秒），"
+                        "价格可能已远离，保留当前止损",
+                        sym, ev.level, self._msg_age, max_age)
+            self.stats["skip"] += 1
+            return
         info = self.ex.pending.get(sym)
         if not info:
-            log.debug("TP%d 到达但 %s 不在待管理列表（没持仓），忽略", ev.level, sym)
+            log.info("%s 收到 TP%d 通知，但本地没有该币的持仓记录（没持仓/已平），忽略",
+                     sym, ev.level)
             self.stats["skip"] += 1
             return
         if info.get("status") != "protected":
@@ -675,24 +730,33 @@ class Trader:
             return
 
         tp_all = info.get("tp_all") or []
-        if not tp_all or ev.level > len(tp_all):
-            log.warning("%s 收到 TP%d 通知但目标价不全 %s，忽略",
-                        sym, ev.level, tp_all)
+        if not tp_all:
+            log.warning("%s 收到 TP%d 通知但目标价清单为空，忽略", sym, ev.level)
             self.ex._critical(
-                f"⚠️ {sym} 收到 TP{ev.level} 通知，但目标价清单不全 {tp_all or '空'}\n"
+                f"⚠️ {sym} 收到 TP{ev.level} 通知，但目标价清单为空\n"
                 f"   本次移动止损已跳过，请手动确认止损位置",
                 key=f"trail_notarget_{sym}")
             self.stats["skip"] += 1
             return
 
-        target = tp_all[ev.level - 1]
-        tp3 = tp_all[-1]
+        n = len(tp_all)
+        # 2026-11-23：ch2 多数信号只有 2 档（tp1/tp2），但频道常喊「第三止盈」。
+        # 以前 ev.level>n 直接跳过 → 末档追踪止盈不执行，仓位挂在旧止盈上。
+        # 现在按「频道喊到或超过末档 = 末档到达」处理，钳制到 n。
+        # 只有档位清单为空才跳过（上面已处理）。
+        effective_level = min(ev.level, n)
+        if ev.level > n:
+            log.info("%s 收到 TP%d 通知，但该仓只有 %d 档，按末档 TP%d 处理",
+                     sym, ev.level, n, n)
+        level = effective_level
+
+        target = tp_all[level - 1]
+        tp3 = tp_all[-1]                      # 末档目标（2 档时是 TP2，3 档时是 TP3）
         direction = info.get("direction", "")
         cur_sl = info.get("sl")
         entry = info.get("entry")
-        n = len(tp_all)
-        is_last = ev.level >= n                 # 末档（TP3 或唯一 TP）
-        is_second_last = (n >= 2 and ev.level == n - 1)   # 倒数第二档（TP2）
+        is_last = level >= n                  # 末档（2档是TP2 / 3档是TP3 / 1档是TP1）
+        is_second_last = (n >= 2 and level == n - 1)   # 倒数第二档
 
         # 回放模拟：旧行为是到末档就直接平仓释放槽位。
         # 新策略要求末档继续持有并追踪止盈，所以默认不再模拟平仓；
@@ -704,7 +768,7 @@ class Trader:
                 pass
             self.ex.pending.remove(sym)
             self.stats["close"] += 1
-            log.info("🎯 %s 到达末档 TP%d，按回放配置模拟平仓，释放仓位槽", sym, ev.level)
+            log.info("🎯 %s 到达末档 TP%d，按回放配置模拟平仓，释放仓位槽", sym, level)
             return
 
         # 当前挂着的止盈价（此前可能已被上移过）
@@ -715,13 +779,13 @@ class Trader:
             # 末档：在当前止盈价基础上再上移 1%，继续吃趋势
             new_tp = cur_tp * up
             log.info("%s 到达末档 TP%d，止盈再上移 1%%：%.8g → %.8g（继续持有博趋势）",
-                     sym, ev.level, cur_tp, new_tp)
+                     sym, level, cur_tp, new_tp)
         elif is_second_last:
             # 倒数第二档（TP2）：止盈必须先抬到末档 TP3 上方 1%，
             # 否则价格走到 TP3 时止盈单直接成交平仓，「末档再上移」根本执行不到
             new_tp = tp3 * up
             log.info("%s 到达倒数第二档 TP%d，止盈抬到末档 TP3 上方 1%%：%.8g → %.8g",
-                     sym, ev.level, cur_tp, new_tp)
+                     sym, level, cur_tp, new_tp)
         else:
             new_tp = tp3                        # TP1：止盈保持 TP3
 
@@ -734,14 +798,14 @@ class Trader:
             new_sl = target * 1.005
             if cur_sl and new_sl >= cur_sl:
                 log.info("%s TP%d 到达，新止损 %.8g 不优于当前 %.8g，保持不动",
-                         sym, ev.level, new_sl, cur_sl)
+                         sym, level, new_sl, cur_sl)
                 self.stats["skip"] += 1
                 return
         else:
             new_sl = target * 0.995
             if cur_sl and new_sl <= cur_sl:
                 log.info("%s TP%d 到达，新止损 %.8g 不优于当前 %.8g，保持不动",
-                         sym, ev.level, new_sl, cur_sl)
+                         sym, level, new_sl, cur_sl)
                 self.stats["skip"] += 1
                 return
 
@@ -753,9 +817,9 @@ class Trader:
             if bad:
                 log.warning("%s TP%d 价位异常：目标 %.6g，入场 %.6g，"
                             "算出的止损 %.6g 超出 ±50%% 边界，跳过移动止损",
-                            sym, ev.level, target, entry, new_sl)
+                            sym, level, target, entry, new_sl)
                 self.ex._critical(
-                    f"⚠️ {sym} TP{ev.level} 价位异常\n"
+                    f"⚠️ {sym} TP{level} 价位异常\n"
                     f"   目标价 {target:.6g}，入场 {entry:.6g}\n"
                     f"   算出的止损 {new_sl:.6g} 超出 ±50%，已跳过\n"
                     f"   当前仍是旧止损 {cur_sl}",
@@ -783,9 +847,9 @@ class Trader:
                 if mark_now > 0 and wrong_side:
                     log.info("%s TP%d 新止损 %.8g 在现价 %.8g 的错误一侧，"
                              "价格未到目标/已反弹，跳过移损（保留当前止损 %.8g）",
-                             sym, ev.level, new_sl, mark_now, cur_sl)
+                             sym, level, new_sl, mark_now, cur_sl)
                     self.ex._critical(
-                        f"⚠️ {sym} TP{ev.level} 移动止损已跳过\n"
+                        f"⚠️ {sym} TP{level} 移动止损已跳过\n"
                         f"   新止损 {new_sl:.8g} 落在现价 {mark_now:.8g} 的错误一侧，"
                         f"说明价格未到目标或已反弹\n"
                         f"   当前止损 {cur_sl} 保持不变，仓位仍有保护",
@@ -793,23 +857,26 @@ class Trader:
                     self.stats["skip"] += 1
                     return
             except Exception as e:
-                log.warning("%s TP%d 取现价失败，跳过本次移损: %s", sym, ev.level, e)
-                self.stats["skip"] += 1
-                return
+                # 2026-11-23：取现价失败不再放弃移损。频道不会重发 TP 通知，
+                # 一次网络抖动就 return = 永久错过这次移损、止损停在旧位。
+                # 现价预检只是「省一次白烧权重」的优化，不是正确性前提；
+                # executor.amend 的 relaxed 校验（sl<tp）+ 失败回滚已兜底。
+                log.warning("%s TP%d 取现价失败（%s），跳过现价预检、继续执行移损",
+                            sym, level, e)
 
         log.info("🎯 %s 到达 TP%d(%.8g)，止损上移到 %.8g，止盈挂 %.8g%s",
-                 sym, ev.level, target, new_sl, new_tp,
-                 "（末档追踪 +1%）" if is_last else "（继续博 TP3）")
+                 sym, level, target, new_sl, new_tp,
+                 "（末档追踪 +1%）" if is_last else f"（继续博 TP{min(n, 3)}）")
         try:
             r = await asyncio.to_thread(
                 self.ex.amend_protection, sym, new_tp, new_sl, new_tp_all, True)
         except Exception as e:
             # 移动止损抛异常也要重试，否则止损永远停在旧位置
-            log.exception("%s TP%d 移动止损异常: %s", sym, ev.level, e)
+            log.exception("%s TP%d 移动止损异常: %s", sym, level, e)
             self.stats["fail"] += 1
             self.buf.restore(sym, new_tp, new_sl, new_tp_all, relaxed=True)
             self.ex._critical(
-                f"⚠️ {sym} TP{ev.level} 移动止损异常：{e}\n"
+                f"⚠️ {sym} TP{level} 移动止损异常：{e}\n"
                 f"   已放回重试队列，当前止损仍在旧位置",
                 key=f"trail_err_{sym}")
             return
@@ -819,22 +886,55 @@ class Trader:
             self.stats["fail"] += 1
             # 移动止损失败必须重试：否则止损永远停在旧位置，风险敞口一直扩大
             log.warning("%s TP%d 移动止损失败（%s），放入缓存等重试",
-                        sym, ev.level, r.error)
+                        sym, level, r.error)
             self.buf.restore(sym, new_tp, new_sl, new_tp_all, relaxed=True)
 
+    def _actual_positions(self):
+        """账户当前所有实际持仓（用于无币种离场归属）"""
+        try:
+            if getattr(self.ex, "dry_run", False):
+                return list(self.ex.dry.all())
+            return list(self.ex.c.get_positions())
+        except Exception as e:
+            log.warning("查询实际持仓失败: %s", e)
+            return []
+
     async def _handle_close(self, ev: sp.ParsedEvent):
+        sym = ev.symbol
+        # 2026-11-23：频道喊「出局/跑了/成本出了」常不带 #币种。
+        # 用户设了 skip_new_if_position_open（一次一仓），归属唯一持仓是安全的；
+        # 多仓时不猜，告警让手动平 —— 猜错会平掉好仓。
+        if not sym:
+            poss = self._actual_positions()
+            if len(poss) == 1:
+                sym = (poss[0].get("symbol") or "").upper()
+                log.info("离场信号无币种，归属唯一实际持仓 %s", sym)
+            elif len(poss) > 1:
+                detail = "、".join(str(p.get("symbol")) for p in poss[:5])
+                log.warning("离场信号无币种，但账户有 %d 个持仓（%s），无法确定平哪个，跳过",
+                            len(poss), detail)
+                self.ex._critical(
+                    f"⚠️ 收到离场信号但没带币种，账户有 {len(poss)} 个持仓（{detail}），"
+                    f"已跳过不猜。请手动执行：python main.py close --symbol <币种>",
+                    key="close_nosym_ambiguous")
+                self.stats["skip"] += 1
+                return
+            else:
+                log.info("离场信号无币种，但账户当前无持仓，跳过")
+                self.stats["skip"] += 1
+                return
         # 方向对不上就不平：频道的旧仓离场通知会滞后发出，
         # 若这期间我们已按新信号反手开了仓，平掉的就是好仓（误平仓）
         if ev.direction:
-            cur = self._current_side(ev.symbol)
+            cur = self._current_side(sym)
             if cur and cur != ev.direction:
                 log.info("%s 离场信号方向 %s 与当前持仓 %s 不符，跳过（防误平新仓）",
-                         ev.symbol, ev.direction.upper(), cur.upper())
+                         sym, ev.direction.upper(), cur.upper())
                 self.stats["skip"] += 1
                 return
-        log.info("📤 离场信号 %s%s", ev.symbol,
+        log.info("📤 离场信号 %s%s", sym,
                  f"（{ev.direction.upper()}）" if ev.direction else "")
-        r = await asyncio.to_thread(self.ex.close, ev.symbol, "tg-signal")
+        r = await asyncio.to_thread(self.ex.close, sym, "tg-signal")
         if r.ok:
             self.stats["close"] += 1
         elif r.error and "无持仓" in r.error:
@@ -1281,8 +1381,10 @@ def main():
         print("⚠️  --fetch 强制使用 DRY-RUN（历史信号不能用来真下单）")
         cfg.dry_run = True
     setup_logging(cfg, args.verbose)
+    log.info("启动 版本 %s | 目录 %s", BUILD, os.getcwd())
 
     print("=" * 64)
+    print(f"  版本:   {BUILD}")
     print(f"  环境:   {cfg.env_name}")
     print(f"  地址:   {cfg.base_url}")
     print(f"  模式:   {'DRY-RUN 只打印' if cfg.dry_run else 'LIVE 真实下单'}")
@@ -1316,6 +1418,17 @@ def main():
     offline = bool(args.replay)
     client, risk, executor, notifier = build(cfg, offline=offline, replay_state=bool(args.replay or args.fetch))
     trader = Trader(cfg, executor, notifier)
+
+    # 启动时推一条 TG（含版本号）：主网无人值守时，光看 TG 就知道
+    # 「这台机器跑的是哪一版」，不用远程翻日志
+    if notifier and not args.replay:
+        try:
+            notifier.send(f"🤖 跟单程序已启动 | 版本 {BUILD}\n"
+                          f"环境: {cfg.env_name} | "
+                          f"模式: {'DRY-RUN' if cfg.dry_run else 'LIVE'} | "
+                          f"每仓 {cfg.margin_pct*100:.0f}% x {cfg.leverage}")
+        except Exception as e:
+            log.warning("启动通知发送失败: %s", e)
 
     try:
         if args.fetch:
