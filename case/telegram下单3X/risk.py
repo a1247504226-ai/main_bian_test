@@ -65,11 +65,27 @@ class RiskManager:
                 st = DailyStats(**{k: v for k, v in d.items()
                                    if k in DailyStats.__dataclass_fields__})
                 if st.day != today:
-                    log.info("跨日，重置日内统计")
-                    return DailyStats(day=today)
+                    # 2026-12-01：跨日重置日内数字，但必须保留熔断状态
+                    # （和 _ensure_today 一致）。以前直接返回全新 DailyStats，
+                    # 把 halted=True 清掉 → 熔断后跨天重启就自动解除、继续下单。
+                    log.info("跨日，重置日内统计（熔断状态%s保留）",
+                             "已" if st.halted else "无")
+                    fresh = DailyStats(day=today)
+                    fresh.halted = st.halted
+                    fresh.halt_reason = st.halt_reason
+                    fresh.consecutive_losses = st.consecutive_losses
+                    return fresh
                 return st
             except Exception as e:
-                log.warning("读取风控状态失败 %s，使用新状态", e)
+                # 2026-12-01：状态文件损坏 → 熔断状态丢失 → 重启后可绕过风控
+                # 继续开仓。备份坏文件（便于人工核对），并升级为 error 告警。
+                log.error("❌ 风控状态文件损坏（%s），熔断状态已丢失！"
+                          "已备份为 .corrupt，重启后请确认是否需要手动 resume",
+                          e)
+                try:
+                    os.replace(self.state_file, self.state_file + ".corrupt")
+                except Exception:
+                    pass
         return DailyStats(day=today)
 
     def _save(self):
@@ -103,8 +119,28 @@ class RiskManager:
             self.stats.consecutive_losses = consec
             self._save()
 
+    def _reload_from_disk(self):
+        """写盘前重读磁盘：CLI 与常驻进程各持一份内存副本，谁后写谁全量覆盖。
+        以前 CLI 手动平仓记的一笔，会被常驻进程下次 _save 冲掉（统计丢失、
+        熔断少算）。这里在同一天内用磁盘最新值覆盖内存，让两边的累加值
+        都基于最新基数。所有改 stats 的方法都即时 _save，磁盘始终最新。
+        """
+        try:
+            if not os.path.exists(self.state_file):
+                return
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            st = DailyStats(**{k: v for k, v in d.items()
+                               if k in DailyStats.__dataclass_fields__})
+            # 只在同一天才覆盖：跨日的磁盘值是旧基数，不能拿来冲掉今天
+            if st.day == date.today().isoformat():
+                self.stats = st
+        except Exception as e:
+            log.debug("重读风控状态失败（继续用内存值）: %s", e)
+
     # ---------------- 记录 ----------------
     def record_trade(self, pnl: float, equity_after: float):
+        self._reload_from_disk()
         self._ensure_today()
         # 当日首笔如果是「亏损平仓」（如隔夜仓被止盈止损单平掉），
         # set_start_equity 还没被调用过、start_equity=0，日亏熔断会被跳过。
@@ -134,8 +170,11 @@ class RiskManager:
             self._accounted = set()
         if key in self._accounted:
             return False
-        self._accounted.add(key)
+        # 2026-12-01：必须先记账成功再登记 key。以前先 add(key) 再 record_trade，
+        # 若 record_trade 抛异常（磁盘满/写盘失败），key 已登记 → 之后重试
+        # 直接返回 False，这笔盈亏永久丢失（连亏/日亏熔断漏统计）。
         self.record_trade(pnl, equity_after)
+        self._accounted.add(key)
         return True
 
     def set_start_equity(self, equity: float):
@@ -232,7 +271,11 @@ class RiskManager:
             used_margin = 0.0
             for p in open_positions:
                 lev = max(1, int(p.get("leverage", 1)))
-                used_margin += abs(p["amount"] * p["mark"]) / lev
+                # 2026-12-01：用开仓价(entry)算已占用保证金，不能用 mark。
+                # 保证金是按开仓价锁定的；用 mark 会在浮盈时把名义价值算大、
+                # 占用虚高 → 第一仓赚钱时反而开不了第二仓（漏单）。
+                _px = float(p.get("entry") or p.get("mark") or 0)
+                used_margin += abs(p["amount"] * _px) / lev
         total_margin_pct = (used_margin + margin) / equity
         if total_margin_pct > lim.max_total_margin_pct + 1e-9:
             raise RiskRejected(

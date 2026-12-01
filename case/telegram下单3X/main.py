@@ -282,6 +282,11 @@ def cmd_serve(cfg: Config, client: BinanceFutures, risk: RiskManager, notifier):
 
 # ----------------------------------------------------------------------
 def main():
+    # 2026-12-01：和 trader.py 一致——从别的目录执行（如 python main.py close）
+    # 时，相对路径 config.yaml/.env.bot 会找不到 → load_config 静默用默认值
+    # （dry_run=True/testnet=True/49%保证金），可能连错网络、用错参数。
+    # 切回脚本所在目录，保证 CLI 与常驻进程读到同一份配置。
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
     p = argparse.ArgumentParser(description="币安合约下单程序（两阶段保护 + 滚仓）")
     p.add_argument("-c", "--config", default="config.yaml")
     p.add_argument("--live", action="store_true",

@@ -119,6 +119,10 @@ class SharedWeightBook:
         try:
             import msvcrt
             f = open(self._lock_file, "a+")
+            # 2026-12-01：必须 seek(0)！msvcrt.locking 锁的是「当前文件指针
+            # 位置」起的 1 字节，a+ 模式打开时指针在末尾，两个进程各自 open
+            # 后锁的位置可能不同 → 实测两进程同时拿到锁 → 权重账本丢一半记录。
+            f.seek(0)
             # LK_NBLCK 非阻塞 + 短重试，避免 LK_LOCK 阻塞 10 秒后抛异常
             for _ in range(10):
                 try:
@@ -132,6 +136,7 @@ class SharedWeightBook:
         try:
             import fcntl
             f = open(self._lock_file, "a+")
+            f.seek(0)
             fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             return _FileLock(f, fcntl, True)
         except Exception:
@@ -140,33 +145,79 @@ class SharedWeightBook:
         log.warning("共享权重账本跨进程锁不可用，退化为进程内锁：%s", self.path)
         return _ThreadOnly(self._thread_lock)
 
-    def read(self, now: float, window: int = 60) -> int:
+    def _jsonl_paths(self):
+        """2026-12-01：每个进程写自己的 jsonl（按 PID 分文件），
+        read 时合并所有文件。彻底消除跨进程 append 交错/覆盖。
+        旧 .json 是读-改-写，两进程并发实测 600 条只剩 511。
+        d 目录只保留最近 2 个窗口的文件，避免无限增长。"""
+        d = self.path + ".d"
         try:
-            with self._lock():
-                import json
-                if not os.path.exists(self.path):
-                    return 0
-                with open(self.path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                return sum(w for t, w in data if now - t <= window)
+            os.makedirs(d, exist_ok=True)
         except Exception:
-            return 0
+            pass
+        me = os.path.join(d, f"{os.getpid()}.jsonl")
+        others = []
+        try:
+            now = time.time()
+            for fn in os.listdir(d):
+                if not fn.endswith(".jsonl"):
+                    continue
+                p = os.path.join(d, fn)
+                if p == me:
+                    continue
+                # 清理超过 5 分钟的进程文件（窗口只有 60 秒），避免堆积
+                try:
+                    if now - os.path.getmtime(p) > 300:
+                        os.remove(p)
+                        continue
+                except Exception:
+                    pass
+                others.append(p)
+        except Exception:
+            pass
+        return me, others
+
+    def read(self, now: float, window: int = 60) -> int:
+        import json
+        total = 0
+        # 1) 每进程独立 jsonl（每行一条 [t, w]），合并所有进程的文件
+        _me, _others = self._jsonl_paths()
+        for p in [_me] + _others:
+            try:
+                if not os.path.exists(p):
+                    continue
+                with open(p, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            t, w = json.loads(line)
+                            if now - t <= window:
+                                total += w
+                        except Exception:
+                            continue   # 半截行忽略，不影响其他记录
+            except Exception:
+                pass
+        # 2) 旧 json 数组（迁移期兼容，超过窗口的条目已被 append 清理过）
+        try:
+            if os.path.exists(self.path):
+                with open(self.path, "r", encoding="utf-8") as f:
+                    for t, w in json.load(f):
+                        if now - t <= window:
+                            total += w
+        except Exception:
+            pass
+        return total
 
     def append(self, now: float, weight: int):
+        import json
         try:
-            with self._lock():
-                import json
-                data = []
-                if os.path.exists(self.path):
-                    try:
-                        with open(self.path, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                    except Exception:
-                        data = []
-                data = [(t, w) for t, w in data if now - t <= 60]
-                data.append((now, weight))
-                with open(self.path, "w", encoding="utf-8") as f:
-                    json.dump(data, f)
+            # 一次 write + flush 就是原子 append（O_APPEND 语义）：
+            # 两进程并发各写各的行，不会互相覆盖。
+            _me, _ = self._jsonl_paths()
+            with open(_me, "a", encoding="utf-8") as f:
+                f.write(json.dumps([now, weight]) + chr(10))
         except Exception:
             pass
 
@@ -1239,12 +1290,14 @@ class BinanceFutures:
             log.debug("查询 algo 挂单失败: %s", e)
         return orders
 
-    def get_mark_price(self, symbol: str) -> float:
-        """标记价，带 3 秒缓存：同一币短时间反复查（开仓+挂单校验）不重复打 API"""
+    def get_mark_price(self, symbol: str, force: bool = False) -> float:
+        """标记价，带 3 秒缓存：同一币短时间反复查（开仓+挂单校验）不重复打 API。
+        force=True 跳过缓存强制拉取——移损预检必须用最新价，旧价会误判
+        「止损会立即触发」而退到成本保本，白丢已到手的 TP 利润。"""
         sym = symbol.upper()
         now = time.time()
         hit = self._price_cache.get(sym)
-        if hit and now - hit[1] < self._price_ttl:
+        if not force and hit and now - hit[1] < self._price_ttl:
             return hit[0]
         data = self._request("GET", "/fapi/v1/premiumIndex",
                              {"symbol": sym}, signed=False)
