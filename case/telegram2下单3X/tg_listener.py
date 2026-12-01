@@ -225,7 +225,12 @@ class TgListener:
             msg_id = event.message.id
             if not text:
                 return
+            # 2026-11-30：收到消息就打一行，排查「频道发了但 bot 没反应」。
+            # 以前这里是静默的，无法区分「没收到」和「收到但被去重挡了」。
+            log.info("📩 TG 收到消息 #%d：%s", msg_id,
+                     text.replace("\n", " ")[:80])
             if msg_id in self._seen:
+                log.info("   └ #%d 已在去重记录中，跳过（重复/重启补发）", msg_id)
                 return
             self._seen.add(msg_id)
             self._last_text[msg_id] = text

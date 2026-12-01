@@ -137,10 +137,49 @@ class PendingStore:
         d = os.path.dirname(self.path)
         if d:
             os.makedirs(d, exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        # 2026-11-29：多进程（常驻 + CLI）各自持有启动时的旧快照，后写者会
+        # 整文件覆盖先写者新增的 symbol（如 CLI 手动开仓的 AAA 被常驻的 BBB 覆盖）。
+        # 写之前重新读盘，把「磁盘有、我内存没有」的 symbol 合并进来；再用
+        # 文件锁串行化 read-modify-write，避免两进程同时合并丢数据。
+        lock_path = self.path + ".lock"
+        try:
+            with open(lock_path, "a+") as lf:
+                if os.path.getsize(lock_path) == 0:
+                    lf.write("0")
+        except Exception:
+            lock_path = ""
+        acquired = None
+        if lock_path:
+            try:
+                import msvcrt
+                acquired = open(lock_path, "a+")
+                for _ in range(10):
+                    try:
+                        msvcrt.locking(acquired.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        __import__("time").sleep(0.05)
+                else:
+                    acquired.close(); acquired = None
+            except Exception:
+                acquired = None
+        try:
+            # 注意：不在这里从磁盘合并——回放/多进程下会把已清理的旧仓重新
+            # 合并回来，导致 pending 无限累积（28个）、平掉的仓被当成还在。
+            # 文件锁已保证 read-modify-write 串行；快照新鲜度由 add/remove
+            # 操作前的显式 reload 负责。
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        finally:
+            if acquired is not None:
+                try:
+                    import msvcrt
+                    msvcrt.locking(acquired.fileno(), msvcrt.LK_UNLCK, 1)
+                    acquired.close()
+                except Exception:
+                    pass
 
     def add(self, symbol: str, info: Dict[str, Any]):
         # 2026-11-24：amend 改单会再次 add 覆盖。以前每次都刷新 created_at，
@@ -315,7 +354,6 @@ class Executor:
         if now - self._mail_at.get(k, 0.0) < 60:
             log.debug("同类告警邮件 60 秒内已发过，跳过: %s", k)
             return
-        self._mail_at[k] = now
         subject = "【交易机器人告警】" + text.splitlines()[0][:50]
         body = (
             f"时间：{datetime.now():%Y-%m-%d %H:%M:%S}\n"
@@ -325,6 +363,9 @@ class Executor:
         )
         try:
             self.mailer.send(subject, body)
+            # 2026-11-29：只有成功入队才占限流槽。以前先占位，SMTP 挂掉时
+            # 失败那封白占 60 秒，之后真正的重要告警全被跳过。
+            self._mail_at[k] = now
         except Exception as e:
             log.error("告警邮件入队失败: %s", e)
 
@@ -350,6 +391,32 @@ class Executor:
             self.mailer.send(f"【开仓】{sym} {direction.upper()}", body)
         except Exception as e:
             log.warning("开仓邮件发送失败: %s", e)
+
+    def _notify_closed_by_exchange(self, sym, direction, pnl, entry,
+                                   sl, tp, equity):
+        """仓位被交易所止盈/止损单平掉时推邮件。
+
+        这类平仓不走 Executor.close，所以没有平仓邮件；
+        用户要求「仓位止盈或止损」时要有邮件通知。
+        """
+        if not self.mailer:
+            return
+        kind = "止盈" if pnl >= 0 else "止损"
+        body = (
+            f"币种：{sym}\n"
+            f"方向：{direction.upper()}\n"
+            f"平仓类型：交易所{kind}单触发\n"
+            f"开仓价：{entry if entry else '-'}\n"
+            f"止损价：{sl if sl else '-'}\n"
+            f"止盈价：{tp if tp else '-'}\n"
+            f"本笔净盈亏：{pnl:+.2f} USDT（含手续费/资金费）\n"
+            f"当前权益：{equity:.2f} USDT\n\n"
+            f"—— 交易机器人自动通知"
+        )
+        try:
+            self.mailer.send(f"【{kind}平仓】{sym} {pnl:+.2f}U", body)
+        except Exception as e:
+            log.warning("止盈/止损平仓邮件发送失败: %s", e)
 
     def _notify_close(self, sym, side, pnl, reason, equity):
         """平仓后推邮件"""
@@ -938,11 +1005,23 @@ class Executor:
             # 旧单一触发平仓，新单变孤儿；下次开仓还可能被它误触发
             cancelled = False
             confirm_error = None
+            remaining = []
             try:
                 # 6 次 × 0.4s = 2.4 秒，比原来 10 次 × 0.2s 少 4 个请求（省权重）
                 for _ in range(6):
                     # strict：algo 查询失败必须抛，不能把「查不到」当成「已撤干净」
-                    if not self.c.get_open_orders(sym, strict=True):
+                    remaining = list(self.c.get_open_orders(sym, strict=True) or [])
+                    if not remaining:
+                        cancelled = True
+                        break
+                    # 2026-11-29：cancel_all 可能只撤掉一部分（止损撤了、止盈没撤）。
+                    # 以前只要「还有挂单」就放弃改单 → 止损已撤、新止损没挂上
+                    # = 下方裸仓。改为：只看剩余里有没有 STOP_MARKET（止损），
+                    # 只剩止盈时继续挂新止损。
+                    if not any(str(o.get("type") or "").upper() == "STOP_MARKET"
+                               for o in remaining):
+                        log.warning("%s 止损已撤干净（剩余只有止盈 %d 张），"
+                                    "继续挂新止损避免裸仓", sym, len(remaining))
                         cancelled = True
                         break
                     time.sleep(0.4)
@@ -951,8 +1030,8 @@ class Executor:
                 log.warning("%s 撤单确认查询失败: %s", sym, e)
 
             if not cancelled and not confirm_error:
-                # 查询成功、且确实还有挂单 → 旧保护仍在，放弃改单是安全的
-                log.error("%s 撤旧保护单未确认（仍有挂单），拒绝挂新单", sym)
+                # 查询成功、且止损确实还在 → 旧保护仍在，放弃改单是安全的
+                log.error("%s 撤旧保护单未确认（仍有止损挂单），拒绝挂新单", sym)
                 self._critical(f"⚠️ {sym} 撤旧保护单未确认，已放弃本次改单\n"
                                f"   当前仍是旧保护单，请手动检查挂单",
                                key=f"cancel_{sym}")
@@ -1166,7 +1245,9 @@ class Executor:
                 pnl = bal["total"] - bal_before
             else:
                 pnl = p["unrealized"]
-            self.risk.record_trade(pnl, bal["total"])
+            # 2026-11-29：用开仓时间作幂等 key，避免与巡检补记重复记账
+            _key = str((p.get("created_at") or sym))
+            self.risk.record_trade_once(_key, pnl, bal["total"])
             self.pending.remove(sym)
             # 结构化单行日志
             log.info(

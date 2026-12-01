@@ -388,6 +388,212 @@ async def main():
     _cs = _tm2._current_side("XUSDT")
     check("_current_side 异常时返回空串而非 None", _cs == "", repr(_cs))
 
+    # ---- 交易对状态检查（MMT PENDING_TRADING 导致 -1121）----
+    from binance_futures import BinanceFutures as _BF, BinanceError as _BE
+    _cli = _BF(api_key="", api_secret="", testnet=True, offline=True)
+    # 离线模式给 TRADING 通用规则，正常通过
+    check("离线 TRADING 交易对 get_filters 通过",
+          _cli.get_filters("BTCUSDT")["status"] == "TRADING", "")
+    # 手动把状态设成 PENDING_TRADING，必须拒绝
+    _cli.get_filters("ETHUSDT")
+    _cli._filters["ETHUSDT"]["status"] = "PENDING_TRADING"
+    _cli._info_loaded = False   # 避免触发网络重载（离线无 exchangeInfo）
+    _rejected = False
+    try:
+        _cli.get_filters("ETHUSDT")
+    except _BE as e:
+        _rejected = "状态" in str(e)
+    check("PENDING_TRADING 交易对被拒绝", _rejected, "")
+
+    # ---- 全链路审计修复（2026-11-25）----
+    e = sp.parse("#IO 市价空单 Tp1拿下")
+    check("Tp1大小写不误开仓（应为TP_HIT）", e.kind == sp.TP_HIT and e.level == 1,
+          f"{e.kind} L{e.level}")
+    check("繁简表含「标」（目標归一）",
+          sp._clean("目標0.523") == "目标0.523", sp._clean("目標0.523"))
+    # 跨日熔断保留（两个目录独立验证，这里只验当前目录）
+    import tempfile as _tf2
+    from risk import RiskManager as _RM, RiskLimits as _RL
+    from datetime import date as _date, timedelta as _td
+    _rm = _RM(_RL(), _tf2.mktemp(suffix=".json"))
+    _rm.stats.start_equity = 1000
+    _rm.stats.day = _date.today().isoformat()
+    for _i in range(3):
+        _rm.record_trade(-10, 990 - 10 * _i)
+    _halted_before = _rm.stats.halted
+    _rm.stats.day = (_date.today() - _td(days=1)).isoformat()
+    _rm._ensure_today()
+    check("连亏熔断跨日不被静默清除",
+          _halted_before and _rm.stats.halted and _rm.stats.trades == 0,
+          f"before={_halted_before} after={_rm.stats.halted} trades={_rm.stats.trades}")
+    # 告警去重集合独立（不交叉污染）
+    check("告警去重有独立集合",
+          hasattr(t, "_warned_half") and hasattr(t, "_warned_stale")
+          and t._warned_half is not t._warned_stale, "")
+
+    # ---- 418/API不可用：告警必须准确（不误导成「有未平仓位」）----
+    import asyncio as _a418
+    class _BoomC:
+        def get_positions(self):
+            raise Exception("[-1003] IP 被币安封禁（418）")
+    class _Ex418:
+        dry_run = False
+        def __init__(self): self.crit = []
+        def _critical(self, text, key=""): self.crit.append((key, text))
+        def _alert(self, *a, **k): pass
+    _ex418 = _Ex418()
+    _t418 = tradermod.Trader.__new__(tradermod.Trader)
+    _t418.cfg = SimpleNamespace(skip_new_if_position_open=True, max_signal_age_sec=0,
+                                allowed_symbols=[], skip_keywords=[], light_keywords=[],
+                                skip_limit_orders=False)
+    _t418.ex = _ex418; _t418.notify = None
+    _t418.stats = {"ignore": 0}; _t418._now = lambda: 1000; _t418._msg_age = None
+    _t418.ex.c = _BoomC()
+    _ev418 = sp.ParsedEvent(sp.OPEN, symbol="OPGUSDT", direction="short",
+                            raw="#OPG 现价空")
+    await _t418._handle_open(_ev418)
+    check("418查询失败仍保守跳过开仓", _t418.stats["ignore"] == 1,
+          str(_t418.stats["ignore"]))
+    _keys418 = [k for k, _ in _ex418.crit]
+    check("418告警用api_unavailable而非误导的skip_haspos",
+          "api_unavailable" in _keys418 and "skip_haspos" not in _keys418,
+          str(_keys418))
+    _txt418 = _ex418.crit[0][1] if _ex418.crit else ""
+    check("418告警文案明确是查不到不是有仓",
+          "币安持仓查询失败" in _txt418 and "账户可能是空的" in _txt418, "")
+
+    # ---- 编辑旧信号不误开仓（2026-11-26）----
+    import asyncio as _ae
+    class _ExEdit:
+        dry_run = False
+        def __init__(self): self.opened = []
+        def _critical(self, *a, **k): pass
+        def _alert(self, *a, **k): pass
+        def open(self, sig):
+            self.opened.append((sig.symbol, sig.direction))
+            return SimpleNamespace(ok=True, error="")
+    _exe = _ExEdit()
+    _te = tradermod.Trader.__new__(tradermod.Trader)
+    _te.cfg = SimpleNamespace(skip_new_if_position_open=False, max_signal_age_sec=600,
+        allowed_symbols=[], skip_keywords=[], light_keywords=[], skip_limit_orders=False,
+        light_leverage=3, light_margin_pct=0.1, leverage=3, margin_pct=0.49,
+        provisional_sl_pct=5, provisional_tp_pct=7, max_leverage=20,
+        max_position_pct=2, max_margin_pct=1, max_total_margin_pct=2,
+        max_symbol_exposure_pct=2, min_order_notional=5)
+    _te.ex = _exe
+    _te.notify = None
+    _te.stats = {"ignore": 0}
+    _te._now = lambda: 10000
+    _te._msg_age = 7200   # 2小时前（超600s时效）
+    _te._recent_opens = {"OLDUSDT": 1000}
+    _te.open_cooldown = 30
+    _te._warned = set()
+    _ev_old = sp.ParsedEvent(sp.OPEN, symbol="OLDUSDT", direction="short",
+                             entry=0.187, raw="#OLD 旧信号被编辑")
+    await _te._handle_open(_ev_old, from_edit=True)
+    check("编辑2小时前旧信号不误开仓",
+          len(_exe.opened) == 0 and _te.stats["ignore"] == 1,
+          f"opened={len(_exe.opened)} ignore={_te.stats['ignore']}")
+
+    # ---- lock 跨 loop 修复（2026-11-26 实盘 different loop 报错）----
+    import inspect as _ins2
+    _src_live = _ins2.getsource(tradermod.run_live)
+    check("run_live 重建 lock（避免跨事件循环）",
+          "trader._lock = asyncio.Lock()" in _src_live, "")
+
+    # ---- 418根治：algo权重/共享账本/服务端头（2026-11-26）----
+    import binance_futures as _bf
+    check("algo 权重调到40（不再低估）",
+          _bf._ENDPOINT_WEIGHT[("POST", "/fapi/v1/algoOrder")] == 40, "")
+    import tempfile as _tf3, time as _t3
+    _bp = _tf3.mktemp(suffix=".json")
+    _bk1 = _bf.SharedWeightBook(_bp)
+    _bk2 = _bf.SharedWeightBook(_bp)
+    _now3 = _t3.time()
+    _bk1.append(_now3, 100)
+    _bk1.append(_now3, 200)
+    check("共享权重账本跨实例可见", _bk2.read(_now3) == 300,
+          str(_bk2.read(_now3)))
+    try:
+        os.unlink(_bp)
+    except Exception:
+        pass
+
+    # ---- 成本损/保本损（2026-11-26）----
+    e = sp.parse("#INX 獲利中 穩健帶成本損")
+    check("成本损识别为BREAKEVEN",
+          e.kind == sp.BREAKEVEN and e.symbol == "INXUSDT",
+          f"{e.kind} {e.symbol}")
+    e = sp.parse("成本損帶上")
+    check("无币种成本损交trader归属（非IGNORE）",
+          e.kind == sp.BREAKEVEN and not e.symbol, f"{e.kind} {e.symbol}")
+    e = sp.parse("#BTC 保本損帶上")
+    check("保本损也算", e.kind == sp.BREAKEVEN and e.symbol == "BTCUSDT",
+          f"{e.kind} {e.symbol}")
+
+    # ---- 无币种成本损：唯一持仓归属（2026-11-26）----
+    e = sp.parse("成本損帶上")
+    check("无币种成本损也是BREAKEVEN", e.kind == sp.BREAKEVEN and not e.symbol,
+          f"{e.kind} {e.symbol}")
+    e = sp.parse("2倍📈 成本損帶上")
+    check("战绩数字不当价位", e.kind == sp.BREAKEVEN and e.be_price is None,
+          str(e.be_price))
+    e = sp.parse("63800 附近保本損")
+    check("真价位被提取", e.kind == sp.BREAKEVEN and e.be_price == 63800.0,
+          str(e.be_price))
+
+    # ---- RSI(14,4h) 开仓过滤（2026-11-26）----
+    import binance_futures as _bfr
+    _cr = _bfr.BinanceFutures("", "", testnet=True, offline=True)
+    _up = [[0,0,0,0,str(100 + i),0,0,0,0,0,0,0] for i in range(20)]
+    _cr._request = lambda *a, **k: _up
+    check("RSI单调上涨=100", _cr.get_rsi("BTCUSDT") == 100.0,
+          str(_cr.get_rsi("BTCUSDT")))
+    _cr._request = lambda *a, **k: (_ for _ in ()).throw(Exception("err"))
+    check("RSI查询失败返回None（放行）", _cr.get_rsi("BTCUSDT") is None, "")
+
+    # ---- 裸「保本」（2026-11-27）----
+    e = sp.parse("#LISTA 分批进场后已翻倍，带个保本再拿，扫了就算了")
+    check("裸保本带币种识别",
+          e.kind == sp.BREAKEVEN and e.symbol == "LISTAUSDT",
+          f"{e.kind} {e.symbol}")
+    e = sp.parse("#AKE 浮盈过半，减仓带上保本再去格局")
+    check("减仓带上保本识别",
+          e.kind == sp.BREAKEVEN and e.symbol == "AKEUSDT",
+          f"{e.kind} {e.symbol}")
+    e = sp.parse("#PROM 此單打保本了")
+    check("打保本了(已发生)不触发", e.kind == sp.IGNORE, e.kind)
+
+    # ---- 2026-11-29 审计修复 ----
+    e = sp.parse("#GRASS 止損移至成本")
+    check("『止损移至成本』=BREAKEVEN", e.kind == sp.BREAKEVEN,
+          f"{e.kind}")
+    e = sp.parse("Tp1已触发，平仓80%带保本格局")
+    check("Tp1已触发带保本仍TP_HIT", e.kind == sp.TP_HIT, e.kind)
+    e = sp.parse("浮盈3个点了，带上保本持有")
+    check("『3个点』不当价位", e.be_price is None, str(e.be_price))
+    # 记账幂等
+    from risk import RiskManager as _RM2, RiskLimits as _RL2
+    import tempfile as _tf4
+    _rm2 = _RM2(_RL2(), _tf4.mktemp(suffix=".json"))
+    _rm2.stats.start_equity = 1000
+    a = _rm2.record_trade_once("POS1", -10, 990)
+    b = _rm2.record_trade_once("POS1", -10, 980)
+    check("同一仓位只记一次账", a and not b and _rm2.stats.trades == 1,
+          f"a={a} b={b} trades={_rm2.stats.trades}")
+
+    # ---- -2021 立即触发预检（2026-11-30）----
+    import inspect as _ins3
+    _src_hit = _ins3.getsource(tradermod.Trader._handle_tp_hit)
+    check("移损前按现价拦截-2021",
+          "would_trigger" in _src_hit, "")
+
+    # ---- 保本降级（2026-11-30）----
+    import inspect as _ins4
+    _src_hit2 = _ins4.getsource(tradermod.Trader._handle_tp_hit)
+    check("-2021时回退链(TPn→TP1→成本)",
+          "_sl_fallback_chain" in _src_hit2 and "回退到" in _src_hit2, "")
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1

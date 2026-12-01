@@ -83,11 +83,24 @@ class RiskManager:
 
     # ---------------- 跨日 ----------------
     def _ensure_today(self):
-        """长期运行时必须主动检查跨日，否则日亏/连亏会一直累积成永久熔断"""
+        """跨日重置日内统计，但【保留熔断状态】。
+
+        2026-11-25：以前直接 `self.stats = DailyStats(day=today)` 把整个状态
+        换成新对象，halted=True 被清掉 —— 连亏3笔今天触发熔断，零点一到
+        自动解除、继续下单，风控被静默绕过。熔断只能由人工 resume() 解除。
+        """
         today = date.today().isoformat()
         if self.stats.day != today:
-            log.info("跨日重置日内统计：%s → %s", self.stats.day or "-", today)
+            was_halted = self.stats.halted
+            reason = self.stats.halt_reason
+            consec = self.stats.consecutive_losses
+            log.info("跨日重置日内统计：%s → %s（熔断状态%s保留）",
+                     self.stats.day or "-", today, "继续" if was_halted else "正常")
             self.stats = DailyStats(day=today)
+            # 连亏/熔断是账户级状态，不随跨日清零；只有当日盈亏数字重置
+            self.stats.halted = was_halted
+            self.stats.halt_reason = reason
+            self.stats.consecutive_losses = consec
             self._save()
 
     # ---------------- 记录 ----------------
@@ -108,6 +121,22 @@ class RiskManager:
             self.stats.consecutive_losses += 1
             self._check_halt(equity_after)
         self._save()
+
+    def record_trade_once(self, key: str, pnl: float, equity_after: float) -> bool:
+        """按仓位唯一标识记账，同一笔仓位无论从 close 还是巡检触发只记一次。
+
+        2026-11-29：巡检和 close 并发时，两边都看到 pending 存在、都调用
+        record_trade → 连亏计数翻倍、熔断误触发。用开仓时间(created_at)作 key，
+        进程内去重；跨进程场景由 PendingStore.on_disk 检查覆盖。
+        返回 True 表示这次真的记了账。
+        """
+        if not hasattr(self, "_accounted"):
+            self._accounted = set()
+        if key in self._accounted:
+            return False
+        self._accounted.add(key)
+        self.record_trade(pnl, equity_after)
+        return True
 
     def set_start_equity(self, equity: float):
         if self.stats.start_equity <= 0:

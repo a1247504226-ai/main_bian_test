@@ -23,6 +23,7 @@ OPEN = "OPEN"        # 开仓
 TPSL = "TPSL"        # 止盈止损（可能只有一半）
 CLOSE = "CLOSE"      # 明确要求离场
 TP_HIT = "TP_HIT"    # 到达某个止盈目标（TP1/TP2/TP3）
+BREAKEVEN = "BREAKEVEN"  # 移动止损到成本（上方0.5%），止盈不变（2026-11-26）
 IGNORE = "IGNORE"    # 忽略
 
 # 方向关键词
@@ -131,6 +132,7 @@ class ParsedEvent:
     tp_all: List[float] = field(default_factory=list)   # 全部止盈目标
     is_limit: bool = False       # 挂单（限价）信号：频道让你在特定区间挂单等成交
     sl_move: bool = False        # 止损移位指令（允许止损进盈利区）
+    be_price: Optional[float] = None  # 成本损无币种时，消息里提到的价位（供归属核对）
 
     def __repr__(self):
         return (f"<{self.kind} {self.symbol} {self.direction} "
@@ -161,6 +163,7 @@ def _clean(text: str) -> str:
         "訊": "讯", "間": "间", "動": "动", "態": "态", "區": "区",
         "邁": "迈", "擊": "击", "關": "关", "鍵": "键",
         "開": "开", "閉": "闭",
+        "標": "标", "損": "损", "益": "益", "過": "过", "轉": "转", "讓": "让", "領": "领", "錯": "错", 
     })
     t = t.translate(_T2S)
     # 破折号 —— / — / – 统一成普通减号，否则多档止盈被截成单档
@@ -171,6 +174,9 @@ def _clean(text: str) -> str:
     t = t.replace("：", ":").replace("；", ";")
     # 数字之间的逗号当小数点：0,0269 → 0.0269
     t = re.sub(r"(\d),(\d)", r"\1.\2", t)
+    # tp1/tp2/tp3 大小写归一为大写：NOISE_KEYS 里的「TP1」拦不住「Tp1/tp1」，
+    # 带方向词的战绩消息（如「#IO 市價空單 Tp1拿下」）会被误判成 OPEN 真开仓。
+    t = re.sub(r"(?i)tp([123])", lambda m: "TP" + m.group(1), t)
     return t
 
 
@@ -298,6 +304,56 @@ def parse(text: str) -> ParsedEvent:
 
     direction = detect_direction(t)
     symbol = extract_symbol_near_direction(t) or extract_symbol(t)
+
+    # 2026-11-26：成本损/保本损 = 把止损移到成本上方0.5%，止盈不变。
+    # 频道写法极多（「穩健帶成本損」「成本損帶上」「減倉帶好成本損」「移到保本損」）。
+    # 必须带 #币种才执行（无币种无法可靠归属，成本损移错仓很危险）。
+    # 排除「扫成本损了/打掉保本了」这类「已经发生」的描述。
+    # 2026-11-27：频道也写裸「保本」（带个保本/减仓保本/保本再拿），没有「损」字，
+    # 以前只认「保本损」→ 这些全被 IGNORE。补上裸保本关键词；
+    # 排除「打掉保本/打保本/扫保本」= 已经被扫损（已发生，不是指令）。
+    _be_kw = ("成本损", "成本損", "保本损", "保本損", "保本")
+    # 2026-11-29：「止損移至成本 / 止損提到成本 / SL上移成本」= 保本移损指令，
+    # 但没有「保本」二字，以前被 IGNORE。用组合正则认（动词+成本），
+    # 不用裸「成本」——「成本附近不拿了/已回成本」是离场信号，不能当保本。
+    _be_move_re = re.compile(r"(?:止損|止损|SL)\s*(?:移|提|上|改|設|设|拉)\s*(?:至|到|向|回)?\s*(?:成本|開倉價|开仓价)")
+    _be_done = ("扫成本损", "掃成本損", "打掉保本", "掃保本", "扫保本",
+                "打保本", "打掉保本損", "打掉保本损",
+                # 已保本离场 / 被扫保本 / 战绩公告：都是已发生或描述，不是移损指令
+                "已保本离场", "已保本離場", "已减仓保本离场", "已減倉保本離場",
+                "保本离场", "保本離場", "扫了保本", "掃了保本",
+                "没让带保本", "沒讓帶保本", "让带保本", "讓帶保本",
+                "没让保本", "沒讓保本", "带保本后", "帶保本後",
+                "公开", "公開", "战绩公开", "戰績公開", "盈利战绩", "盈利戰績")
+    # 2026-11-27：「TP1止盈已触发 带好保本 没吃到等下一单」主体是 TP 到达通知，
+    # 「带好保本」只是附带提醒，应交给 TP_HIT 处理，不能被 BREAKEVEN 抢走。
+    _be_after_tp = ("止盈已触发", "止盈已觸發", "tp已触发", "tp已觸發",
+                    "tp1已触发", "tp1已觸發", "止盈拿下", "tp拿下",
+                    "stop profit", "已到达tp", "已到達tp")
+    # 用 lower 后的文本比对：频道写「Tp1已触发」（大写T）时，
+    # 小写关键词「tp1已触发」必须也能匹配，否则仍会被 BREAKEVEN 抢走。
+    _t_lower = t.lower()
+    _has_tp_hit = bool(re.search(r"(?i)tp\s*[123]", t)) and any(
+        k in _t_lower for k in _be_after_tp)
+    if ((any(k in t for k in _be_kw) or _be_move_re.search(t))
+            and not any(k in t for k in _be_done)
+            and not _has_tp_hit):
+        # 动词/搭配：带上、上、移到、设、提到、带好、带个、稳健带…
+        # 「成本损继续持有」也算（用户要求类似词汇都处理）
+        norm = normalize_symbol(symbol) if symbol else ""
+        # 无币种时提取消息里的价位供归属核对；排除「2倍/1000点/20x/涨幅X%」
+        # 这类战绩数字（历史无币种成本损里数字大多是这种，不是价位）。
+        be_price = None
+        if not norm:
+            _t = re.sub(r"\d+(?:\.\d+)?\s*(?:倍|x|X|点|點|个点|個點|%)", " ", t)
+            _nums = re.findall(r"\d+(?:\.\d+)?", _t)
+            if _nums:
+                try:
+                    be_price = float(_nums[-1])
+                except ValueError:
+                    pass
+        return ParsedEvent(BREAKEVEN, symbol=norm, raw=raw, be_price=be_price,
+                           note="成本损/保本损→移止损到成本上方0.5%")
 
     # 消息里顺带提到别的币是常态，只记一笔，不跳过（避免误伤正常信号）
     all_syms = [s.upper() for s in SYMBOL_RE.findall(t)

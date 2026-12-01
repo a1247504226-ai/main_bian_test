@@ -1,3 +1,4 @@
+import time
 """
 邮件通知（SMTP SSL）
 
@@ -70,6 +71,26 @@ class Mailer:
                 threading.Event().wait(0.5)
                 continue
             self._post(*item)
+
+    def flush(self, timeout: float = 8.0):
+        """进程退出前把队列里剩下的邮件同步发完。
+
+        daemon 线程在主进程退出时会被直接杀掉，队列里的开仓/告警邮件全丢。
+        Ctrl+C / 异常退出时调用本方法，保证关键邮件落地。
+        """
+        if not self.enabled:
+            return
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._lock:
+                pending = len(self._q)
+            if pending == 0:
+                return
+            threading.Event().wait(0.2)
+        with self._lock:
+            left = len(self._q)
+        if left:
+            log.warning("退出时邮件队列仍有 %d 封未发出", left)
 
     def _post(self, subject: str, body: str) -> bool:
         if not self.enabled:

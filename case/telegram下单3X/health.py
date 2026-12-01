@@ -66,6 +66,13 @@ def start(port: int = 8080):
             srv = HTTPServer(("0.0.0.0", port), _Handler)
             log.info("心跳服务监听 :%d/health", port)
             srv.serve_forever()
+        except OSError as e:
+            # 2026-11-30：端口被占 = 极可能有另一个实例正在跑（同一目录/
+            # 同一 TG session 双开会导致消息丢失）。必须显著告警。
+            log.error("❌ 心跳端口 %d 已被占用（%s）："
+                      "可能有另一个 bot 实例正在运行！"
+                      "重复监听同一频道会导致消息丢失，"
+                      "请先关闭旧进程再启动。", port, e)
         except Exception as e:
             log.error("心跳服务启动失败: %s", e)
 

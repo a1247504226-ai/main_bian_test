@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-11-24.1"
+BUILD = "2026-11-30.6"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -120,6 +120,8 @@ class Trader:
         self.stats = {"msg": 0, "open": 0, "amend": 0, "trail": 0, "close": 0,
                       "ignore": 0, "skip": 0, "fail": 0}
         self._warned: set = set()   # 已告警过的 symbol，避免重复刷屏
+        self._warned_half: set = set()    # 「半条止盈止损」告警去重（独立，避免交叉污染）
+        self._warned_stale: set = set()  # 「10分钟无真实保护」告警去重
         self._unmanaged_warned: set = set()  # 有仓无 pending 的告警去重（重启遗留裸仓）
         # 同币种开仓冷却：TG 重连重放、消息重复、编辑再解析都可能重复触发开仓
         self._recent_opens: Dict[str, float] = {}
@@ -275,6 +277,8 @@ class Trader:
                 await self._handle_tp_hit(ev)
             elif ev.kind == sp.CLOSE:
                 await self._handle_close(ev)
+            elif ev.kind == sp.BREAKEVEN:
+                await self._handle_breakeven(ev)
             else:
                 self.stats["ignore"] += 1
                 log.debug("忽略：%s", text[:50])
@@ -309,13 +313,33 @@ class Trader:
                 return list(self.ex.dry.all())
             return list(self.ex.c.get_positions())
         except Exception as e:
-            # 查不到持仓时保守：当作有仓，宁可漏单不可超仓
+            # 查不到持仓时保守：当作有仓，宁可漏单不可超仓。
+            # 2026-11-25：带上失败原因标记，让上层能区分「真有仓」和「API不可用」，
+            # 避免发「有未平仓位，请平仓」这种误导告警（418封禁时账户可能根本没仓）。
             log.warning("查询全部持仓失败，按「有持仓」处理，跳过开新仓: %s", e)
-            return [{"symbol": "查询失败", "side": ""}]
+            return [{"symbol": "查询失败", "side": "", "_api_error": str(e)}]
 
     def _has_open_position(self) -> bool:
         return bool(self._open_positions())
 
+    def _alert_api_unavailable(self, err: str):
+        """查询持仓失败（API不可用/418封禁）导致跳过开仓的告警。
+
+        与「确实有仓」分开：文案必须说明是查不到、不是有仓，避免用户去平
+        一个不存在的仓。每小时最多一次，避免封禁期间每条信号都发邮件。
+        """
+        now = self._now()
+        _last = getattr(self, "_api_alert_ts", 0.0)
+        # 首次（_last=0）必须放行：否则程序启动后第一小时的告警被吞
+        if _last > 0 and now - _last < 3600:
+            return
+        self._api_alert_ts = now
+        self.ex._critical(
+            "⏸ 币安持仓查询失败，本次开仓已保守跳过" + '\\n' +
+            f"   原因：{err}" + '\\n' +
+            "   注意：这不是「有未平仓位」——是查不到，账户可能是空的" + '\\n' +
+            "   若是 418 IP 封禁，等待解封后自动恢复；期间不要手动下单以免加重封禁",
+            key="api_unavailable")
     def _alert_position_block(self, poss):
         """「有仓未平 → 跳过开新仓」的告警：每小时最多一次
 
@@ -323,7 +347,8 @@ class Trader:
         表现就是「一整天一单没开」，没人知道原因。
         """
         now = self._now()
-        if now - getattr(self, "_block_alert_ts", 0.0) < 3600:
+        _last = getattr(self, "_block_alert_ts", 0.0)
+        if _last > 0 and now - _last < 3600:   # 首次放行
             return
         self._block_alert_ts = now
         detail = "、".join(
@@ -341,13 +366,19 @@ class Trader:
 
         # 旧信号不追：TG 断线重连会补发停机期间的消息，频道喊单价可能已经
         # 偏离现价几个百分点，照着市价开 = 一开仓就浮亏（严重时直接打穿兜底止损）。
-        # 编辑事件不查（编辑往往是对旧消息的修正，不是新喊单）。
+        # 2026-11-26：编辑事件也查时效。以前 from_edit 跳过时效检查，导致
+        # 「几小时前的旧开仓消息被编辑（如补标点/补备注）+ 该仓已平」时，
+        # 同向忽略因无持仓不触发 → 用几小时前的旧价真开新仓。
+        # 编辑若是补充止盈止损，属于 TPSL 事件不走这里；编辑后仍是 OPEN 就
+        # 说明是改价位/方向，旧价位更不该追。正常「刚发单几秒内修正」时效够，
+        # 不会误伤。
         max_age = getattr(self.cfg, "max_signal_age_sec", 0) or 0
-        if (not from_edit and max_age > 0 and self._msg_age is not None
+        if (max_age > 0 and self._msg_age is not None
                 and self._msg_age > max_age):
             log.warning("跳过 %s %s：信号已发出 %.0f 秒（上限 %d 秒），"
-                        "价格可能已远离，不追单",
-                        sym, ev.direction, self._msg_age, max_age)
+                        "价格可能已远离，不追单%s",
+                        sym, ev.direction, self._msg_age, max_age,
+                        "（编辑的旧消息）" if from_edit else "")
             self.stats["ignore"] += 1
             return
 
@@ -383,6 +414,15 @@ class Trader:
         if getattr(self.cfg, "skip_new_if_position_open", False):
             poss = self._open_positions()
             if poss:
+                api_err = next((p.get("_api_error") for p in poss
+                                if p.get("_api_error")), "")
+                if api_err:
+                    # API 不可用（如 418 IP 封禁）：开仓仍保守跳过，但告警必须准确——
+                    # 不能再发「有未平仓位请平仓」（账户可能是空的）。
+                    log.info("跳过 %s：无法查询持仓（%s），保守不开新仓", sym, api_err)
+                    self.stats["ignore"] += 1
+                    self._alert_api_unavailable(api_err)
+                    return
                 log.info("跳过 %s：账户仍有 %d 个未平仓位（%s），按「不平不开新仓」规则不下单",
                          sym, len(poss),
                          "、".join(str(p.get("symbol")) for p in poss[:5]))
@@ -450,6 +490,30 @@ class Trader:
                  "（来自消息编辑）" if from_edit else "",
                  " 🟡轻仓小仓位" if is_light else "",
                  f" [{ev.note}]" if ev.note and "裸币名" in ev.note else "")
+
+        # 2026-11-26：RSI(14, 4h) 极端行情过滤。
+        # 规则：RSI>90 或 <10 不做任何方向；>80 不做空；<20 不做多。
+        # RSI 查询失败(None) → 放行（它只是补充过滤，不能因它丢单）。
+        # offline/回放不查（避免刷权重）。
+        if not getattr(self.ex.c, "offline", False):
+            try:
+                rsi = await asyncio.to_thread(self.ex.c.get_rsi, sym, 14, "4h")
+            except Exception as e:
+                rsi = None
+                log.debug("%s RSI 查询异常: %s", sym, e)
+            if rsi is not None:
+                blocked = ""
+                if rsi > 90 or rsi < 10:
+                    blocked = f"RSI {rsi:.1f} 极端超买/超卖"
+                elif rsi > 80 and ev.direction == "short":
+                    blocked = f"RSI {rsi:.1f} >80 不做空"
+                elif rsi < 20 and ev.direction == "long":
+                    blocked = f"RSI {rsi:.1f} <20 不做多"
+                if blocked:
+                    log.info("跳过 %s %s：%s", sym, ev.direction, blocked)
+                    self.stats["ignore"] += 1
+                    return
+                log.info("%s RSI(4h) %.1f，通过过滤", sym, rsi)
         # 轻仓单：用 light_* 覆盖杠杆/保证金，其余（止盈止损、入场位、tp_all、
         # 兜底百分比）完全照常。常规单仍用 config 的 leverage/margin_pct。
         use_lev = self.cfg.light_leverage if is_light else self.cfg.leverage
@@ -685,6 +749,33 @@ class Trader:
                 "tp_all": info.get("tp_all") or list(ev.tp_all or []),
                 "relaxed": relaxed, "one_sided": True}
 
+    @staticmethod
+    def _sl_fallback_chain(level: int, tp_all: list, entry: float,
+                           direction: str):
+        """止损回退价链（2026-11-30 用户要求）：
+
+        TP3 挂不上 → TP2 → TP1 → 成本；TP2 → TP1 → 成本；TP1 → 成本。
+        每项 (标签, 价格)，按优先级从高到低；去重避免重复挂单。
+        多单止损在目标价下方0.5%，空单在上方0.5%；成本保本反向0.5%。
+        """
+        out = []
+        seen = set()
+        short = (direction == "short")
+        def add(label, price):
+            if price and price > 0:
+                key = round(float(price), 12)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((label, float(price)))
+        # 从当前档位往下退到 TP1
+        for lv in range(min(level, len(tp_all)), 0, -1):
+            t = tp_all[lv - 1]
+            add(f"TP{lv}", t * (1.005 if short else 0.995))
+        # 最后保本：成本上方0.5%（多）/下方0.5%（空）
+        if entry and entry > 0:
+            add("成本", entry * (0.995 if short else 1.005))
+        return out
+
     async def _handle_tp_hit(self, ev: sp.ParsedEvent):
         """阶梯移动止损 + 末档追踪止盈（用户 2026-11-22 定稿）
 
@@ -841,41 +932,66 @@ class Trader:
                 self.stats["ignore"] += 1
                 return
 
-        # 现价预检：TP 通知到达时价格可能尚未跌到目标、或已反弹穿越移损位。
-        # 此时新止损会落在现价的错误一侧，币安必报 -2021 Order would immediately
-        # trigger，而 amend 已经撤掉旧单 → 只能回滚 → 白烧权重且留裸仓窗口。
-        # 真实现价不在目标一侧时，移损没有意义，直接跳过、保留现有保护。
-        # dry-run/回放没有真实价格波动，跳过此检查（否则会误伤回放统计）。
+        # 现价预检（2026-11-30 重写）：
+        # 旧逻辑只比 new_sl 和 entry，放过了「相对 entry 是盈利侧、但相对现价
+        # 会被立即触发」的价位 → 币安 -2021，amend 已撤旧单、新单挂不上、
+        # 回滚也失败（回滚价同样在现价错误一侧）→ 3 次重试全败、白烧 34 次权重。
+        # 现在直接按「止损单会不会立即触发」判断（workingType=MARK_PRICE）：
+        #   多单 SELL 止损：triggerPrice 必须 < 现价，否则立即触发
+        #   空单 BUY  止损：triggerPrice 必须 > 现价，否则立即触发
+        # 留 0.05% 缓冲，避免卡在边界被拒。命中就跳过移损、保留现有止损，
+        # 不撤单、不挂单、不烧权重。dry-run/回放无真实价格，跳过此检查。
         if not self.ex.dry_run:
             try:
                 mark_now = self.ex.c.get_mark_price(sym)
-                # 注意：移动止损的目标是「追上价格锁利」，频道报 TP 后价格
-                # 经常已经回落。若此时因 new_sl 在现价上方就跳过，恰恰错过
-                # 最需要锁利的时刻。只要新止损相对入场价是盈利侧（锁定利润），
-                # 就允许挂；只有当它连入场价都没超过（等于没锁利、还可能是
-                # 错币价位）才跳过。币安 -2021 由 executor 的回滚机制兜底。
-                wrong_side = False
-                if entry and entry > 0:
-                    wrong_side = ((direction == "short" and new_sl >= entry) or
-                                  (direction != "short" and new_sl <= entry))
-                if mark_now > 0 and wrong_side:
-                    log.info("%s TP%d 新止损 %.8g 在现价 %.8g 的错误一侧，"
-                             "价格未到目标/已反弹，跳过移损（保留当前止损 %.8g）",
-                             sym, level, new_sl, mark_now, cur_sl)
-                    self.ex._critical(
-                        f"⚠️ {sym} TP{level} 移动止损已跳过\n"
-                        f"   新止损 {new_sl:.8g} 落在现价 {mark_now:.8g} 的错误一侧，"
-                        f"说明价格未到目标或已反弹\n"
-                        f"   当前止损 {cur_sl} 保持不变，仓位仍有保护",
-                        key=f"trail_side_{sym}")
-                    self.stats["skip"] += 1
-                    return
+                buf = 0.0005
+                would_trigger = False
+                if mark_now > 0:
+                    if direction == "short":
+                        would_trigger = new_sl <= mark_now * (1 + buf)
+                    else:
+                        would_trigger = new_sl >= mark_now * (1 - buf)
+                if would_trigger:
+                    # 2026-11-30 用户要求完整回退链：
+                    # TP3挂不上→TP2→TP1→成本；TP2→TP1→成本；TP1→成本。
+                    # 逐级检查「会不会立即触发」+「是否优于当前止损」，
+                    # 取第一个能挂上的；全不行才真跳过。
+                    chain = self._sl_fallback_chain(
+                        level, tp_all, entry, direction)
+                    picked = None
+                    for label, price in chain[1:]:   # chain[0] 就是当前失败的目标价
+                        _trig = (price <= mark_now * (1 + buf) if direction == "short"
+                                 else price >= mark_now * (1 - buf))
+                        _better = (price < cur_sl if direction == "short"
+                                   else price > cur_sl) if cur_sl else True
+                        if not _trig and _better:
+                            picked = (label, price)
+                            break
+                    if picked:
+                        log.warning("%s TP%d 目标止损 %.8g 会被立即触发(-2021)，"
+                                    "回退到 %s 止损 %.8g",
+                                    sym, level, new_sl, picked[0], picked[1])
+                        self.ex._alert(
+                            f"🛡️ {sym} TP{level} 价格已回落，目标止损会被立即触发；"
+                            f"已回退到 {picked[0]} 止损 {picked[1]:.8g}，"
+                            f"宁可少赚不亏。当前止损 {cur_sl}")
+                        new_sl = picked[1]
+                    else:
+                        log.warning("%s TP%d 目标止损 %.8g 会被立即触发(-2021)；"
+                                    "回退链 %s 全部不可用，跳过移损，"
+                                    "保留当前止损 %.8g",
+                                    sym, level, new_sl,
+                                    [(l, f"{p:.8g}") for l, p in chain], cur_sl)
+                        self.ex._alert(
+                            f"⏭️ {sym} TP{level} 移损跳过：价格已回落，"
+                            f"目标止损和所有回退档位都会被立即触发（-2021）。"
+                            f"当前止损 {cur_sl} 保持不变，仓位仍有保护")
+                        self.stats["skip"] += 1
+                        return
             except Exception as e:
-                # 2026-11-23：取现价失败不再放弃移损。频道不会重发 TP 通知，
-                # 一次网络抖动就 return = 永久错过这次移损、止损停在旧位。
-                # 现价预检只是「省一次白烧权重」的优化，不是正确性前提；
-                # executor.amend 的 relaxed 校验（sl<tp）+ 失败回滚已兜底。
-                log.warning("%s TP%d 取现价失败（%s），跳过现价预检、继续执行移损",
+                # 取现价失败：不阻断移损（否则一次抖动就永久错过），
+                # executor 有失败回滚兜底。
+                log.warning("%s TP%d 取现价失败（%s），跳过现价预检、继续移损",
                             sym, level, e)
 
         log.info("🎯 %s 到达 TP%d(%.8g)，止损上移到 %.8g，止盈挂 %.8g%s",
@@ -897,11 +1013,136 @@ class Trader:
         if r.ok:
             self.stats["trail"] += 1
         else:
+            # 2026-11-30：-2021（立即触发）时按回退链逐级重试：
+            # TP3→TP2→TP1→成本，取第一个能挂上的。预检已拦大部分，
+            # 但取现价失败/价格瞬间跳动时仍可能走到这里。
+            _err = str(getattr(r, "error", "") or "")
+            if "-2021" in _err or "immediately trigger" in _err.lower():
+                chain = self._sl_fallback_chain(level, tp_all, entry, direction)
+                retried = []
+                for label, price in chain[1:]:
+                    _better = (price < cur_sl if direction == "short"
+                               else price > cur_sl) if cur_sl else True
+                    if not _better:
+                        continue
+                    retried.append(label)
+                    try:
+                        r2 = await asyncio.to_thread(
+                            self.ex.amend_protection, sym, new_tp, price,
+                            new_tp_all, True)
+                        if r2.ok:
+                            self.stats["trail"] += 1
+                            self.ex._alert(
+                                f"🛡️ {sym} TP{level} 目标止损被币安拒绝，"
+                                f"已回退到 {label} 止损 {price:.8g}（宁可少赚不亏）")
+                            return
+                        _err = str(getattr(r2, "error", "") or "")
+                    except Exception as e2:
+                        _err = str(e2)
+                if retried:
+                    log.warning("%s TP%d 回退链 %s 全部挂单失败（%s）",
+                                sym, level, retried, _err)
             self.stats["fail"] += 1
             # 移动止损失败必须重试：否则止损永远停在旧位置，风险敞口一直扩大
             log.warning("%s TP%d 移动止损失败（%s），放入缓存等重试",
-                        sym, level, r.error)
+                        sym, level, _err)
             self.buf.restore(sym, new_tp, new_sl, new_tp_all, relaxed=True)
+
+    async def _handle_breakeven(self, ev: sp.ParsedEvent):
+        """成本损/保本损：把止损移到成本上方 0.5%，止盈不变。
+
+        频道写法如「#INX 獲利中 穩健帶成本損」。
+        无币种时：仅当账户只有 1 个仓位时才归属；若消息还带了价位，
+        需与该仓成本/现价接近（±20%）才执行，避免把战绩数字误当价位。
+        只在该币有 pending、且是 protected 时动手；无仓/兜底仓不动，
+        否则可能把兜底保护改成一个没有真实止盈配合的价位。
+        """
+        sym = ev.symbol
+        if not sym:
+            pending = self.ex.pending.all()
+            # 2026-11-29：必须和「实际持仓」交叉核对。pending 可能有崩溃遗留的
+            # 残留项（实际已平），只凭 pending 唯一就归属会改错仓 → 用保本
+            # 名义把一个已平的仓改了止损，甚至把止损挂到别的在持仓上。
+            live_syms = {str(p.get("symbol") or "").upper()
+                         for p in self._actual_positions()}
+            candidates = {s: v for s, v in pending.items()
+                          if s.upper() in live_syms} if live_syms else pending
+            if len(candidates) == 1:
+                only_sym, only_info = next(iter(candidates.items()))
+                be_price = getattr(ev, "be_price", None)
+                if be_price is not None:
+                    # 消息价位须与唯一持仓的成本或现价接近（±20%）
+                    entry = only_info.get("entry") or 0.0
+                    mark = 0.0
+                    try:
+                        mark = float(self.ex.c.get_mark_price(only_sym) or 0.0)
+                    except Exception:
+                        pass
+                    refs = [p for p in (entry, mark) if p > 0]
+                    if refs and not any(abs(be_price - r) / r <= 0.20 for r in refs):
+                        log.warning("无币种成本损价位 %.6g 与唯一持仓 %s "
+                                    "成本/现价 %s 都不接近，跳过不猜",
+                                    be_price, only_sym, refs)
+                        self.stats["skip"] += 1
+                        return
+                sym = only_sym
+                log.info("无币种成本损，归属唯一持仓 %s（消息价位 %s）",
+                         sym, getattr(ev, "be_price", None))
+            else:
+                log.info("无币种成本损：候选仓位 %d 个（%s），无法确定归属，跳过",
+                         len(candidates), list(candidates)[:5])
+                self.stats["skip"] += 1
+                return
+        info = self.ex.pending.get(sym) or {}
+        if not info:
+            log.info("成本损 %s：本地无该仓 pending，忽略", sym)
+            self.stats["ignore"] += 1
+            return
+        entry = info.get("entry") or 0.0
+        if entry <= 0:
+            log.warning("成本损 %s：无入场价，无法算成本位，忽略", sym)
+            self.stats["skip"] += 1
+            return
+        direction = (info.get("direction") or "").lower()
+        # 成本上方 0.5%：多单在成本之上，空单在成本之下
+        new_sl = entry * 1.005 if direction == "long" else entry * 0.995
+        cur_sl = info.get("sl") or 0.0
+        # 只在能改善保护时移：新止损必须比现止损更靠近成本/更优
+        if direction == "long" and new_sl <= cur_sl:
+            log.info("成本损 %s：新止损 %.8g 不优于当前 %.8g，跳过",
+                     sym, new_sl, cur_sl)
+            self.stats["skip"] += 1
+            return
+        if direction == "short" and new_sl >= cur_sl > 0:
+            log.info("成本损 %s：新止损 %.8g 不优于当前 %.8g，跳过",
+                     sym, new_sl, cur_sl)
+            self.stats["skip"] += 1
+            return
+        # 止盈不变：完全保留现有 tp / tp_all；relaxed=True 允许止损进盈利区
+        cur_tp = info.get("tp")
+        tp_all = list(info.get("tp_all") or [])
+        log.info("🔒 %s 成本损：止损 %.8g → %.8g（成本 %.8g 上方0.5%%），止盈保持 %s",
+                 sym, cur_sl, new_sl, entry, cur_tp)
+        try:
+            r = await asyncio.to_thread(
+                self.ex.amend_protection, sym, cur_tp, new_sl, tp_all, True)
+        except Exception as e:
+            log.exception("%s 成本损改单异常: %s", sym, e)
+            self.ex._critical(f"⚠️ {sym} 成本损改单异常：{e}", key=f"be_err_{sym}")
+            self.stats["fail"] += 1
+            return
+        if r.ok:
+            self.stats["trail"] += 1
+            self.ex._alert(f"🔒 {sym} 已上成本损：止损 {new_sl:.8g}，止盈不变")
+        else:
+            # 2026-11-29：不能用 TPSLBuffer.restore —— 它要求 tp+sl 都有才 ready，
+            # 保本移损 tp=None 时放进去永远不会被重试（静默丢失）。
+            # 改用独立的保本重试集合，由 housekeeping 每轮重试（最多3次）。
+            log.warning("%s 成本损改单失败（%s），放入保本重试队列", sym, r.error)
+            if not hasattr(self, "_be_retry"):
+                self._be_retry = {}
+            self._be_retry[sym] = {"sl": new_sl, "retry": 0}
+            self.stats["fail"] += 1
 
     def _actual_positions(self):
         """账户当前所有实际持仓（用于无币种离场归属）"""
@@ -977,17 +1218,20 @@ class Trader:
                 now = time.time()
                 api_calls = 0
                 # 缓存超时的止盈止损
+                # 2026-11-25：两类告警以前共用 self._warned → 交叉污染。
+                # 一个币先触发「半条TPSL」进集合后，即使更危险的「10分钟只有兜底」
+                # 也因 sym in _warned 被静默跳过。改用独立集合，各告警各去各的重。
                 for sym, part in self.buf.flush_expired(now):
-                    if sym not in self._warned:
-                        self._warned.add(sym)
+                    if sym not in self._warned_half:
+                        self._warned_half.add(sym)
                         self.ex._critical(
                             f"⚠️ {sym} 止盈止损只收到一半（tp={part['tp']} sl={part['sl']}），"
                             f"超过 {self.cfg.tpsl_ttl_sec} 秒未补齐，请手动检查",
                             key=f"tpsl_half_{sym}")
                 # 长时间未更新的仓位（每个 symbol 只告警一次，避免每 15 秒刷屏）
                 for sym in self.ex.pending.stale(10):
-                    if sym not in self._warned:
-                        self._warned.add(sym)
+                    if sym not in self._warned_stale:
+                        self._warned_stale.add(sym)
                         self.ex._critical(
                             f"⚠️ {sym} 开仓后超过 10 分钟仍未收到真实止盈止损，"
                             f"当前只有兜底保护，请检查频道消息",
@@ -1030,16 +1274,58 @@ class Trader:
                             self.buf.restore(sym, data["tp"], data["sl"],
                                              data.get("tp_all"), relaxed)
 
+                # 2026-11-29：保本移损专用重试队列（tp=None 时 TPSLBuffer 不认，
+                # 必须单独处理，否则改单失败后永远不重试）。
+                _be_retry = getattr(self, "_be_retry", {})
+                for sym in list(_be_retry)[:3]:
+                    item = _be_retry[sym]
+                    info = self.ex.pending.get(sym) or {}
+                    if (not info or info.get("status") != "protected"
+                            or item.get("retry", 0) > 3):
+                        _be_retry.pop(sym, None)
+                        continue
+                    cur_tp = info.get("tp")
+                    tp_all = list(info.get("tp_all") or [])
+                    try:
+                        r = await asyncio.to_thread(
+                            self.ex.amend_protection, sym, cur_tp, item["sl"],
+                            tp_all, True)
+                        api_calls += 1
+                    except Exception as e:
+                        log.warning("保本重试 %s 异常: %s", sym, e)
+                        item["retry"] = item.get("retry", 0) + 1
+                        continue
+                    if r.ok:
+                        _be_retry.pop(sym, None)
+                        self.stats["trail"] += 1
+                        self.ex._alert(f"🔒 {sym} 保本移损重试成功")
+                    else:
+                        item["retry"] = item.get("retry", 0) + 1
+                        if item["retry"] > 3:
+                            _be_retry.pop(sym, None)
+                            self.ex._critical(
+                                f"⚠️ {sym} 保本移损连续失败3次，请手动执行 amend",
+                                key=f"be_retry_{sym}")
+
                 # 已解决的移出告警集合
                 active = set(self.ex.pending.all())
                 self._warned &= active
+                self._warned_half &= active
+                self._warned_stale &= active
 
                 # 仓位已经被止损/止盈单平掉的，pending 记录要清掉，
                 # 否则会一直误报「超过 10 分钟未更新」。
                 # 关键：只在「有待管理仓位」且距上次检查够久时才连币安，
                 # 空闲时（active 为空）完全不发请求 —— 以前这里每 15 秒
                 # 无条件查一次持仓，是「没信号也一直连币安」的根源
-                if (not self.ex.dry_run and active
+                # 2026-11-29：空闲(active空)时也要低频查一次裸仓——
+                # 交易所有仓但 pending 空（崩溃/紧急平仓失败）时，旧逻辑
+                # 因为 `active` 为空永不查 → 裸仓无止损且永不告警。
+                # 5 分钟一次、权重约5，不会是 418 元凶，但能兜住裸仓。
+                _idle_check = (not active and not self.ex.dry_run
+                               and now - last_pos_check >= 300)
+                if (not self.ex.dry_run
+                        and (active or _idle_check)
                         and now - last_pos_check >= self.cfg.pos_check_interval):
                     last_pos_check = now
                     api_calls += 1
@@ -1098,10 +1384,18 @@ class Trader:
                             bal = self.ex.c.get_balance()
                             # 只有查到真实流水才记（查不到时记 0 会污染胜率/连亏统计）
                             if pnl != 0.0:
-                                self.ex.risk.record_trade(pnl, bal["total"])
-                                self.ex._alert(
+                                _key = str(info.get("created_at") or sym)
+                                if self.ex.risk.record_trade_once(
+                                        _key, pnl, bal["total"]):
+                                    self.ex._alert(
                                     f"📊 {sym} 被交易所止盈/止损平掉，已补记盈亏 "
                                     f"{pnl:+.2f}U（风控熔断统计已更新）")
+                                    # 用户要求：仓位止盈/止损平掉时推邮件
+                                    if getattr(self.ex, "mailer", None):
+                                        self.ex._notify_closed_by_exchange(
+                                            sym, info.get("direction", ""), pnl,
+                                            info.get("entry"), info.get("sl"),
+                                            info.get("tp"), bal["total"])
                             else:
                                 log.warning("%s 已了结但未查到已实现盈亏流水，"
                                             "本笔不记入熔断统计", sym)
@@ -1133,6 +1427,14 @@ class Trader:
 # ----------------------------------------------------------------------
 async def run_live(cfg: Config, trader: Trader):
     from tg_listener import SessionInvalidError, TgListener, check_ready
+
+    # 2026-11-26：Trader 在 asyncio.run() 之外构造，__init__ 里的 asyncio.Lock
+    # 绑定的是「当时的默认 loop」；run_live 跑在 asyncio.run 新建的 loop 里，
+    # 两边不是同一个 loop → `async with self._lock` 抛
+    # "got Future attached to a different loop"，housekeeping 的持锁段整轮被吞
+    # （裸仓对账 / 盈亏补记 / 失败改单重试全部跳过）。
+    # 在事件循环已运行的这里重建锁，让 on_message 和 housekeeping 用同一个 loop 的锁。
+    trader._lock = asyncio.Lock()
 
     problem = check_ready(cfg.tg_api_id, cfg.tg_api_hash, cfg.tg_channel)
     if problem:
@@ -1461,6 +1763,13 @@ def main():
     except KeyboardInterrupt:
         print("\n已退出")
         notifier.send("🛑 跟单程序已停止")
+        # 2026-11-29：daemon 线程随主进程退出被杀，队列里的邮件会丢。
+        # 退出前同步冲刷，保证开仓/告警邮件落地。
+        try:
+            if getattr(executor, "mailer", None):
+                executor.mailer.flush(timeout=8.0)
+        except Exception as e:
+            log.warning("退出时冲刷邮件失败: %s", e)
 
 
 if __name__ == "__main__":
