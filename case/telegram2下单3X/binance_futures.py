@@ -51,16 +51,19 @@ _ENDPOINT_WEIGHT = {
     ("GET", "/fapi/v1/order"): 1,
     ("POST", "/fapi/v1/order"): 1,
     ("DELETE", "/fapi/v1/order"): 1,
-    # Algo 条件单（止盈止损走这里）；权重保守取 5，宁可高估
-    ("POST", "/fapi/v1/algoOrder"): 5,
-    ("GET", "/fapi/v1/algoOrder"): 5,
-    ("DELETE", "/fapi/v1/algoOrder"): 5,
-    ("GET", "/fapi/v1/openAlgoOrders"): 5,
+    # Algo 条件单（止盈止损走这里）。
+    # 2026-11-26：以前估值 5，实盘两个 bot 各自低估、叠加把出口 IP 刷到 418。
+    # 币安 algo 系列权重高于普通下单，这里按保守值 40 计（宁可早限速，不硬撞封禁）。
+    ("POST", "/fapi/v1/algoOrder"): 40,
+    ("GET", "/fapi/v1/algoOrder"): 40,
+    ("DELETE", "/fapi/v1/algoOrder"): 40,
+    ("GET", "/fapi/v1/openAlgoOrders"): 40,
     ("DELETE", "/fapi/v1/allOpenOrders"): 1,
     ("GET", "/fapi/v1/openOrders"): 1,
     ("GET", "/fapi/v1/allOrders"): 5,
     ("GET", "/fapi/v1/premiumIndex"): 1,
     ("GET", "/fapi/v1/exchangeInfo"): 1,
+    ("GET", "/fapi/v1/klines"): 1,          # RSI 过滤用（4h，limit 16）
     ("GET", "/fapi/v1/time"): 1,
     ("GET", "/fapi/v1/ping"): 1,
     ("POST", "/fapi/v1/leverage"): 1,
@@ -79,6 +82,111 @@ class BinanceError(Exception):
         self.msg = msg
         self.http_status = http_status
         super().__init__(f"[{code}] {msg} (http {http_status})")
+
+
+class SharedWeightBook:
+    """跨进程（两个 bot）共享的权重账本：避免各自为政叠加刷爆同一出口 IP。
+
+    账本是一个 JSON 文件，记录本机近期 (时间戳, 权重) 列表。两个 bot 都写同一个
+    文件，发请求前读合计 —— 这样第二个 bot 能看到第一个的用量，主动限速。
+
+    用文件锁（msvcrt / fcntl）保证读写原子；锁不可用时退化为「无锁读写」，
+    最坏情况只是偶尔少算一次，不影响正确性。
+    """
+    def __init__(self, path: str):
+        self.path = path
+        self._lock_file = path + ".lock"
+        # 2026-11-29：跨进程锁拿不到时，至少保证「本进程内」串行，
+        # 绝不退化成完全无锁（那样两个线程同时 append 会互相覆盖）。
+        self._thread_lock = __import__("threading").Lock()
+        # 确保锁文件非空：Windows msvcrt.locking 对空文件锁 1 字节会失败
+        try:
+            with open(self._lock_file, "a+") as _f:
+                if os.path.getsize(self._lock_file) == 0:
+                    _f.write("0")
+        except Exception:
+            pass
+
+    def _lock(self):
+        class _ThreadOnly:
+            def __init__(self, tl): self.tl = tl
+            def __enter__(self):
+                self.tl.acquire()
+                return self
+            def __exit__(self, *a):
+                self.tl.release()
+                return False
+        try:
+            import msvcrt
+            f = open(self._lock_file, "a+")
+            # LK_NBLCK 非阻塞 + 短重试，避免 LK_LOCK 阻塞 10 秒后抛异常
+            for _ in range(10):
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    return _FileLock(f, msvcrt)
+                except OSError:
+                    __import__("time").sleep(0.05)
+            f.close()          # 重试都失败：关掉句柄，不泄漏
+        except Exception:
+            pass
+        try:
+            import fcntl
+            f = open(self._lock_file, "a+")
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            return _FileLock(f, fcntl, True)
+        except Exception:
+            pass
+        # 最后退化：只保进程内串行，并显式告警（不再静默）
+        log.warning("共享权重账本跨进程锁不可用，退化为进程内锁：%s", self.path)
+        return _ThreadOnly(self._thread_lock)
+
+    def read(self, now: float, window: int = 60) -> int:
+        try:
+            with self._lock():
+                import json
+                if not os.path.exists(self.path):
+                    return 0
+                with open(self.path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return sum(w for t, w in data if now - t <= window)
+        except Exception:
+            return 0
+
+    def append(self, now: float, weight: int):
+        try:
+            with self._lock():
+                import json
+                data = []
+                if os.path.exists(self.path):
+                    try:
+                        with open(self.path, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                    except Exception:
+                        data = []
+                data = [(t, w) for t, w in data if now - t <= 60]
+                data.append((now, weight))
+                with open(self.path, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+        except Exception:
+            pass
+
+
+class _FileLock:
+    def __init__(self, f, mod, is_flock=False):
+        self.f, self.mod, self.is_flock = f, mod, is_flock
+    def __enter__(self): return self
+    def __exit__(self, *a):
+        try:
+            if self.is_flock:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+            else:
+                import msvcrt
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+            self.f.close()
+        except Exception:
+            pass
+        return False
 
 
 class BinanceFutures:
@@ -137,9 +245,18 @@ class BinanceFutures:
         # ---------------- 本地权重预算（滑动 60 秒）----------------
         # 服务端按 IP 每分钟 2400 计。发请求前先看自己的账，
         # 到软上限就等窗口释放，绝不硬撞 429/418
-        self._w_win: deque = deque()          # [(时间戳, 权重)]
+        self._w_win: deque = deque()          # [(时间戳, 权重)] —— 本地 fallback
         self._w_used_header = 0               # 最近一次服务端报的权重
         self._last_warn = 0.0                 # 权重告警限流（10 秒一次）
+        # 2026-11-26：跨 bot 共享权重账本（两 bot 同机同出口 IP，必须合力限速）
+        _book = os.environ.get("BINANCE_WEIGHT_BOOK", "").strip()
+        if not _book:
+            # 默认放在两个 bot 目录的父目录，实盘/工作区都成立
+            _book = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                ".binance_weight_book.json")
+        self._shared_book = SharedWeightBook(_book) if not offline else None
+        self._srv_high_since = 0.0            # 服务端权重高的起始时间（分级限速用）
 
         # ---------------- 接口调用统计（诊断「谁在刷接口」）----------------
         self._stat: Dict[str, int] = {}
@@ -293,25 +410,37 @@ class BinanceFutures:
         urgent=True 用于止损/止盈这类保护单：最多只等 5 秒。
         开仓后等 65 秒才挂止损 = 裸仓 65 秒，比撞一次限频危险得多。
         """
+        # 服务端权重头：币安按整个出口 IP 计，含我们看不到的第三方。
+        # >=2000 时非紧急请求退让一次（3 秒），给突发流量让路；不循环，
+        # 否则服务端 60 秒内不降会把请求卡死 65 秒。保护单(urgent)不因此等待。
+        srv = self._w_used_header or 0
+        if srv >= 2000 and not urgent:
+            self._warn_limited("srv_high", "服务端权重 %d/%d 接近上限，非保护请求退让 3 秒",
+                               srv, WEIGHT_LIMIT_1M)
+            time.sleep(3.0)
+
         deadline = time.time() + (5 if urgent else 65)
         warned = False
         while True:
             now = time.time()
-            used = self._w_trim(now)
+            own = self._w_trim(now)
+            shared = self._shared_book.read(now) if self._shared_book else 0
+            # 合计取较大值：共享账本含两个 bot 用量；账本不可用时退回本地
+            used = max(own, shared)
             if used + weight <= WEIGHT_SOFT_LIMIT:
                 return
-            if not self._w_win:
+            if not self._w_win and not shared:
                 return
-            wait = 60 - (now - self._w_win[0][0]) + 0.2
+            wait = (60 - (now - self._w_win[0][0]) + 0.2) if self._w_win else 3.0
             wait = min(wait, deadline - now)
             if wait <= 0.2:
-                log.warning("本进程权重预算 %.0f 秒内降不下来（%d/%d），继续发送 %s",
-                            65, used, WEIGHT_SOFT_LIMIT, path.rsplit("/", 1)[-1])
+                log.warning("共享权重预算 65 秒内降不下来（%d/%d），继续发送 %s",
+                            used, WEIGHT_SOFT_LIMIT, path.rsplit("/", 1)[-1])
                 return
             if not warned:
                 warned = True
-                log.warning("本进程权重预算已满 %d/%d，等 %.1fs 再发 %s（避免 429/418）",
-                            used, WEIGHT_SOFT_LIMIT, wait, path.rsplit("/", 1)[-1])
+                log.warning("共享权重预算已满 %d/%d（本进程 %d），等 %.1fs 再发 %s",
+                            used, WEIGHT_SOFT_LIMIT, own, wait, path.rsplit("/", 1)[-1])
             time.sleep(wait)
 
     def _w_record(self, path: str, weight: int, used_header: Optional[str]):
@@ -319,6 +448,8 @@ class BinanceFutures:
         now = time.time()
         self._stat[path] = self._stat.get(path, 0) + 1
         self._w_win.append((now, weight))
+        if self._shared_book:
+            self._shared_book.append(now, weight)
         if used_header:
             try:
                 self._w_used_header = int(used_header)
@@ -528,7 +659,11 @@ class BinanceFutures:
             f = {"step": None, "tick": None, "minQty": None,
                  "minNotional": None,
                  "qtyPrecision": s.get("quantityPrecision", 8),
-                 "pricePrecision": s.get("pricePrecision", 8)}
+                 "pricePrecision": s.get("pricePrecision", 8),
+                 # 2026-11-25：必须记录交易对状态。MMTUSDT 在测试网 exchangeInfo
+                 # 里存在（744个之一）但 status=PENDING_TRADING，get_filters 以前
+                 # 只查「在不在缓存」就放行 → 下单被币安 -1121 Invalid symbol 拒。
+                 "status": s.get("status", "TRADING")}
             for flt in s["filters"]:
                 t = flt["filterType"]
                 if t == "LOT_SIZE":
@@ -542,6 +677,45 @@ class BinanceFutures:
         self._info_loaded = True
         log.info("已加载 %d 个交易对的精度规则", len(self._filters))
 
+    def get_rsi(self, symbol: str, period: int = 14,
+                interval: str = "4h") -> Optional[float]:
+        """RSI(period) —— 默认 4 小时 K 线，14 周期。
+
+        用于开仓前的极端行情过滤（RSI>90/<10 不做，>80 不做空，<20 不做多）。
+        取最近 period+1 根已收盘 K 线的收盘价，标准 Wilder 平滑。
+        查询失败返回 None，让调用方放行（RSI 只是补充过滤，不能因它丢单）。
+        """
+        try:
+            data = self._request("GET", "/fapi/v1/klines", {
+                "symbol": symbol.upper(),
+                "interval": interval,
+                "limit": period + 2,          # 多取2根，丢掉未收盘的最后一根
+            }, signed=False)
+            # 最后一根可能未收盘，去掉；只取已收盘的
+            closes = []
+            for k in data[:-1]:
+                closes.append(float(k[4]))     # k[4] = close
+            if len(closes) < period + 1:
+                return None
+            # Wilder RSI
+            gains, losses = [], []
+            for i in range(1, len(closes)):
+                ch = closes[i] - closes[i - 1]
+                gains.append(max(ch, 0.0))
+                losses.append(max(-ch, 0.0))
+            avg_gain = sum(gains[:period]) / period
+            avg_loss = sum(losses[:period]) / period
+            for i in range(period, len(gains)):
+                avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+                avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+            if avg_loss == 0:
+                return 100.0 if avg_gain > 0 else 50.0
+            rs = avg_gain / avg_loss
+            return 100.0 - 100.0 / (1.0 + rs)
+        except Exception as e:
+            log.debug("RSI 查询失败 %s: %s", symbol, e)
+            return None
+
     def get_filters(self, symbol: str) -> Dict[str, Any]:
         symbol = symbol.upper()
         # 离线模式：任何币种都给一套通用规则，不查 exchangeInfo
@@ -550,7 +724,7 @@ class BinanceFutures:
             self._filters[symbol] = {
                 "step": Decimal("0.0001"), "tick": Decimal("0.000001"),
                 "minQty": Decimal("0.0001"), "minNotional": Decimal("5"),
-                "qtyPrecision": 4, "pricePrecision": 6,
+                "qtyPrecision": 4, "pricePrecision": 6, "status": "TRADING",
             }
         if symbol not in self._filters:
             # 启动后新上线的币种不在全量缓存里。强制重载一次，60 秒节流，
@@ -562,7 +736,27 @@ class BinanceFutures:
             self.load_exchange_info([symbol])
         if symbol not in self._filters:
             raise BinanceError(-1, f"交易对 {symbol} 不存在或未在合约市场上市")
-        return self._filters[symbol]
+        f = self._filters[symbol]
+        # 非正常交易状态（PENDING_TRADING / SETTLING / BREAK / HALT 等）：
+        # 交易所会收单但立即 -1121 / -1013 拒绝。提前拦掉，给出清晰原因，
+        # 避免「检查过、下单才失败」以及后续 TPSL 因无 pending 被丢。
+        st = (f.get("status") or "TRADING").upper()
+        if st != "TRADING":
+            # 状态可能刚刚变化（PENDING_TRADING → TRADING 开盘了）。缓存里的旧状态
+            # 会导致一直拒绝。带节流重载一次 exchangeInfo（60秒），让开盘币种
+            # 在最多 60 秒内自动恢复交易，不必重启程序。
+            if self._info_loaded and time.time() - self._info_reload_at > 60:
+                self._info_reload_at = time.time()
+                self._info_loaded = False
+                log.info("%s 状态 %s，重载 exchangeInfo 确认是否已开盘", symbol, st)
+                self.load_exchange_info([symbol])
+                f = self._filters.get(symbol, f)
+                st = (f.get("status") or "TRADING").upper()
+            if st != "TRADING":
+                raise BinanceError(
+                    -1, f"交易对 {symbol} 当前状态 {st}，不可下单"
+                        f"（在 exchangeInfo 里但未开盘/已暂停/交割中）")
+        return f
 
     def round_qty(self, symbol: str, qty: float) -> float:
         """数量向下取整到 stepSize（必须向下，向上会超出余额）
