@@ -42,6 +42,7 @@ class Mailer:
         self.enabled = bool(server and user and password and to)
         self._q = deque()
         self._lock = threading.Lock()
+        self._inflight = 0   # 已 pop 出来正在发送的邮件数（2026-12-01）
         if self.enabled:
             threading.Thread(target=self._worker, daemon=True).start()
 
@@ -67,10 +68,15 @@ class Mailer:
             with self._lock:
                 if self._q:
                     item = self._q.popleft()
+                    self._inflight += 1
             if item is None:
                 threading.Event().wait(0.5)
                 continue
-            self._post(*item)
+            try:
+                self._post(*item)
+            finally:
+                with self._lock:
+                    self._inflight -= 1
 
     def flush(self, timeout: float = 8.0):
         """进程退出前把队列里剩下的邮件同步发完。
@@ -83,14 +89,17 @@ class Mailer:
         deadline = time.time() + timeout
         while time.time() < deadline:
             with self._lock:
-                pending = len(self._q)
+                # 2026-12-01：必须算上在途（worker 已 pop 正在 _post）。
+                # 以前只看队列长度，worker 正在发送那封时队列已空 → flush
+                # 立即返回，进程退出把在途邮件杀掉。
+                pending = len(self._q) + self._inflight
             if pending == 0:
                 return
             threading.Event().wait(0.2)
         with self._lock:
-            left = len(self._q)
+            left = len(self._q) + self._inflight
         if left:
-            log.warning("退出时邮件队列仍有 %d 封未发出", left)
+            log.warning("退出时仍有 %d 封邮件未发出", left)
 
     def _post(self, subject: str, body: str) -> bool:
         if not self.enabled:

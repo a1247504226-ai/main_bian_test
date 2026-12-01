@@ -594,6 +594,130 @@ async def main():
     check("-2021时回退链(TPn→TP1→成本)",
           "_sl_fallback_chain" in _src_hit2 and "回退到" in _src_hit2, "")
 
+    # ---- 2026-12-01 风控/配置审计 ----
+    import tempfile as _tf5, json as _j5, os as _os5
+    from risk import RiskManager as _RM5, RiskLimits as _RL5
+    _f5 = _tf5.mktemp(suffix=".json")
+    _rm5 = _RM5(_RL5(), _f5)
+    # record_trade_once 记账失败不登记 key（可重试）
+    _orig5 = _rm5.record_trade
+    def _boom5(p, e): raise RuntimeError("disk full")
+    _rm5.record_trade = _boom5
+    try: _rm5.record_trade_once("P1", -10, 990)
+    except Exception: pass
+    _rm5.record_trade = _orig5
+    _r5 = _rm5.record_trade_once("P1", -10, 990)
+    check("record_trade_once失败后可重试", _r5 and _rm5.stats.losses == 1,
+          f"r={_r5} losses={_rm5.stats.losses}")
+    # _load 跨日保留熔断
+    _j5.dump({"day":"2026-01-01","halted":True,"halt_reason":"连亏","consecutive_losses":3},
+             open(_f5,"w"))
+    _rm5b = _RM5(_RL5(), _f5)
+    check("跨日重启保留熔断", _rm5b.stats.halted is True, str(_rm5b.stats.halted))
+    _os5.remove(_f5)
+    # 跨进程记账不覆盖
+    _f6 = _tf5.mktemp(suffix=".json")
+    _A5 = _RM5(_RL5(), _f6); _B5 = _RM5(_RL5(), _f6)
+    _A5.record_trade(-10, 990); _B5.record_trade(-20, 970)
+    _C5 = _RM5(_RL5(), _f6)
+    check("两进程各记一笔都保留", _C5.stats.trades == 2, f"trades={_C5.stats.trades}")
+    _os5.remove(_f6)
+
+    # ---- 2026-12-01 第十轮：消息解析回归 ----
+    import importlib as _i5
+    _sp5 = _i5.import_module("signal_parser")
+    _i5.reload(_sp5)
+    check("继续持有不误判离场",
+          _sp5.parse("#XAG 还在成本附近，可继续持有").kind == "IGNORE", "")
+    check("真实成本附近离场识别",
+          _sp5.parse("#AIO 已回成本附近离场").kind == "CLOSE", "")
+    check("市价紧跟价提取entry",
+          (_sp5.parse("#X 市价多 0.123").entry or 0) > 0, "")
+
+    # ---- 2026-12-01 第十一轮：权重账本并发 ----
+    import tempfile as _tf6, shutil as _sh6, time as _time6
+    from binance_futures import SharedWeightBook as _SWB6
+    _wd6 = _tf6.mkdtemp()
+    _bp6 = os.path.join(_wd6, "wb.json")
+    _wb6 = _SWB6(_bp6)
+    for _i6 in range(20):
+        _wb6.append(_time6.time(), 1)
+    check("权重账本读写一致",
+          _wb6.read(_time6.time(), 60) == 20,
+          str(_wb6.read(_time6.time(), 60)))
+    _sh6.rmtree(_wd6, ignore_errors=True)
+
+    # ---- 2026-12-01：保本价方向（空单 BUY STOP 挂成本下方0.5%）----
+    t, ex = make_trader()
+    ex.pending.add("BE_SHORT", {"direction": "short", "entry": 100.0, "sl": 120.0,
+                                "tp": 90.0, "tp_all": [95.0, 90.0], "status": "protected"})
+    await t._handle_breakeven(SimpleNamespace(symbol="BE_SHORT"))
+    check("空单保本=成本下方0.5%=99.5",
+          bool(ex.amends) and abs(ex.amends[-1][2] - 99.5) < 1e-6,
+          str(ex.amends[-1] if ex.amends else None))
+    t, ex = make_trader()
+    ex.pending.add("BE_LONG", {"direction": "long", "entry": 100.0, "sl": 90.0,
+                               "tp": 110.0, "tp_all": [105.0, 110.0], "status": "protected"})
+    await t._handle_breakeven(SimpleNamespace(symbol="BE_LONG"))
+    check("多单保本=成本上方0.5%=100.5",
+          bool(ex.amends) and abs(ex.amends[-1][2] - 100.5) < 1e-6,
+          str(ex.amends[-1] if ex.amends else None))
+    _ch = tradermod.Trader._sl_fallback_chain(1, [95.0, 90.0], 100.0, "short")
+    check("空单回退链成本项=99.5",
+          any(lbl == "成本" and abs(px - 99.5) < 1e-6 for lbl, px in _ch),
+          str(_ch))
+
+    # ---- 2026-12-01：TP1 目标止损贴现价时退「现价档」而非成本 ----
+    # 用户实测：#IDOL 空单 TP1 抵达，目标止损 0.036582 被判会立即触发，
+    # 以前直接退到成本 0.0385（保本，白丢6%利润），现在退现价档锁利润。
+    import asyncio as _a
+    class _FP:
+        def __init__(self): self._p = {}
+        def add(self, k, v): self._p[k] = dict(v)
+        def get(self, k): return dict(self._p[k]) if k in self._p else None
+        def remove(self, k): self._p.pop(k, None)
+    class _FE:
+        def __init__(self, mark):
+            self.dry_run = False; self.mark = mark; self.amends = []
+            self.pending = _FP()
+            self.c = SimpleNamespace(get_mark_price=lambda s, force=False: self.mark)
+        def amend_protection(self, sym, tp, sl, tp_all=None, relaxed=False):
+            self.amends.append(sl); return SimpleNamespace(ok=True, error="")
+        def _alert(self, *a, **k): pass
+        def _critical(self, *a, **k): pass
+    async def _tp1_case(mark):
+        _cfg = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300,
+                               max_signal_age_sec=0)
+        _ex = _FE(mark); _t = tradermod.Trader(_cfg, _ex, None)
+        _ex.pending.add("IDOLUSDT", {"direction": "short", "entry": 0.0387,
+            "sl": 0.042, "tp": 0.03095,
+            "tp_all": [0.0364, 0.0337, 0.03095], "status": "protected"})
+        await _t._handle_tp_hit(SimpleNamespace(symbol="IDOLUSDT", level=1))
+        return _ex.amends[-1] if _ex.amends else None
+    # 用户规则：TP1 挂不上 → 同档放宽 0.5%→1%→1.5%→成本，不退低档/不用现价档
+    _sl_ok = await _tp1_case(0.03660)
+    check("★TP1 0.5%挂不上退1%档(0.036764)",
+          _sl_ok is not None and abs(_sl_ok - 0.0364 * 1.01) < 1e-6,
+          str(_sl_ok))
+    _chain = tradermod.Trader._sl_fallback_chain(1, [0.0364], 0.0387, "short")
+    check("回退链=0.5%/1%/1.5%/成本",
+          [l for l, _ in _chain] == ["TP1上0.5%", "TP1上1%", "TP1上1.5%", "成本"],
+          str(_chain))
+    _c2 = tradermod.Trader._sl_fallback_chain(2, [0.0364, 0.0337, 0.03095], 0.0387, "short")
+    check("★TP2链含退TP1段(7档)",
+          [l for l, _ in _c2] == ["TP2上0.5%", "TP2上1%", "TP2上1.5%",
+                                "TP1上0.5%", "TP1上1%", "TP1上1.5%", "成本"],
+          str([l for l, _ in _c2]))
+    _c3 = tradermod.Trader._sl_fallback_chain(3, [0.0364, 0.0337, 0.03095], 0.0387, "short")
+    check("★TP3链退TP2→TP1→成本(10档)",
+          len(_c3) == 10 and [l for l, _ in _c3][3:6] == ["TP2上0.5%", "TP2上1%", "TP2上1.5%"],
+          str([l for l, _ in _c3]))
+    _cl = tradermod.Trader._sl_fallback_chain(2, [0.105, 0.11, 0.115], 0.1, "long")
+    check("多单方向为减号(TP下方)",
+          [l for l, _ in _cl][:3] == ["TP2下0.5%", "TP2下1%", "TP2下1.5%"]
+          and abs(_cl[0][1] - 0.11 * 0.995) < 1e-6,
+          str([l for l, _ in _cl][:3]))
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1

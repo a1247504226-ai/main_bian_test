@@ -162,7 +162,7 @@ def _clean(text: str) -> str:
         "節": "节", "約": "约", "規": "规", "劃": "划", "資": "资",
         "訊": "讯", "間": "间", "動": "动", "態": "态", "區": "区",
         "邁": "迈", "擊": "击", "關": "关", "鍵": "键",
-        "開": "开", "閉": "闭",
+        "開": "开", "閉": "闭", "輕": "轻",
         "標": "标", "損": "损", "益": "益", "過": "过", "轉": "转", "讓": "让", "領": "领", "錯": "错", 
     })
     t = t.translate(_T2S)
@@ -551,6 +551,16 @@ def parse(text: str) -> ParsedEvent:
                       and not any(k in t for k in
                                   ("底仓", "底倉", "放飞", "放飛", "格局",
                                    "留仓", "留倉", "继续持有", "繼續持有")))
+    # 2026-12-01：带币名的 CLOSE 也要检查「保留词」——
+    # 「#XAG 还在成本附近，可继续持有」以前命中 CLOSE_KEYS 就判离场，
+    # 会被上层当成离场信号误平仓。只有 _done_exit（已落袋）单独处理过保留词。
+    _hold_word = any(k in t for k in (
+        "底仓", "底倉", "放飞", "放飛", "格局", "留仓", "留倉",
+        "继续持有", "繼續持有", "可继续持有", "可繼續持有", "不走了"))
+    if (symbol and _hold_word and not _done_exit
+            and any(k in t for k in CLOSE_KEYS)):
+        return ParsedEvent(IGNORE, raw=raw,
+                           note="含离场词但同时含继续持有/底仓，按保留处理")
     if symbol and (any(k in t for k in CLOSE_KEYS) or _done_exit):
         norm = normalize_symbol(symbol)
         if norm:
@@ -631,6 +641,12 @@ class TPSLBuffer:
         if b["tp"] is not None and b["sl"] is not None:
             out = dict(b)
             self._buf.pop(target_symbol, None)
+            # 2026-12-01：这是「频道发来的新 TPSL」，不是改单失败的重试。
+            # 以前 setdefault 复用了上次 restore 留下的 retry/relaxed，
+            # 导致新价位误带 relaxed=True → amend 跳过距离/方向校验，
+            # 错误价位也能挂上；retry 也从旧值起算，很快 >3 被永久丢弃。
+            out.pop("retry", None)
+            out.pop("relaxed", None)
             return out
         return None
 

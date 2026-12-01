@@ -393,28 +393,40 @@ class Executor:
             log.warning("开仓邮件发送失败: %s", e)
 
     def _notify_closed_by_exchange(self, sym, direction, pnl, entry,
-                                   sl, tp, equity):
+                                   sl, tp, equity,
+                                   provisional_sl=None, provisional_tp=None):
         """仓位被交易所止盈/止损单平掉时推邮件。
 
         这类平仓不走 Executor.close，所以没有平仓邮件；
         用户要求「仓位止盈或止损」时要有邮件通知。
+        pnl=None 表示 income 查询失败（盈亏未知），仍要发邮件告知已平仓。
         """
         if not self.mailer:
             return
-        kind = "止盈" if pnl >= 0 else "止损"
+        # 兜底仓只有 provisional_sl/tp，真实止损止盈为空时用它
+        sl = sl or provisional_sl
+        tp = tp or provisional_tp
+        if pnl is None:
+            kind = "止盈/止损"
+            pnl_txt = "未取到（income 查询失败，请手动核对）"
+            subj_pnl = ""
+        else:
+            kind = "止盈" if pnl > 0 else ("止损" if pnl < 0 else "止盈/止损")
+            pnl_txt = f"{pnl:+.2f} USDT（含手续费/资金费）"
+            subj_pnl = f" {pnl:+.2f}U"
         body = (
             f"币种：{sym}\n"
-            f"方向：{direction.upper()}\n"
+            f"方向：{direction.upper() if direction else '-'}\n"
             f"平仓类型：交易所{kind}单触发\n"
             f"开仓价：{entry if entry else '-'}\n"
             f"止损价：{sl if sl else '-'}\n"
             f"止盈价：{tp if tp else '-'}\n"
-            f"本笔净盈亏：{pnl:+.2f} USDT（含手续费/资金费）\n"
+            f"本笔净盈亏：{pnl_txt}\n"
             f"当前权益：{equity:.2f} USDT\n\n"
             f"—— 交易机器人自动通知"
         )
         try:
-            self.mailer.send(f"【{kind}平仓】{sym} {pnl:+.2f}U", body)
+            self.mailer.send(f"【{kind}平仓】{sym}{subj_pnl}", body)
         except Exception as e:
             log.warning("止盈/止损平仓邮件发送失败: %s", e)
 
@@ -718,7 +730,10 @@ class Executor:
             # 币安偶发返回 "0" 时，用 `or` 会误判成「全部成交」，
             # 结果挂上止损止盈却根本没有仓位，或者按错误数量挂单
             filled = _num(order.get("executedQty"))
-            avg = _num(order.get("avgPrice")) or ref_price
+            # 2026-12-01：avgPrice 拿不到时回退当前 mark，不能用 ref_price——
+            # ref_price 优先是「信号给的入场价」，可能是几小时前的旧价，
+            # 拿它当成交价会让保本/止损按错误成本算。mark 至少贴近真实成交。
+            avg = _num(order.get("avgPrice")) or mark
 
             if filled <= 0:
                 log.error("%s 市价单未成交 executedQty=%r，不挂保护单",
@@ -797,7 +812,10 @@ class Executor:
                     self.c.cancel_all(sym)
                     self.c.market_order(sym, "SELL" if side == "BUY" else "BUY",
                                         filled, _coid("EM", sig), reduce_only=True)
-                    self._alert(f"[已平仓] {sym} 因保护单失败已紧急平仓")
+                    # 2026-12-01：紧急平仓是重大事件，成功也要发邮件（TG没配时
+                    # 用户只靠邮件）。以前只走 _alert（只发TG）。
+                    self._critical(f"✅ {sym} 因保护单失败已紧急平仓（请核对盈亏）",
+                                   key=f"emerg_ok_{sym}")
                 except Exception as e2:
                     self._critical(f"[严重] {sym} 紧急平仓也失败: {e2}，请立刻手动处理！",
                                    key=f"emerg_{sym}")
@@ -882,7 +900,9 @@ class Executor:
             coid = f"{prefix}{int(time.time() * 1000) % 10 ** 10}"
             self.c.market_order(sym, close_side, qty, coid, reduce_only=True)
             self.pending.remove(sym)
-            self._alert(f"[已平仓] {sym} 因保护单失败已紧急平仓")
+            # 2026-12-01：紧急平仓成功也要发邮件（TG 没配时用户只靠邮件）
+            self._critical(f"✅ {sym} 因保护单失败已紧急平仓（请核对盈亏）",
+                           key=f"emerg_ok_{sym}")
             return True
         except Exception as e:
             self._critical(f"[严重] {sym} 紧急平仓也失败: {e}，请立刻手动处理！",
@@ -1246,7 +1266,11 @@ class Executor:
             else:
                 pnl = p["unrealized"]
             # 2026-11-29：用开仓时间作幂等 key，避免与巡检补记重复记账
-            _key = str((p.get("created_at") or sym))
+            # 2026-12-01：p 来自 get_positions()，没有 created_at 字段；
+            # 必须从 pending 取开仓时间作 key，否则永远退化成 sym，
+            # 同一币第二次开仓的盈亏会被误判重复而漏记（连亏/日亏熔断失效）。
+            _pinfo = self.pending.get(sym) or {}
+            _key = str(_pinfo.get("created_at") or sym)
             self.risk.record_trade_once(_key, pnl, bal["total"])
             self.pending.remove(sym)
             # 结构化单行日志

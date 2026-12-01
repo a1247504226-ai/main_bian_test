@@ -167,6 +167,24 @@ def load_config(path: str = "config.yaml") -> Config:
                     v = v.strip().lower() in ("1", "true", "yes", "on")
                 else:
                     v = bool(v)
+            elif isinstance(v, str):
+                # 2026-12-01：yaml 里数字写成带引号（margin_pct: "0.5"）会变成
+                # 字符串，之后 `str <= int` 直接 TypeError 崩溃。按默认值类型强转。
+                _default = getattr(cfg, k, None)
+                _s = v.strip()
+                try:
+                    if isinstance(_default, bool):
+                        v = _s.lower() in ("1", "true", "yes", "on")
+                    elif isinstance(_default, int):
+                        v = int(float(_s)) if _s else _default
+                    elif isinstance(_default, float):
+                        v = float(_s) if _s else _default
+                except (ValueError, TypeError):
+                    import logging as _lg
+                    _lg.getLogger(__name__).warning(
+                        "config.yaml 的 %s=%r 无法转成 %s，忽略改用默认值",
+                        k, v, type(_default).__name__)
+                    v = _default
             setattr(cfg, k, v)
 
     # 环境变量覆盖（字符串）

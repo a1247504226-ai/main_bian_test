@@ -56,7 +56,7 @@ CLOSE_KEYS = (
     "全部止盈", "全仓止盈", "止盈出局", "止盈离场", "止盈平仓",
     # 2026-11-25：ch1 也有「这单就成本出了」「跑了」这类亏损平仓写法，
     # 以前只有 ch2 的 CLOSE_KEYS 有，ch1 会当普通消息忽略 → 仓位留着回吐。
-    "跑了", "成本出了", "成本出来", "成本走了", "成本出", "扫保本",
+    "跑了", "成本出了", "成本出来", "成本走了", "成本附近", "成本出", "扫保本",
 )
 
 # 明确表示「这条别跟」的词，直接忽略，避免把讨论性内容当信号
@@ -95,6 +95,10 @@ BARE_OPEN_RE = re.compile(
     r"\s*(?:轻仓|小仓|輕倉|短)?\s*"            # 可选仓位词
     r"(?:市价|现价)\s*(多|空)"                 # 市价多/空
 )
+# 2026-12-01：tg2 已有的开仓价兜底正则，tg1 补上——
+# 「#X 市价多 0.1」这种紧跟方向的成交价，没有它 entry 恒为空。
+DIR_PRICE_RE = re.compile(r"(?:市价|现价|挂单|限价)\s*(?:多|空)\s*(?:单)?\s*[：:]?\s*([\d.]+)")
+OPEN_PRICE_RE = re.compile(r"开仓价\s*[：:]?\s*([\d.]+)")
 # 止损移位指令（频道真实写法：止损移至/上移到/提高到 X）：
 # 与首次挂止损不同，移损允许把止损放进盈利区，单独标记 sl_move。
 SL_MOVE_RE = re.compile(r"止损\s*(?:移至|移到|上移到|上移至|移动到|移动至|提高到|提高至|抬到|抬至|调到|调至|调为|改为|上移|提高|抬高)\s*[:：]?\s*([\d][\d.,]*)")
@@ -147,7 +151,7 @@ def _clean(text: str) -> str:
         "節": "节", "約": "约", "規": "规", "劃": "划", "資": "资",
         "訊": "讯", "間": "间", "動": "动", "態": "态", "區": "区",
         "邁": "迈", "擊": "击", "關": "关", "鍵": "键",
-        "開": "开", "閉": "闭",
+        "開": "开", "閉": "闭", "輕": "轻",
         "標": "标", "損": "损", "益": "益", "過": "过", "轉": "转", "讓": "让", "領": "领", "錯": "错", 
     })
     t = t.translate(_T2S)
@@ -438,9 +442,13 @@ def parse(text: str) -> ParsedEvent:
         if comp_m:
             ev.entry = _to_float(comp_m.group(1))
             ev.note = "补仓价作入场参考"
-        elif entry_mkt:
-            ev.entry = _to_float(entry_mkt.group(1))
-            ev.note = "括号内市价作入场参考"
+        else:
+            # 2026-12-01：和 tg2 对齐——「市价多 0.10089」紧跟方向的成交价
+            # 作入场参考。以前 tg1 只有 entry_mkt（括号内价），
+            # 紧跟方向的价格取不到 → entry 为空 → 无币种止盈止损无法反推归属。
+            dp_m = entry_mkt or DIR_PRICE_RE.search(t) or OPEN_PRICE_RE.search(t)
+            if dp_m:
+                ev.entry = _to_float(dp_m.group(1))
         return ev
 
     # ---------- 2. 止盈止损：有冒号+数字，且不是结果通知 ----------
@@ -503,7 +511,7 @@ def parse(text: str) -> ParsedEvent:
     if not symbol:
         _clear = any(k in t for k in (
             "已平仓", "平仓了", "出局", "跑了", "成本出了", "成本出来",
-            "成本走了", "成本出", "扫保本", "已离场", "离场", "保本离场",
+            "成本走了", "成本附近", "成本出", "扫保本", "已离场", "离场", "保本离场",
             "全平", "清仓", "扫损"))
         _advice = any(k in t for k in ADVICE_WORDS)
         _describe = any(k in t for k in DESCRIBE_WORDS)
@@ -526,10 +534,27 @@ def parse(text: str) -> ParsedEvent:
                       and not any(k in t for k in
                                   ("底仓", "底倉", "放飞", "放飛", "格局",
                                    "留仓", "留倉", "继续持有", "繼續持有")))
+    # 2026-12-01：带币名的 CLOSE 也要检查「保留词」——
+    # 「#XAG 还在成本附近，可继续持有」以前命中 CLOSE_KEYS 就判离场，
+    # 会被上层当成离场信号误平仓。只有 _done_exit（已落袋）单独处理过保留词。
+    _hold_word = any(k in t for k in (
+        "底仓", "底倉", "放飞", "放飛", "格局", "留仓", "留倉",
+        "继续持有", "繼續持有", "可继续持有", "可繼續持有", "不走了"))
+    if (symbol and _hold_word and not _done_exit
+            and any(k in t for k in CLOSE_KEYS)):
+        return ParsedEvent(IGNORE, raw=raw,
+                           note="含离场词但同时含继续持有/底仓，按保留处理")
     if symbol and (any(k in t for k in CLOSE_KEYS) or _done_exit):
         norm = normalize_symbol(symbol)
         if norm:
-            return ParsedEvent(CLOSE, symbol=norm, raw=raw)
+            # 2026-12-01：和 tg2 对齐——消息明写方向时带上，
+            # 防止「旧空单离场通知」误平我们刚开的新多单。
+            close_dir = ""
+            if "多单" in t or "做多" in t:
+                close_dir = "long"
+            elif "空单" in t or "做空" in t:
+                close_dir = "short"
+            return ParsedEvent(CLOSE, symbol=norm, direction=close_dir, raw=raw)
 
     # ---------- 5. 到达某个止盈目标 ----------
     # 频道三种写法都要认（2026-11-23 用户反馈「推送了到达TP1但日志没动静」）：
@@ -597,6 +622,12 @@ class TPSLBuffer:
         if b["tp"] is not None and b["sl"] is not None:
             out = dict(b)
             self._buf.pop(target_symbol, None)
+            # 2026-12-01：这是「频道发来的新 TPSL」，不是改单失败的重试。
+            # 以前 setdefault 复用了上次 restore 留下的 retry/relaxed，
+            # 导致新价位误带 relaxed=True → amend 跳过距离/方向校验，
+            # 错误价位也能挂上；retry 也从旧值起算，很快 >3 被永久丢弃。
+            out.pop("retry", None)
+            out.pop("relaxed", None)
             return out
         return None
 
