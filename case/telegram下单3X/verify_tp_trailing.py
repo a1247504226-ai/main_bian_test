@@ -718,6 +718,133 @@ async def main():
           and abs(_cl[0][1] - 0.11 * 0.995) < 1e-6,
           str([l for l, _ in _cl][:3]))
 
+    # ---- 2026-12-02：无档位盈利消息 → 查现价移损 ----
+    check("无档位盈利消息识别为 PROFIT_MOVE",
+          sp.parse("#IDOL 空军丝滑程度，堪比德芙").kind == sp.PROFIT_MOVE,
+          sp.parse("#IDOL 空军丝滑程度，堪比德芙").kind)
+    check("進場獲利中识别为 PROFIT_MOVE",
+          sp.parse("#IRYS 進場獲利中～").kind == sp.PROFIT_MOVE,
+          sp.parse("#IRYS 進場獲利中～").kind)
+    check("有TP档位仍判 TP_HIT 不被抢",
+          sp.parse("#PONS 第一止盈拿下").kind == sp.TP_HIT
+          and sp.parse("#ENJ TP2丝滑下跌").kind == sp.TP_HIT)
+    check("带保本仍判 BREAKEVEN 不被抢",
+          sp.parse("#IDOL 浮盈过半，减仓带上保本").kind == sp.BREAKEVEN)
+    check("继续持有不误判盈利移损",
+          sp.parse("#XAG 还在成本附近，可继续持有").kind == sp.IGNORE)
+    async def _pm_case(txt, mark, direction, entry, sl, cur_tp):
+        _cfg = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300,
+                               max_signal_age_sec=0)
+        _ex = _FE2(mark); _t = tradermod.Trader(_cfg, _ex, None)
+        _ex.pending.add(_P2.parse(txt).symbol, {"direction": direction,
+            "entry": entry, "sl": sl, "tp": cur_tp, "tp_all": [],
+            "status": "protected"})
+        await _t._handle_profit_move(_P2.parse(txt))
+        return _ex.amends[-1] if _ex.amends else None
+    class _FP2:
+        def __init__(self): self._p = {}
+        def add(self, k, v): self._p[k] = dict(v)
+        def get(self, k): return dict(self._p[k]) if k in self._p else None
+        def remove(self, k): self._p.pop(k, None)
+    class _FE2:
+        def __init__(self, mark):
+            self.dry_run = False; self.mark = mark; self.amends = []
+            self.pending = _FP2()
+            self.c = SimpleNamespace(get_mark_price=lambda s, force=False: self.mark)
+        def amend_protection(self, sym, tp, sl, tp_all=None, relaxed=False):
+            self.amends.append((sym, tp, sl)); return SimpleNamespace(ok=True, error="")
+        def _alert(self, *a, **k): pass
+        def _critical(self, *a, **k): pass
+    import signal_parser as _P2
+    _r = await _pm_case("#IDOL 空军丝滑程度，堪比德芙", 0.02275, "short", 0.02395, 0.02383, 0.020)
+    check("★空单无档位→现价上方0.5%",
+          _r and abs(_r[2] - 0.02275 * 1.005) < 1e-9, str(_r))
+    check("止盈保持原样不变", _r and _r[1] == 0.020, str(_r))
+    _r2 = await _pm_case("#IRYS 進場獲利中", 0.105, "long", 0.1, 0.095, 0.11)
+    check("★多单无档位→现价下方0.5%",
+          _r2 and abs(_r2[2] - 0.105 * 0.995) < 1e-9, str(_r2))
+    # tp_all 为空的 TP_HIT 也走现价
+    _cfg = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300, max_signal_age_sec=0)
+    _ex = _FE2(0.02275); _t = tradermod.Trader(_cfg, _ex, None)
+    _ex.pending.add("IDOLUSDT", {"direction": "short", "entry": 0.02395,
+        "sl": 0.02383, "tp": None, "tp_all": [], "status": "protected"})
+    await _t._handle_tp_hit(sp.parse("#IDOL TP1止盈抵达"))
+    check("★TP1但tp_all空→现价移损(不跳过)",
+          bool(_ex.amends) and abs(_ex.amends[-1][2] - 0.02275 * 1.005) < 1e-9,
+          str(_ex.amends[-1] if _ex.amends else None))
+
+    # ---- 2026-12-02：盈利移损失败必须入重试队列，成功清队列 ----
+    class _FP3:
+        def __init__(self):
+            self._p = {"XUSDT": {"direction": "long", "entry": 100.0,
+                "sl": 95.0, "tp": 110.0, "tp_all": [], "status": "protected"}}
+        def add(self, k, v): self._p[k] = dict(v)
+        def get(self, k): return dict(self._p[k]) if k in self._p else None
+        def all(self): return {k: dict(v) for k, v in self._p.items()}
+        def remove(self, k): self._p.pop(k, None)
+    class _FE3:
+        def __init__(self, fail):
+            self.dry_run = False; self.fail = fail; self.calls = []
+            self.pending = _FP3()
+            self.c = SimpleNamespace(get_mark_price=lambda s, force=False: 105.0)
+        def amend_protection(self, sym, tp, sl, tp_all=None, relaxed=False):
+            self.calls.append(sl)
+            return SimpleNamespace(ok=not self.fail,
+                                   error="模拟失败" if self.fail else "")
+        def _alert(self, *a, **k): pass
+        def _critical(self, *a, **k): pass
+    async def _pm_retry(fail):
+        _cfg = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300,
+                               max_signal_age_sec=0)
+        _ex = _FE3(fail); _t = tradermod.Trader(_cfg, _ex, None)
+        await _t._handle_profit_move(SimpleNamespace(symbol="XUSDT"))
+        return _t, _ex
+    _t3, _ = await _pm_retry(True)
+    check("★盈利移损失败入重试队列",
+          getattr(_t3, "_be_retry", {}).get("XUSDT", {}).get("retry") == 0,
+          str(getattr(_t3, "_be_retry", {})))
+    _t4, _ = await _pm_retry(False)
+    check("盈利移损成功清重试队列",
+          "XUSDT" not in getattr(_t4, "_be_retry", {}),
+          str(getattr(_t4, "_be_retry", {})))
+
+    # ---- 2026-12-02 审计：明确止损价位不能被 PROFIT_MOVE 吞 ----
+    _sl_ev = sp.parse("#SPCX 進場浮盈 止損移至167.5")
+    check("★浮盈+明确止损价→TPSL保住167.5",
+          _sl_ev.kind == sp.TPSL and _sl_ev.sl == 167.5 and _sl_ev.sl_move,
+          "%s sl=%s" % (_sl_ev.kind, _sl_ev.sl))
+    for _txt in ("#ENJ 十倍币已完成，丝滑下跌13%",
+                 "#IRYS 大难不死，会有后福吗",
+                 "#ETH 獲利中 上面有壓力沒有大餅有勁"):
+        check("战绩/讨论/分析不误判移损: " + _txt[:12],
+              sp.parse(_txt).kind == sp.IGNORE, sp.parse(_txt).kind)
+
+    # ---- 2026-12-02 审计补充：复盘/涨幅写法 ----
+    check("第一止盈+跌幅仍判 TP_HIT",
+          sp.parse("#X 第一止盈拿下 跌幅5%").kind == sp.TP_HIT)
+    check("改价位仍不判 TP_HIT",
+          sp.parse("#X 第一止盈修改為0.625").kind != sp.TP_HIT)
+    for _txt in ("#BTCUSDT 第一支撑插针完回拉，目前浮盈700点，自行注意",
+                 "#BR 夠絲滑 跌幅50%",
+                 "#ONG 浮盈过半，减仓注意利润"):
+        check("复盘/减仓提醒不误判: " + _txt[:12],
+              sp.parse(_txt).kind == sp.IGNORE, sp.parse(_txt).kind)
+
+    # ---- 2026-12-02 CT 消息：条件句离场误判 + 明确价位被吞 ----
+    _ct = ("#CT    修改一下止损位置  止盈：0,156. "
+           "（这里如果还站 上去了那就算了离场）")
+    _ctev = sp.parse(_ct)
+    check("★CT修改止盈不作为离场信号",
+          _ctev.kind == sp.TPSL and _ctev.tp == 0.156,
+          "%s tp=%s" % (_ctev.kind, _ctev.tp))
+    check("条件句离场不当真实离场",
+          sp.parse("#X 如果站上去了就离场").kind == sp.IGNORE)
+    check("真实离场仍判 CLOSE",
+          sp.parse("#X 已回成本离场").kind == sp.CLOSE
+          and sp.parse("#BIO 空单出局").kind == sp.CLOSE)
+    check("战绩统计仍不误判改价",
+          sp.parse("获利：24单 止损：4单").kind == sp.IGNORE)
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1

@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-01.11"
+BUILD = "2026-12-02.3"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -283,6 +283,8 @@ class Trader:
                 await self._handle_close(ev)
             elif ev.kind == sp.BREAKEVEN:
                 await self._handle_breakeven(ev)
+            elif ev.kind == sp.PROFIT_MOVE:
+                await self._handle_profit_move(ev)
             else:
                 self.stats["ignore"] += 1
                 log.debug("忽略：%s", text[:50])
@@ -850,12 +852,11 @@ class Trader:
 
         tp_all = info.get("tp_all") or []
         if not tp_all:
-            log.warning("%s 收到 TP%d 通知但目标价清单为空，忽略", sym, ev.level)
-            self.ex._critical(
-                f"⚠️ {sym} 收到 TP{ev.level} 通知，但目标价清单为空\n"
-                f"   本次移动止损已跳过，请手动确认止损位置",
-                key=f"trail_notarget_{sym}")
-            self.stats["skip"] += 1
+            # 2026-12-02：频道喊了 TP 但我们没存目标价清单（没给过价位）。
+            # 以前直接跳过；改为查合约现价当基准移损（同无档位盈利消息）。
+            log.warning("%s 收到 TP%d 通知但目标价清单为空，改用合约现价移损",
+                        sym, ev.level)
+            await self._handle_profit_move(ev)
             return
 
         n = len(tp_all)
@@ -1068,6 +1069,92 @@ class Trader:
                         sym, level, _err)
             self.buf.restore(sym, new_tp, new_sl, new_tp_all, relaxed=True)
 
+    async def _handle_profit_move(self, ev: sp.ParsedEvent):
+        """带币种 + 盈利语境但没写 TP 档位/价位 → 查合约现价移损。
+
+        用户 2026-12-02 规则：做多止损挂现价【下方】0.5%，挂不上退 1%、1.5%；
+        做空挂现价【上方】0.5%/1%/1.5%。止盈保持原样不动。
+        传出价位后由 amend_protection 处理（它内部有 -2021 及撤单/挂单兜底）。
+        """
+        sym = ev.symbol
+        info = self.ex.pending.get(sym) if sym else None
+        if not info or info.get("status") != "protected":
+            log.info("盈利移损 %s：无 protected 持仓，跳过", sym or "-")
+            self.stats["skip"] += 1
+            return
+        direction = (info.get("direction") or "").lower()
+        if direction not in ("long", "short"):
+            log.warning("盈利移损 %s：方向未知(%s)，跳过", sym, direction)
+            self.stats["skip"] += 1
+            return
+        cur_sl = info.get("sl") or 0.0
+        cur_tp = info.get("tp")
+        tp_all = info.get("tp_all") or []
+        try:
+            try:
+                px = self.ex.c.get_mark_price(sym, force=True)
+            except TypeError:
+                px = self.ex.c.get_mark_price(sym)
+        except Exception as e:
+            log.warning("盈利移损 %s：查现价失败(%s)，跳过", sym, e)
+            self.ex._alert(f"⚠️ {sym} 盈利移损查现价失败，本次未移动止损：{e}")
+            self.stats["skip"] += 1
+            return
+        if not px or px <= 0:
+            log.warning("盈利移损 %s：现价无效(%s)，跳过", sym, px)
+            self.stats["skip"] += 1
+            return
+        cands = []
+        for pct in (0.005, 0.01, 0.015):
+            price = px * (1 + pct) if direction == "short" else px * (1 - pct)
+            label = f"现价{'上' if direction == 'short' else '下'}{int(pct*1000)/10:g}%"
+            cands.append((label, price))
+        picked = None
+        for label, price in cands:
+            better = (price < cur_sl) if direction == "short" else (price > cur_sl)
+            if cur_sl and not better:
+                continue
+            picked = (label, price)
+            break
+        if not picked:
+            log.info("盈利移损 %s：现价档位均不优于当前止损 %.8g，保持不动",
+                     sym, cur_sl)
+            self.stats["skip"] += 1
+            return
+        label, new_sl = picked
+        log.info("💰 %s 盈利移损（现价 %.8g）→ %s 止损 %.8g，止盈保持 %s",
+                 sym, px, label, new_sl, cur_tp)
+        try:
+            r = await asyncio.to_thread(
+                self.ex.amend_protection, sym, cur_tp, new_sl, tp_all, True)
+        except Exception as e:
+            log.exception("%s 盈利移损改单异常: %s", sym, e)
+            self.stats["fail"] += 1
+            self.ex._critical(
+                f"⚠️ {sym} 盈利移损改单异常：{e}" + chr(10)
+                + f"   已放入重试队列，当前止损仍在 {cur_sl:.8g}", key=f"pm_err_{sym}")
+            # 2026-12-02：失败必须重试，和其它移损路径一致（否则止损停在旧位置）
+            _pmr = getattr(self, "_be_retry", {})
+            _pmr[sym] = {"sl": new_sl, "retry": 0}
+            self._be_retry = _pmr
+            return
+        if r.ok:
+            self.stats["trail"] += 1
+            # 成功后清掉本币可能存在的失败重试项，避免下轮 housekeeping 重复改一次
+            getattr(self, "_be_retry", {}).pop(sym, None)
+            self.ex._alert(
+                f"💰 {sym} 盈利移损成功：{label} 止损 {new_sl:.8g}（现价 {px:.8g}），止盈不变")
+        else:
+            self.stats["fail"] += 1
+            log.warning("%s 盈利移损失败（%s），止损保持 %.8g",
+                        sym, getattr(r, "error", ""), cur_sl)
+            self.ex._critical(
+                f"⚠️ {sym} 盈利移损失败：{getattr(r, 'error', '')}" + chr(10)
+                + f"   已放入重试队列，当前止损仍在 {cur_sl:.8g}", key=f"pm_fail_{sym}")
+            _pmr = getattr(self, "_be_retry", {})
+            _pmr[sym] = {"sl": new_sl, "retry": 0}
+            self._be_retry = _pmr
+
     async def _handle_breakeven(self, ev: sp.ParsedEvent):
         """成本损/保本损：把止损移到成本上方 0.5%，止盈不变。
 
@@ -1218,11 +1305,10 @@ class Trader:
             self.stats["skip"] += 1
         else:
             self.stats["fail"] += 1
-            log.error("离场失败 %s: %s", ev.symbol, r.error)
-            # 平仓失败 = 仓位可能还在，必须邮件告警
-            self.ex._critical(
-                f"❌ 离场失败 {ev.symbol}: {r.error}\n   仓位可能仍在，请手动检查",
-                key=f"close_{ev.symbol}")
+            # 2026-12-02：executor.close 的所有失败路径都已 _critical
+            # （close_exc_/close_left_/close_verify_/no_fill），这里再发一封
+            # 「离场失败」是重复告警——用户同一事件收到两封邮件。只记日志。
+            log.error("离场失败 %s: %s（executor 已发告警邮件）", ev.symbol, r.error)
 
     # ---------------- 定时巡检 ----------------
     async def housekeeping(self):
