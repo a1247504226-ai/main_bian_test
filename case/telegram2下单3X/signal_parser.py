@@ -24,6 +24,9 @@ TPSL = "TPSL"        # 止盈止损（可能只有一半）
 CLOSE = "CLOSE"      # 明确要求离场
 TP_HIT = "TP_HIT"    # 到达某个止盈目标（TP1/TP2/TP3）
 BREAKEVEN = "BREAKEVEN"  # 移动止损到成本（上方0.5%），止盈不变（2026-11-26）
+# 2026-12-02：带币种 + 盈利语境但消息里没写 TP 档位/价位 → 查合约现价移损
+# （做多现价下方0.5/1/1.5%，做空上方），止盈不变。
+PROFIT_MOVE = "PROFIT_MOVE"
 IGNORE = "IGNORE"    # 忽略
 
 # 方向关键词
@@ -64,6 +67,15 @@ ADVICE_WORDS = ('可以', '稳健', '建議', '建议', '大家', '自行', '可
 DESCRIBE_WORDS = ('嚇跑', '吓跑', '賣飛', '卖飞', '可惜', '可惜了', '要不是', '遗憾', '遺憾', '后怕', '後怕', '已經離場', '已经离场', '史上', '假突破騙', '陪你盯盘', '陪你盯盤', '一对一', '一對一', '全程', '从进场到离场', '從進場到離場', '风险控制', '風險控制', '实盘执行', '實盤執行', '格局', '底仓', '底倉', '放飞', '放飛', '收益', '倍', '拿下', '盈利', '獲利', '获利', '涨幅', '漲幅', '跌幅', '收下', '收米', '恭喜', '昨天', '你們', '你们', '剛才', '刚才', '之前', '還喊', '还喊', '就是玩', '我就', '我們', '我们', '她發', '她发', '喊你們', '喊你们', '抢跑', '搶跑', '搶跑了', '抢跑了', '牛逼了', '無敵', '无敌', '下單', '下单')
 
 SKIP_KEYS = ("不要跟", "别跟", "勿跟", "不要追", "仅供参考", "已经过了", "已错过")
+
+# 2026-12-02：无 TP 档位的盈利移损触发词。必须带币种才生效（见 parse 末尾）。
+# 只包含「正在盈利」语境，不含「已落袋/已翻倍带保本」（那些走 CLOSE/BREAKEVEN）。
+PROFIT_KEYS = (
+    "获利中", "獲利中", "盈利中", "浮盈", "小浮盈",
+    "进场浮盈", "進場浮盈", "进场获利", "進場獲利",
+    "丝滑", "絲滑", "利润中", "利潤中",
+    "回成本", "回到成本", "已回成本", "大难不死", "大難不死",
+)
 
 # 允许 1 字符币种（#H / #B 这种真实存在），否则会漏掉后跨句抓到别的币
 # （实测：#H 现价多 … #DRIFT 现价多 → 旧版抓成 DRIFT 并把 H 的止损挂上去）
@@ -462,7 +474,17 @@ def parse(text: str) -> ParsedEvent:
         return ev
 
     # ---------- 2. 止盈止损：有冒号+数字，且不是结果通知 ----------
-    if (tp_m or sl_m or tp_loose or sl_loose or sl_move) and not is_noise(t):
+    # 2026-12-02：明确「止损移至/提到 X」带价位时，即使消息含「浮盈/获利中」
+    # 这类 NOISE_KEYS 也要放行——否则被 is_noise 挡掉后，会被 PROFIT_MOVE
+    # 兜底捞走并改用现价±0.5%，把频道明确给的价位吞掉（用户实测 #SPCX 167.5）。
+    _explicit_sl_move = sl_move is not None and bool(SL_MOVE_RE.search(t))
+    # 2026-12-02：带明确价位 + 修改动词（改一下/修改/调整）也是真改单，
+    # 即使含「离场/减仓」这类 NOISE 词也放行——用户实测 CT 那条消息
+    # 「修改止损位置 止盈：0,156.（如果站上去了那就算了离场）」
+    # 被 is_noise 挡掉 → 价位丢失，还险些市价平仓。
+    _explicit_amend = bool(re.search(r"(修改|改一下|改下|调整|調整|重新设|重新設)", t))
+    if ((tp_m or sl_m or tp_loose or sl_loose or sl_move)
+            and (not is_noise(t) or _explicit_sl_move or _explicit_amend)):
         # 战绩统计消息形如「获利：24单 止损：4单」，真实价格不会带「单」字。
         # 不拦的话止损价会被解析成 4.0，等于把止损设在 4 美元（形同裸奔）
         if re.search(r"[\d.,]+\s*单", t):
@@ -557,10 +579,17 @@ def parse(text: str) -> ParsedEvent:
     _hold_word = any(k in t for k in (
         "底仓", "底倉", "放飞", "放飛", "格局", "留仓", "留倉",
         "继续持有", "繼續持有", "可继续持有", "可繼續持有", "不走了"))
-    if (symbol and _hold_word and not _done_exit
+    # 2026-12-02：条件语气的「离场」不是当前指令——
+    # 「#CT 修改止损位置 止盈：0,156.（如果还站上去了那就算了离场）」
+    # 主体是改价位，括号里是假设。旧版命中离场词就市价平仓（且 CT 在币安
+    # 根本不存在 → -1121）。带「如果/要是/若…就/那就算了」时不当离场。
+    _cond_leave = bool(re.search(
+        r"(如果|要是|如若|一旦|倘若|若).{0,40}(就|那|便|则|則)?"
+        r"(算了|离场|離場|走|出|平|跑)", t))
+    if (symbol and (_hold_word or _cond_leave) and not _done_exit
             and any(k in t for k in CLOSE_KEYS)):
         return ParsedEvent(IGNORE, raw=raw,
-                           note="含离场词但同时含继续持有/底仓，按保留处理")
+                           note="含离场词但同时含保留/条件语气，按不立即离场处理")
     if symbol and (any(k in t for k in CLOSE_KEYS) or _done_exit):
         norm = normalize_symbol(symbol)
         if norm:
@@ -597,7 +626,10 @@ def parse(text: str) -> ParsedEvent:
         if m:
             _tail = t[m.end():m.end() + 6]
             _before = t[max(0, m.start() - 6):m.start()]
-            _is_price = bool(re.search(r"[\d.,]", _tail))          # 后面跟数字 = 价位/修改
+            # 2026-12-02：后面跟「跌幅/上涨 N%」不是改价位（历史真实消息
+            # 「第二止盈拿下 跌幅9.5%」被旧逻辑当改价而漏判 TP_HIT）。
+            # 只有跟小数价格或明确「改为/修改」才算改价位。
+            _is_price = bool(re.search(r"[\d]+\.\d+|改[为為]|修改", _tail))
             _not_yet = any(k in _before for k in
                            ("接近", "臨近", "临近", "修改", "改為", "改为"))
             if not _is_price and not _not_yet:
@@ -611,6 +643,28 @@ def parse(text: str) -> ParsedEvent:
             # 没带币种：不猜归属（「止盈2單」也可能是别人的战绩），
             # 但要把事件交出去，让 trader 打一行日志说明「为什么没动」
             return ParsedEvent(TP_HIT, symbol="", level=level, raw=raw)
+
+    # 2026-12-02：带币种 + 盈利语境 + 没写 TP 档位/价位 → 查合约现价移损。
+    # 上面的 BREAKEVEN/CLOSE/TP_HIT 都没接住才到这里，不会误伤那些。
+    # 排除纯行情分析（含「压力位/支撑位/附近」等且无明确盈利动作词）。
+    if symbol and any(k in t for k in PROFIT_KEYS):
+        # 排除已离场语境：「出了/不拿了/不拿过夜/走人」是平仓，不是移损
+        _pm_exit = any(k in t for k in (
+            "出了", "出了不拿", "不拿了", "不拿过夜", "不拿過夜",
+            "走人", "落袋", "已离场", "已離場",
+            # 2026-12-02：已完成/战绩/讨论/行情分析，不是「正在持仓盈利」
+            "已完成", "吃完了", "十倍币已完成", "会有后福", "會有後福",
+            "上面有壓力", "上面有压力", "压力位", "壓力位", "支撑位", "支撐位",
+            "就跑路", "再接回来", "再接回來",
+            # agent 审计：行情复盘/下跌语境/减仓提醒，不是「当前持仓该移损」
+            "插针", "插針", "回拉", "在车上", "在車上", "自行", "消息面",
+            "跌幅", "下跌", "劫后余生", "劫後餘生",
+            "减仓", "減倉", "注意利润", "注意利潤"))
+        if not _pm_exit:
+            norm = normalize_symbol(symbol)
+            if norm:
+                return ParsedEvent(PROFIT_MOVE, symbol=norm, raw=raw,
+                                   note="带币种盈利语境（无TP档位）→查现价移损")
 
     return ParsedEvent(IGNORE, raw=raw, note="非信号消息")
 
