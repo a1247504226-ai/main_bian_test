@@ -168,12 +168,15 @@ class BalanceWatcher:
         level = int(balance // self.step) * self.step
         if level <= self.last_level:
             return
-        self.last_level = level
-        self._save()
         body = (
             f"账户余额已突破 {level:,.0f} USDT\n\n"
             f"当前权益：{balance:,.2f} USDT\n"
             f"{extra}\n\n"
             f"—— 交易机器人自动通知"
         )
+        # 2026-12-03：先入队、成功后再推进档位并落盘。
+        # 以前先 last_level=level 落盘再 send，send 抛异常时档位已推进
+        # → 重启后同一档位永不提醒（余额告警静默丢失）。
         self.mailer.send(f"【交易机器人】余额突破 {level:,.0f} U", body)
+        self.last_level = level
+        self._save()

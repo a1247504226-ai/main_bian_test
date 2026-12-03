@@ -13,6 +13,7 @@ import asyncio
 import inspect
 import logging
 import os
+import time
 from typing import Awaitable, Callable, Dict, Optional
 
 import signal_parser as sp
@@ -78,8 +79,17 @@ def build_proxy(proxy_url: str):
     if not proxy_url or not proxy_url.strip():
         return None
     from urllib.parse import urlparse
-    u = urlparse(proxy_url.strip())
+    raw = proxy_url.strip()
+    # 2026-12-03：用户常写「127.0.0.1:7897」漏 scheme，urlparse 会把
+    # 127.0.0.1 当 scheme、hostname 为空 → 旧版静默返回 None（直连），
+    # 国内直连不上 TG 且没有任何告警。补默认 scheme 后再解析。
+    if "://" not in raw:
+        raw = "http://" + raw
+    u = urlparse(raw)
     if not u.hostname:
+        log.error("TG 代理配置无效：%s（无法解析主机名），请写成 "
+                  "http://127.0.0.1:7897 或 socks5://...；本进程将直连",
+                  proxy_url)
         return None
     scheme = (u.scheme or "http").lower()
     # socks5h/socks4a 统一成 python-socks 认的名字
@@ -87,11 +97,21 @@ def build_proxy(proxy_url: str):
         scheme = "socks5"
     elif scheme.startswith("socks4"):
         scheme = "socks4"
-    return {
+    elif scheme not in ("http", "https"):
+        log.error("TG 代理协议不支持：%s（仅 http/socks5），将直连", scheme)
+        return None
+    if u.port is None:
+        log.warning("TG 代理 %s 未写端口，默认用 7897", proxy_url)
+    ret = {
         "proxy_type": scheme,
         "addr": u.hostname,
         "port": u.port or 7897,
     }
+    # 2026-12-03：带账号密码的代理以前直接丢弃 → 认证必失败、TG 连不上。
+    if u.username:
+        ret["username"] = u.username
+        ret["password"] = u.password or ""
+    return ret
 
 
 class TgListener:
@@ -137,8 +157,10 @@ class TgListener:
         d = os.path.dirname(self._seen_file)
         if d:
             os.makedirs(d, exist_ok=True)
-        # 只保留最近 5000 条，避免无限增长
-        recent = list(self._seen)[-5000:]
+        # 2026-12-03：set 无序，list(set)[-5000:] 截到的是「任意 5000 条」，
+        # 实测 6 万条时最新 5000 条一条不剩 → 重启后补发的最新消息被当新信号
+        # 重复下单。改为按 id 升序近似「最新」（TG msg_id 单调递增）。
+        recent = sorted(self._seen)[-5000:]
         # 原子写：崩溃时不会留下半个 json 导致重启后去重记录全丢
         tmp = self._seen_file + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -229,6 +251,14 @@ class TgListener:
             # 以前这里是静默的，无法区分「没收到」和「收到但被去重挡了」。
             log.info("📩 TG 收到消息 #%d：%s", msg_id,
                      text.replace("\n", " ")[:80])
+            # 2026-12-03：把「最后收到 TG 消息的时间」报给健康检查。
+            # 心跳以前只在 housekeeping 打（它不依赖 TG），TG 断线时健康检查
+            # 照样 ok，外部监控发现不了「进程活着但收不到信号」。
+            try:
+                import health as _h
+                _h.beat(tg_last_seen=int(time.time()))
+            except Exception:
+                pass
             if msg_id in self._seen:
                 log.info("   └ #%d 已在去重记录中，跳过（重复/重启补发）", msg_id)
                 return
@@ -280,6 +310,32 @@ class TgListener:
                     await on_message(text, msg_id, from_edit=True)
             except Exception as e:
                 log.exception("处理编辑消息异常: %s", e)
+
+        @self.client.on(events.MessageDeleted(chats=entity))
+        async def _deleted(event):
+            # 2026-12-03：频道撤回消息（尤其是刚发的开仓信号）以前完全无处理，
+            # bot 已开的仓会一直留着。但「删除」不等于「平仓指令」——可能是
+            # 发错重复单、平台删广告，贸然市价平仓风险更大。
+            # 折中：只告警提醒人工核对，不自动平仓。
+            for _id in (event.deleted_ids or []):
+                _prev = self._last_text.get(_id)
+                if not _prev:
+                    continue
+                _ev = sp.parse(_prev)
+                if _ev.kind in (sp.OPEN, sp.CLOSE, sp.TPSL, sp.TP_HIT,
+                                sp.BREAKEVEN, sp.PROFIT_MOVE):
+                    log.warning("频道撤回了消息 #%d（原为 %s %s），"
+                                "如已按此信号下单请人工核对仓位",
+                                _id, _ev.kind, _ev.symbol or "-")
+                    try:
+                        import notifier as _n
+                        _nt = getattr(self, "notifier", None)
+                        if _nt:
+                            _nt.send(f"⚠️ 频道撤回消息 #{_id}（原 {_ev.kind} "
+                                     f"{_ev.symbol or '-'}），请核对是否有对应仓位")
+                    except Exception:
+                        pass
+                self._last_text.pop(_id, None)
 
         log.info("监听已启动，等待消息...（Ctrl+C 退出）")
         try:

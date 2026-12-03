@@ -181,17 +181,45 @@ class PendingStore:
                 except Exception:
                     pass
 
+    def _merge_from_disk(self):
+        """合并磁盘上「我内存没有」的 symbol（跨进程快照新鲜度）。
+
+        2026-12-03：_save 注释说「显式 reload 负责」但一直没实现 →
+        CLI 手动开的仓会被常驻进程下次 add 整文件覆盖。
+        只补新增项、不恢复内存已删的（避免把平掉的仓复活）。
+        """
+        try:
+            if not os.path.exists(self.path):
+                return
+            with open(self.path, "r", encoding="utf-8") as f:
+                disk = json.load(f)
+            if not isinstance(disk, dict):
+                return
+            for k, v in disk.items():
+                if isinstance(v, dict) and k not in self._data:
+                    self._data[k] = v
+        except Exception:
+            pass
+
     def add(self, symbol: str, info: Dict[str, Any]):
+        self._merge_from_disk()
         # 2026-11-24：amend 改单会再次 add 覆盖。以前每次都刷新 created_at，
         # 导致「开仓后 N 分钟未收到真实止盈止损」的告警计时被改单重置（反复
         # amend 就永远不告警），也让「仓位年龄」判断失真。改为保留首次创建时间。
         key = symbol.upper()
         prev = self._data.get(key) or {}
+        # 2026-12-03：status=provisional 是「刚开仓、还没收到真实 TPSL」，
+        # 一定是新仓。如果沿用 prev 的 created_at，同币平仓后旧 pending 还没
+        # 被巡检清掉就又开一仓 → 新仓继承旧仓时间戳 → record_trade_once 用
+        # created_at 做 key 会把两笔当一笔、仓位年龄判断也把新仓当老仓。
+        # amend 改单传的是 protected，仍保留首次创建时间（告警计时不重置）。
+        _new_open = (info.get("status") != "protected")
         self._data[key] = {
             **info,
             "created_at": (info.get("created_at")
-                           or prev.get("created_at")
-                           or datetime.now().isoformat(timespec="seconds")),
+                           or (datetime.now().isoformat(timespec="microseconds")
+                               if _new_open else prev.get("created_at"))
+                           or datetime.now().isoformat(timespec="microseconds")),
         }
         self._save()
 
@@ -810,8 +838,12 @@ class Executor:
                                key=f"protect_{sym}")
                 try:
                     self.c.cancel_all(sym)
-                    self.c.market_order(sym, "SELL" if side == "BUY" else "BUY",
-                                        filled, _coid("EM", sig), reduce_only=True)
+                    _em = self.c.market_order(sym, "SELL" if side == "BUY" else "BUY",
+                                              filled, _coid("EM", sig), reduce_only=True)
+                    # 2026-12-03：必须确认 orderId，否则「返回但没下单」会被
+                    # 当成平仓成功、发假邮件，实际仓位裸奔。
+                    if not _em or not _em.get("orderId"):
+                        raise RuntimeError(f"紧急平仓未返回有效 orderId: {_em}")
                     # 2026-12-01：紧急平仓是重大事件，成功也要发邮件（TG没配时
                     # 用户只靠邮件）。以前只走 _alert（只发TG）。
                     self._critical(f"✅ {sym} 因保护单失败已紧急平仓（请核对盈亏）",
@@ -898,7 +930,11 @@ class Executor:
         try:
             close_side = "SELL" if pos_side.upper() == "LONG" else "BUY"
             coid = f"{prefix}{int(time.time() * 1000) % 10 ** 10}"
-            self.c.market_order(sym, close_side, qty, coid, reduce_only=True)
+            _r = self.c.market_order(sym, close_side, qty, coid, reduce_only=True)
+            # 2026-12-03：market_order 返回但 orderId 为空 = 没真正下单，
+            # 以前当成功 → 删 pending + 发「已平仓」邮件，实际仓位裸奔无人知。
+            if not _r or not _r.get("orderId"):
+                raise RuntimeError(f"紧急平仓未返回有效 orderId: {_r}")
             self.pending.remove(sym)
             # 2026-12-01：紧急平仓成功也要发邮件（TG 没配时用户只靠邮件）
             self._critical(f"✅ {sym} 因保护单失败已紧急平仓（请核对盈亏）",

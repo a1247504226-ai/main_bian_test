@@ -155,7 +155,12 @@ class RiskManager:
         elif pnl < 0:
             self.stats.losses += 1
             self.stats.consecutive_losses += 1
-            self._check_halt(equity_after)
+        # 2026-12-03：日亏熔断必须在【每笔】记账后检查，不能只在 pnl<0 时查。
+        # 场景：当日已亏 15%，平一笔小盈利后权益仍是 -15%——旧代码走
+        # pnl>0 分支跳过 _check_halt，熔断迟迟不触发。连亏检查本身只在
+        # pnl<0 时有意义（consecutive_losses 只在亏损时增），但日亏用当前
+        # 权益与 start_equity 比，任何一笔平仓后都该复核。
+        self._check_halt(equity_after)
         self._save()
 
     def record_trade_once(self, key: str, pnl: float, equity_after: float) -> bool:
@@ -214,6 +219,10 @@ class RiskManager:
         available: Optional[float] = None,
     ):
         """开仓前校验。全部通过才返回，否则抛 RiskRejected"""
+        # 2026-12-03：开仓前必须重载磁盘状态。CLI 手动平仓记的一笔可能触发
+        # 熔断并写盘，常驻进程内存里的 halted 还是 False → 继续下单，
+        # 风控被跨进程绕过。record_trade 早就重载了，这里漏了。
+        self._reload_from_disk()
         self._ensure_today()
         lim = self.limits
         symbol = symbol.upper()
@@ -277,10 +286,15 @@ class RiskManager:
                 _px = float(p.get("entry") or p.get("mark") or 0)
                 used_margin += abs(p["amount"] * _px) / lev
         total_margin_pct = (used_margin + margin) / equity
-        if total_margin_pct > lim.max_total_margin_pct + 1e-9:
+        # 2026-12-03：留 0.5% 手续费/滑点余量。用户配置 49%×2 仓 = 98%，
+        # 理论上刚好卡满；但第一仓成交后付过 taker 手续费（+浮亏），当前
+        # 权益变小，两仓合计必然 >98% → 第二仓 100% 被拒、2 仓配置形同失效，
+        # 报错还自相矛盾（「98.0% 超过 98%」）。0.5% 余量约 5U/1000U，
+        # 对爆仓距离影响可忽略，换来 2 仓能正常开出来。
+        if total_margin_pct > lim.max_total_margin_pct + 0.005:
             raise RiskRejected(
-                f"总保证金占用将达 {total_margin_pct*100:.1f}%，"
-                f"超过上限 {lim.max_total_margin_pct*100:.0f}%"
+                f"总保证金占用将达 {total_margin_pct*100:.2f}%，"
+                f"超过上限 {lim.max_total_margin_pct*100:.1f}%"
                 f"（已用 {used_margin/equity*100:.1f}%）")
 
     def summary(self) -> str:
