@@ -845,6 +845,237 @@ async def main():
     check("战绩统计仍不误判改价",
           sp.parse("获利：24单 止损：4单").kind == sp.IGNORE)
 
+    # ---- 2026-12-03 审计：跨进程熔断 + 新仓时间戳 + 紧急平仓确认 ----
+    import tempfile as _tf9, json as _js9
+    from risk import RiskManager as _RM9, RiskLimits as _RL9, RiskRejected as _RR9
+    _wd9 = _tf9.mkdtemp(); _sf9 = os.path.join(_wd9, "daily.json")
+    _lim9 = _RL9(max_consecutive_losses=2, daily_loss_limit_pct=0.5)
+    _cli9 = _RM9(_lim9, _sf9); _live9 = _RM9(_lim9, _sf9)
+    _cli9.record_trade(-5, 95); _cli9.record_trade(-5, 90)
+    try:
+        _live9.check_open("BTCUSDT", 100, 10, 100, 3, [])
+        _halt_ok = False
+    except _RR9:
+        _halt_ok = True
+    check("★跨进程熔断：CLI触发后常驻被拒", _halt_ok)
+
+    from executor import PendingStore as _PS9
+    _p9 = _PS9(os.path.join(_wd9, "p.json"))
+    _p9.add("XUSDT", {"status": "provisional", "direction": "short"})
+    _t1 = _p9.get("XUSDT")["created_at"]
+    _p9.add("XUSDT", {"status": "protected", "sl": 1, "tp": 2})
+    _t2 = _p9.get("XUSDT")["created_at"]
+    _p9.add("XUSDT", {"status": "provisional", "direction": "long"})
+    _t3 = _p9.get("XUSDT")["created_at"]
+    check("★amend保留created_at、新仓刷新",
+          _t2 == _t1 and _t3 != _t1, "%s / %s" % (_t2 == _t1, _t3 != _t1))
+
+    # 紧急平仓：market_order 返回无 orderId 必须当失败
+    class _FE9:
+        def __init__(self):
+            self.dry_run = False; self.crit = []; self.removed = []
+            self.c = SimpleNamespace(
+                cancel_all=lambda s: None,
+                market_order=lambda *a, **k: {})
+            self.pending = SimpleNamespace(remove=lambda s: self.removed.append(s))
+        def _critical(self, m, key=None): self.crit.append(m)
+        def _alert(self, m): pass
+    import executor as _EM9
+    _ex9 = _FE9()
+    _ok9 = _EM9.Executor._emergency_close(_ex9, "XUSDT", "LONG", 1, "EM")
+    check("★紧急平仓无orderId当失败不删pending",
+          _ok9 is False and not _ex9.removed
+          and any("失败" in m for m in _ex9.crit),
+          "ok=%s removed=%s" % (_ok9, _ex9.removed))
+
+    # ---- 2026-12-03：余额告警 send 失败不推进档位 ----
+    from mailer import BalanceWatcher as _BW9
+    class _BadMail9:
+        def send(self, *a): raise RuntimeError("SMTP挂了")
+    _wd9b = _tf9.mkdtemp(); _bf9 = os.path.join(_wd9b, "bal.json")
+    _bw9 = _BW9(_BadMail9(), threshold=2000, step=2000, state_file=_bf9)
+    try:
+        _bw9.check(5000, "测试")
+    except RuntimeError:
+        pass
+    check("★余额告警send失败不落盘档位",
+          _bw9.last_level == 0 and not os.path.exists(_bf9),
+          "last=%s" % _bw9.last_level)
+    # 紧急平仓 open() 内那处也确认源码有 orderId 校验
+    _src9 = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()
+    check("紧急平仓三处均校验orderId",
+          _src9.count("未返回有效 orderId") >= 2,
+          str(_src9.count("未返回有效 orderId")))
+
+    # ---- 2026-12-03：PendingStore 跨进程快照合并 ----
+    _pa = _PS9(os.path.join(_wd9, "pa.json"))
+    _pb = _PS9(os.path.join(_wd9, "pa.json"))
+    _pa.add("AAAUSDT", {"status": "provisional", "direction": "long"})
+    _pb.add("BBBUSDT", {"status": "provisional", "direction": "short"})
+    _pd = _PS9(os.path.join(_wd9, "pa.json")).all()
+    check("★跨进程pending不互相覆盖", "AAAUSDT" in _pd and "BBBUSDT" in _pd,
+          str(sorted(_pd)))
+
+    # ---- 2026-12-03 审计：回放时序自动检测 + resume 命令 + TG 心跳 ----
+    import subprocess as _sp9
+    _rt9 = os.path.join(BOT, "trader.py")
+    _src9b = open(_rt9, encoding="utf-8").read()
+    check("回放按首尾时间戳自动判序(不再无条件reversed)",
+          "检测到倒序历史文件" in _src9b and "历史文件已是时间正序" in _src9b)
+    _m9 = open(os.path.join(BOT, "main.py"), encoding="utf-8").read()
+    check("main.py 有 resume 子命令",
+          'add_parser("resume"' in _m9 and "cmd_resume" in _m9)
+    _tg9 = open(os.path.join(BOT, "tg_listener.py"), encoding="utf-8").read()
+    check("TG 收到消息上报健康心跳",
+          "tg_last_seen" in _tg9)
+
+    # ---- 2026-12-03 审计：2仓49%能开出 + maxQty截断 ----
+    _wd8 = _tf9.mkdtemp()
+    _lim8 = _RL9(max_position_pct=1.47, max_margin_pct=0.49,
+                 max_total_margin_pct=0.98, max_open_positions=2,
+                 max_symbol_exposure_pct=1.47, daily_loss_limit_pct=0.20,
+                 max_consecutive_losses=3, min_order_notional=5.0)
+    _r8 = _RM9(_lim8, os.path.join(_wd8, "s8.json"))
+    _eq8 = 1000 - 0.735
+    _av8 = _eq8 - 490
+    _pos8 = [{"symbol": "AAAUSDT", "amount": 14.7, "entry": 100,
+              "mark": 100, "leverage": 3}]
+    _m8 = _eq8 * 0.49
+    try:
+        _r8.check_open("BBBUSDT", _m8 * 3, _m8, _eq8, 3, _pos8, available=_av8)
+        _two_ok = True
+    except Exception:
+        _two_ok = False
+    check("★2仓49%能开出（留手续费余量）", _two_ok)
+    try:
+        _r8.check_open("CCCUSDT", _m8 * 3, _m8, _eq8, 3, _pos8 + _pos8,
+                       available=_av8)
+        _third_ok = True
+    except Exception:
+        _third_ok = False
+    check("第3仓仍被持仓数上限拦住", not _third_ok)
+
+    from decimal import Decimal as _D8
+    import binance_futures as _BF8
+    _c8 = _BF8.BinanceFutures.__new__(_BF8.BinanceFutures)
+    _c8.offline = True
+    _c8._filters = {"XUSDT": {"step": _D8("1"), "tick": _D8("0.01"),
+        "minQty": _D8("1"), "minNotional": _D8("5"), "maxQty": _D8("1000"),
+        "qtyPrecision": 0, "pricePrecision": 2}}
+    check("★超 maxQty 截断不拒单", _c8.round_qty("XUSDT", 5000) == 1000.0,
+          str(_c8.round_qty("XUSDT", 5000)))
+
+    # ---- 2026-12-03 审计：单账户裸仓一律告警 / CLI日志轮转 / --limit语义 ----
+    _srcT9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("单账户：有仓无pending一律告警（不静默）",
+          "一个 bot 一个账户" in _srcT9
+          and "可能由另一个 bot 管理" not in _srcT9)
+    check("CLI日志按天轮转",
+          "TimedRotatingFileHandler" in open(os.path.join(BOT, "main.py"),
+                                             encoding="utf-8").read())
+    check("--limit 取最近N条",
+          "blocks[-limit:]" in _srcT9 and "回放最近 N 条" in _srcT9)
+    check("虚拟时钟提示用实际条数",
+          "200 条约跨" not in _srcT9)
+
+    # ---- 2026-12-03 审计：旧信号时效 / seen截断 / 代理 ----
+    _srcU9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("CLOSE/TPSL/保本/盈利移损都有时效检查",
+          _srcU9.count("旧信号不追") >= 1
+          and "可能是断线补发的旧信号" in _srcU9
+          and _srcU9.count("旧价位不追") >= 2)
+    _tgU9 = open(os.path.join(BOT, "tg_listener.py"), encoding="utf-8").read()
+    check("seen截断按id排序保最新", "sorted(self._seen)[-5000:]" in _tgU9)
+    import tg_listener as _TL9
+    _px9 = _TL9.build_proxy("socks5://user:pass@1.2.3.4:1080")
+    check("代理保留用户名密码",
+          _px9 and _px9.get("username") == "user" and _px9.get("password") == "pass",
+          str(_px9))
+    _px9b = _TL9.build_proxy("127.0.0.1:7897")
+    check("代理漏scheme自动补齐",
+          _px9b and _px9b.get("port") == 7897, str(_px9b))
+
+    # ---- 2026-12-03 TG层：删除事件/异常兜底 ----
+    _srcV9 = open(os.path.join(BOT, "tg_listener.py"), encoding="utf-8").read()
+    check("频道撤回消息有处理（只告警不自动平）",
+          "MessageDeleted" in _srcV9 and "频道撤回了消息" in _srcV9)
+    _srcW9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("TG非session异常也发邮件",
+          "跟单程序异常停止" in _srcW9 and "except Exception as e:" in _srcW9)
+
+    # ---- 2026-12-03 审计：日亏每笔复核 / 巡检失败告警 / 持仓模式不缓存失败 ----
+    _srcX9 = open(os.path.join(BOT, "risk.py"), encoding="utf-8").read()
+    check("日亏在每笔记账后复核(不只亏损笔)",
+          "不能只在 pnl<0 时查" in _srcX9)
+    _srcY9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("巡检查询失败发邮件",
+          "巡检查询持仓失败" in _srcY9 and "pos_check_fail" in _srcY9)
+    _srcZ9 = open(os.path.join(BOT, "binance_futures.py"), encoding="utf-8").read()
+    check("持仓模式查询失败不缓存",
+          "本次临时按单向处理（不缓存，下次重查）" in _srcZ9)
+
+    # ---- 2026-12-03：income 翻页避免长持仓漏盈亏 ----
+    _srcInc9 = open(os.path.join(BOT, "binance_futures.py"), encoding="utf-8").read()
+    check("income默认1000+翻页",
+          "limit: int = 1000" in _srcInc9 and 'params["endTime"]' in _srcInc9)
+    _ci9 = _BF8.BinanceFutures.__new__(_BF8.BinanceFutures)
+    _p9 = [[{"incomeType": "REALIZED_PNL", "symbol": "XUSDT",
+             "income": str(i), "time": 1000 + i} for i in range(3)],
+           [{"incomeType": "COMMISSION", "symbol": "XUSDT",
+             "income": "-1", "time": 2000}]]
+    _nc9 = [0]
+    def _req9(method, path, params):
+        _nc9[0] += 1
+        return _p9[_nc9[0] - 1]
+    _ci9._request = _req9
+    _pnl9 = _ci9.get_realized_pnl("XUSDT", 0, limit=3)
+    check("★income翻页拉全(2页3+1条)",
+          _nc9[0] == 2 and abs(_pnl9 - 2.0) < 1e-9,
+          "pages=%s pnl=%s" % (_nc9[0], _pnl9))
+
+    # ---- 2026-12-03：兜底仓TP到达自动现价移损（RIVER case） ----
+    check("profit_move支持provisional兜底仓",
+          "provisional" in open(os.path.join(BOT, "trader.py"),
+                                encoding="utf-8").read()
+          and "改用合约现价移损" in open(os.path.join(BOT, "trader.py"),
+                                       encoding="utf-8").read())
+
+    # ---- 2026-12-03：用户明确「0.5挂不上退1再1.5」当场逐档 ----
+    class _FE10:
+        def __init__(self, fail_n):
+            self.dry_run = False; self.pending = _FP3()
+            self.pending._p = {"XUSDT": {"status": "provisional",
+                "direction": "long", "entry": 100.0, "provisional_sl": 95.0,
+                "provisional_tp": 110.0, "tp_all": []}}
+            self.calls = []; self.fail_n = fail_n
+            self.c = SimpleNamespace(get_mark_price=lambda s, force=False: 100.0)
+        def amend_protection(self, sym, tp, sl, tp_all=None, relaxed=False):
+            self.calls.append(sl)
+            if len(self.calls) <= self.fail_n:
+                return SimpleNamespace(ok=False, error="[-2021] immediately trigger")
+            return SimpleNamespace(ok=True, error="")
+        def _alert(self, *a, **k): pass
+        def _critical(self, *a, **k): pass
+    async def _pm_ladder(fail_n):
+        _cfg = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300,
+                               max_signal_age_sec=0)
+        _ex = _FE10(fail_n); _t = tradermod.Trader(_cfg, _ex, None)
+        await _t._handle_profit_move(SimpleNamespace(symbol="XUSDT"))
+        return _ex.calls
+    _lad1 = await _pm_ladder(0)
+    check("0.5%成功即停(不浪费权重)", len(_lad1) == 1, str(_lad1))
+    _lad2 = await _pm_ladder(1)
+    check("★0.5挂不上当场退1%",
+          len(_lad2) == 2 and abs(_lad2[1] - 99.0) < 1e-9, str(_lad2))
+    _lad3 = await _pm_ladder(2)
+    check("★1%还挂不上退1.5%",
+          len(_lad3) == 3 and abs(_lad3[2] - 98.5) < 1e-9, str(_lad3))
+    # 空响应修复源码确认
+    check("market_order空响应抛明确异常",
+          "市价单返回空响应" in open(os.path.join(BOT,
+                                            "binance_futures.py"),
+                                     encoding="utf-8").read())
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1

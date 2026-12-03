@@ -1,1 +1,10 @@
-[]
+[
+  {
+    "symbol": "ETHUSDT",
+    "amount": 735.0,
+    "side": "LONG",
+    "entry": 1915.4,
+    "mark": 1915.4,
+    "leverage": 3
+  }
+]

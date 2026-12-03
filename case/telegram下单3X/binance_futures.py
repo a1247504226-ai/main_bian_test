@@ -717,7 +717,17 @@ class BinanceFutures:
                  "status": s.get("status", "TRADING")}
             for flt in s["filters"]:
                 t = flt["filterType"]
-                if t == "LOT_SIZE":
+                # 2026-12-03：本 bot 全走 MARKET 单，币安按 MARKET_LOT_SIZE 校验
+                # （step/minQty/maxQty 可与 LOT_SIZE 不同）。以前只读 LOT_SIZE，
+                # 两者不一致的币种会被 -1111/-1013 拒单，maxQty 也从没校验。
+                # 先读 LOT_SIZE 打底，再用 MARKET_LOT_SIZE 覆盖（若有）。
+                if t == "MARKET_LOT_SIZE":
+                    f["step"] = Decimal(flt["stepSize"])
+                    f["minQty"] = Decimal(flt["minQty"])
+                    _mx = flt.get("maxQty")
+                    if _mx and Decimal(_mx) > 0:
+                        f["maxQty"] = Decimal(_mx)
+                elif t == "LOT_SIZE" and f.get("step") is None:
                     f["step"] = Decimal(flt["stepSize"])
                     f["minQty"] = Decimal(flt["minQty"])
                 elif t == "PRICE_FILTER":
@@ -824,6 +834,13 @@ class BinanceFutures:
             result = float(n * step)
         if f.get("minQty") is not None and result < float(f["minQty"]):
             return 0.0
+        # 2026-12-03：超过该交易对单笔最大量会被币安 -1111 拒。截断到 maxQty
+        # （向下取整到 step），而不是直接发出去被拒。
+        _mx = f.get("maxQty")
+        if _mx is not None and result > float(_mx):
+            _d = Decimal(str(float(_mx)))
+            _n = (_d / step).to_integral_value(rounding=ROUND_DOWN) if step else _d
+            result = float(_n * step) if step else float(_d)
         return result
 
     def round_price(self, symbol: str, price: float, mode: str = "down") -> float:
@@ -864,7 +881,7 @@ class BinanceFutures:
         return dict(out)
 
     def get_realized_pnl(self, symbol: str, since_ms: int,
-                         limit: int = 20) -> float:
+                         limit: int = 1000) -> float:
         """某币自 since_ms 起的净盈亏（已实现盈亏 + 手续费 + 资金费）。
 
         用途：仓位被交易所止盈/止损单平掉时（不在 Executor.close 路径里），
@@ -874,12 +891,26 @@ class BinanceFutures:
         币安 income 接口的 incomeType 不支持传多个，所以不传该参数、拉全量后本地过滤。
         查不到返回 0.0，由调用方决定是否记为一笔。
         """
+        # 2026-12-03：默认 20 条太少——长持仓的资金费每 8 小时一条，
+        # 几天就超 20 条，早于 since_ms 的 REALIZED_PNL 会被挤掉 →
+        # 盈亏补记偏低、熔断该触发不触发。改默认 1000（币安上限）并翻页。
         params = {"symbol": symbol.upper(), "startTime": int(since_ms),
                   "limit": min(1000, max(1, limit))}
+        rows = []
         try:
-            rows = self._request("GET", "/fapi/v1/income", params)
+            while True:
+                page = self._request("GET", "/fapi/v1/income", params)
+                if not page:
+                    break
+                rows.extend(page)
+                if len(page) < params["limit"]:
+                    break
+                params["endTime"] = int(page[-1].get("time", 0))
+                if not params["endTime"]:
+                    break
         except Exception:
-            return 0.0
+            if not rows:
+                return 0.0
         PNL_TYPES = ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE")
         total = 0.0
         for r in rows or []:
@@ -941,9 +972,12 @@ class BinanceFutures:
                 self._dual_side = bool(d.get("dualSidePosition"))
                 log.info("持仓模式：%s", "双向(hedge)" if self._dual_side else "单向(one-way)")
             except Exception as e:
-                # 查不到就按单向处理（绝大多数账户是单向）
-                log.warning("查询持仓模式失败（%s），按单向处理", e)
-                self._dual_side = False
+                # 2026-12-03：查失败时【不能缓存】False。以前赋 self._dual_side=False
+                # 会永久记住「单向」——若账户实际是双向（或 network 抖动发生在
+                # 切换模式后），所有止盈止损单都带错参数被 -4061 拒 → 裸仓。
+                # 临时按单向返回保证流程不中断，但下次调用仍会重查。
+                log.warning("查询持仓模式失败（%s），本次临时按单向处理（不缓存，下次重查）", e)
+                return False
         return self._dual_side
 
     def set_leverage(self, symbol: str, leverage: int):
@@ -1017,6 +1051,10 @@ class BinanceFutures:
         if q <= 0:
             raise BinanceError(
                 -1, f"{symbol} 下单数量 {quantity} 取整后为 0（低于该交易对最小下单量）")
+        # 2026-12-03：币安偶发 HTTP 200 + 空 body → resp.json() 返回 None。
+        # 以前直接往上传递，调用方 order.get() 抛含糊的 AttributeError
+        # （实盘 NVDAUSDT「'NoneType' object has no attribute 'get'」）。
+        # 在这里转成明确错误，让上层走正常失败路径。
 
         params = {
             "symbol": symbol.upper(),
@@ -1050,6 +1088,11 @@ class BinanceFutures:
 
         try:
             r = self._request("POST", "/fapi/v1/order", params)
+            if not isinstance(r, dict):
+                # HTTP 200 空 body：不能当成功，更不能让调用方 .get() 崩
+                raise BinanceError(-1,
+                    f"{symbol} 市价单返回空响应（可能已成交但无回执，"
+                    f"请查持仓确认，勿重复下单）")
             self._invalidate()          # 持仓变了，余额/持仓缓存立即失效
             return r
         except BinanceError as e:
@@ -1090,10 +1133,20 @@ class BinanceFutures:
                         for p in self.get_positions(symbol, fresh=True):
                             amt = abs(float(p.get("amount", 0)))
                             is_long = float(p.get("amount", 0)) > 0
-                            if amt > 0 and (is_long == want_long or reduce_only):
+                            # 2026-12-03：reduce_only 平仓单必须匹配【反向】持仓
+                            # （平多=SELL对应 LONG 仓，平空=BUY对应 SHORT 仓）。
+                            # 旧版 `or reduce_only` 让任何持仓都匹配 → 只有多仓时
+                            # 平空单被误判「已成交」，实际仓位没平还发成功邮件。
+                            _side_ok = ((not is_long) if want_long else is_long)                                 if reduce_only else (is_long == want_long)
+                            if amt > 0 and _side_ok:
                                 return {
                                     "orderId": -1, "executedQty": amt,
-                                    "avgPrice": float(p.get("entry", 0)) or 1,
+                                    # 2026-12-03：entry=0 时旧代码兜底成 1，
+                                    # 兜底 SL/TP 会按 1 算（0.93/1.07），与真实价
+                                    # 差几个数量级 → 挂上去立即触发平仓。改用
+                                    # 标记价；连标记价都没有就放弃合成（让上层报错）。
+                                    "avgPrice": (float(p.get("entry", 0))
+                                                 or float(p.get("mark", 0))),
                                     "status": "FILLED", "idempotent_recovered": True,
                                 }
                     except Exception as e3:

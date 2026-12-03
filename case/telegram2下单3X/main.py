@@ -34,14 +34,16 @@ LOG_FMT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 
 def setup_logging(cfg: Config, verbose: bool = False):
     os.makedirs(cfg.log_dir, exist_ok=True)
+    # 2026-12-03：CLI 以前用普通 FileHandler，不轮转 → 长期跑 CLI 日志无限
+    # 增长直到占满磁盘。改成和 trader.py 一致的按天轮转（保留 14 天）。
+    from logging.handlers import TimedRotatingFileHandler
+    _fh = TimedRotatingFileHandler(
+        os.path.join(cfg.log_dir, "tradebot.log"),
+        when="midnight", backupCount=14, encoding="utf-8")
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format=LOG_FMT,
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            logging.FileHandler(os.path.join(cfg.log_dir, "tradebot.log"),
-                                encoding="utf-8"),
-        ],
+        handlers=[logging.StreamHandler(sys.stdout), _fh],
     )
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
@@ -243,6 +245,22 @@ def cmd_batch(cfg: Config, executor: Executor, args):
     return 0 if fail == 0 else 1
 
 
+def cmd_resume(risk: RiskManager, confirmed: bool) -> int:
+    """人工解除熔断。2026-12-03：以前没有任何 CLI 入口，熔断后只能手改 JSON。"""
+    s = risk.stats
+    print(f"当前状态：{risk.summary()}")
+    if not s.halted:
+        print("没有处于熔断状态，无需解除。")
+        return 0
+    print(f"熔断原因：{s.halt_reason}")
+    if not confirmed:
+        print("确认要解除请加 --yes（会清零连亏计数并写盘）")
+        return 1
+    risk.resume()
+    print("✅ 已解除熔断，连亏计数清零。请确认行情与仓位后再让 bot 继续开仓。")
+    return 0
+
+
 def cmd_serve(cfg: Config, client: BinanceFutures, risk: RiskManager, notifier):
     """常驻模式：心跳 + 定期健康检查"""
     health.start(cfg.health_port)
@@ -340,6 +358,10 @@ def main():
 
     sub.add_parser("serve", help="常驻运行")
 
+    pr = sub.add_parser("resume", help="人工解除风控熔断（连亏/日亏触发后）")
+    pr.add_argument("--yes", action="store_true",
+                    help="确认解除（不带则只显示当前状态，不修改）")
+
     args = p.parse_args()
 
     if args.testnet and args.mainnet:
@@ -379,6 +401,8 @@ def main():
         sys.exit(cmd_close(cfg, executor, args))
     elif args.cmd == "batch":
         sys.exit(cmd_batch(cfg, executor, args))
+    elif args.cmd == "resume":
+        sys.exit(cmd_resume(risk, args.yes))
     elif args.cmd == "serve":
         cmd_serve(cfg, client, risk, notifier)
 
