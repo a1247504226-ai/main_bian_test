@@ -237,7 +237,13 @@ def load_trade_state():
         return {}
     try:
         with open(TRADE_STATE, encoding="utf-8") as f:
-            return json.load(f)
+            d = json.load(f)
+        # 合法 JSON 但顶层不是对象（如 [] / "x" / 123）→ 下游 .get() 会崩在动作生成前。
+        # 按损坏处理、当空状态（安全方向：当天不下单，靠对账自愈）。
+        if not isinstance(d, dict):
+            M.log("  ⚠ trade_state.json 顶层不是对象（%s）→ 按空状态处理" % type(d).__name__)
+            return {}
+        return d
     except Exception:
         return {}
 
@@ -262,7 +268,13 @@ def append_trade_log(rows):
     """追加成交记录。首次创建时写表头（utf-8-sig，Excel 直接打开不乱码）。"""
     if not rows:
         return
-    new = not os.path.exists(TRADE_LOG)
+    # 按「文件不存在或大小为 0」判断要不要写表头。只看 exists() 的话，
+    # 文件存在但为 0 字节（上次 open 后崩溃 / 用户清空保存）时不会写表头，
+    # 之后所有行都少一行表头、列错位。
+    try:
+        new = (not os.path.exists(TRADE_LOG)) or os.path.getsize(TRADE_LOG) == 0
+    except OSError:
+        new = True
     try:
         with open(TRADE_LOG, "a", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
@@ -399,8 +411,13 @@ class Binance:
 
     def __init__(self, cfg, testnet=None):
         b = cfg["binance"]
-        self.testnet = (bool(b.get("use_testnet", False))
-                        if testnet is None else bool(testnet))
+        # ⚠ 用 strict_bool：bool("false")==True 会连错环境；
+        #   且缺省必须是「测试网」——漏配 use_testnet 时绝不能静默连到主网真下单。
+        if testnet is None:
+            self.testnet = M.strict_bool(b.get("use_testnet", True),
+                                         "binance.use_testnet", default=True)
+        else:
+            self.testnet = bool(testnet)
         self.spot = b["testnet_spot_base"] if self.testnet else b["spot_base"]
         self.fut = b["testnet_futures_base"] if self.testnet else b["futures_base"]
         self.key = (b.get("api_key") or "").strip()
@@ -490,7 +507,7 @@ class Binance:
         keys = ("timed out", "timeout", "10054", "10060", "10061", "urlerror",
                 "connection", "ssl", "网络错误")
         if any(k in low for k in keys):
-            return (msg + "  ← 这台机器连不上币安**交易**接口。"
+            return (msg + "  ← 这台机器连不上币安【交易】接口。"
                     "① 需要代理的话，在 monitor_config.json 的 binance.proxy 填 "
                     "http://127.0.0.1:7890（Clash 默认端口）这类本地代理地址；"
                     "② 行情走的是 data-api.binance.vision，**它能通不代表交易接口能通**。")
@@ -2166,6 +2183,11 @@ def main():
     force = "--force" in argv
     status_only = "--status" in argv
     testnet_override = True if "--testnet" in argv else None
+    # --no-trade：显式禁止下单，最高优先级（和 btc_monitor.py 的硬保险一致）。
+    # 以前这里没解析，跑 --live --no-trade 会真下单，与用户意图相反。
+    no_trade = "--no-trade" in argv
+    if no_trade:
+        live_flag = False
     # --rebalance：**一次性**把持仓名义对齐到「今日权益 × 今日敞口」。
     # 只用于「改了 vt / 敞口上限之后，把旧仓位拉到新目标」这种一次性动作。
     # 千万不要日常跑 —— 每日再平衡实测会把复利终值砍掉一大半（见 resize_on_drift 说明）。
@@ -2237,7 +2259,10 @@ def main():
     # ---- 行情与信号 ----
     M.log("")
     M.log("【信号】")
-    raw = M.load_bars(st["symbol"], force=False,
+    # 解析 --refresh：日志多处提示「可加 --refresh 重拉」，以前这里没解析，
+    # 用户照做却仍用旧缓存。现在真正生效（强制重拉行情）。
+    refresh = "--refresh" in argv
+    raw = M.load_bars(st["symbol"], force=refresh,
                       max_age_h=float(st.get("cache_max_age_hours", 1)))
     bars = M.closed_bars(raw)
     if not bars:

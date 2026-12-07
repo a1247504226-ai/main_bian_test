@@ -515,8 +515,8 @@ sudo bash deploy/install_autoupdate.sh --uninstall     # 卸载
 ```
 
 ```bash
-systemctl list-timers tradebot-autoupdate.timer
-sudo systemctl start tradebot-autoupdate.service       # 手动跑一次
+systemctl list-timers tradebot2-autoupdate.timer
+sudo systemctl start tradebot2-autoupdate.service       # 手动跑一次
 tail -f /home/botuser/bot_ch1/logs/autoupdate.log
 ```
 
@@ -666,7 +666,7 @@ curl -s localhost:8080/health
 ./venv/bin/python main.py amend --symbol BTCUSDT --tp 70000 --sl 65000
 
 # 更新
-sudo systemctl start tradebot-autoupdate.service
+sudo systemctl start tradebot2-autoupdate.service
 tail -f logs/autoupdate.log
 git log --oneline -5
 

@@ -112,6 +112,8 @@ state_dir: state
 log_dir: logs
 # systemd 服务名（setup_full.sh 读取，两频道必须不同）
 service_name: tradebot
+mail_tag: "TG1"          # 邮件标题前缀，区分两个 bot
+no_signal_alert_min: 0        # 无信号提醒已关闭（默认0）
 health_port: 8080
 # serve 模式下主动 ping 币安做存活检测的间隔秒数。0 = 不主动 ping（完全「有信号才连币安」）
 health_ping_interval: 0

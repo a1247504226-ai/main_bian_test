@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-03.7"
+BUILD = "2026-12-07.7"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -100,6 +100,7 @@ def build(cfg: Config, offline: bool = False, replay_state: bool = False):
         server=cfg.smtp_server, port=cfg.smtp_port, user=cfg.smtp_user,
         password=cfg.smtp_password, to=cfg.smtp_to,
         max_retries=cfg.smtp_max_retries,
+        tag=(getattr(cfg, "mail_tag", "") or getattr(cfg, "service_name", "")),
     )
     watcher = BalanceWatcher(
         mailer,
@@ -139,6 +140,10 @@ class Trader:
         # 用来判断「无币种的止盈止损」到底属于哪个仓
         self._last_open_sym: str = ""
         self._last_open_ts: float = 0.0
+        # 2026-12-04：无信号提醒基准（任意消息更新）与启动时间兜底
+        self._last_any_signal_ts: float = 0.0
+        self._start_ts: float = time.time()
+        self._no_signal_alerted: bool = False
         # 当前消息的「发出到处理」秒数（None = 不知道，回放/CLI 场景）
         self._msg_age: Optional[float] = None
         # 消息必须串行处理：Telethon 默认并发投递，
@@ -250,6 +255,9 @@ class Trader:
                          msg_dt=None):
         async with self._lock:      # 串行化，杜绝并发下单
             self.stats["msg"] += 1
+            # 2026-12-04：任意频道消息都算「有信号」，重置无信号提醒基准
+            self._last_any_signal_ts = time.time()
+            self._no_signal_alerted = False
             # 消息发出时间 → 「断线补发的旧信号」判断依据（见 _handle_open）。
             # msg_dt 是 Telethon 给的 UTC datetime；回放/CLI 没有，保持 None。
             self._msg_age = None
@@ -430,7 +438,15 @@ class Trader:
         _edit_reverse = (from_edit and self._current_side(sym)
                          and ev.direction
                          and self._current_side(sym) != ev.direction)
-        if getattr(self.cfg, "skip_new_if_position_open", False) and not _edit_reverse:
+        # 2026-12-07：同币【反向】信号也要豁免 skip_new 拦截，否则有仓时
+        # 一律在下面 return，永远走不到 allow_reverse 分支 → allow_reverse
+        # 配置形同虚设、频道转向时 bot 从不反手（只跳过）。
+        # 注意只豁免「同一币种的反向」，其他币新开仓仍按 skip_new 规则拦。
+        _cur_sym_side = self._current_side(sym)
+        _reverse_signal = bool(_cur_sym_side and ev.direction
+                               and _cur_sym_side != ev.direction)
+        if (getattr(self.cfg, "skip_new_if_position_open", False)
+                and not _edit_reverse and not _reverse_signal):
             poss = self._open_positions()
             if poss:
                 api_err = next((p.get("_api_error") for p in poss
@@ -628,12 +644,16 @@ class Trader:
                 if self._last_open_sym and self._last_open_sym != target:
                     log.info("%s 与最近开仓 %s 不同，但价位校验通过，采用",
                              target, self._last_open_sym)
-                gap = self._now() - self._last_open_ts
-                if self._last_open_ts > 0 and gap > 300:
-                    log.warning("止盈止损无币种，距最近开仓信号已 %.0f 秒，"
-                                "无法确认归属，跳过", gap)
-                    self.stats["ignore"] += 1
-                    return
+                # 2026-12-07：同步 ch2 —— 时间衰减只在「价位也没法确认」时
+                # 才生效。频道会把同一批信号的价位簇延迟发出（人工整理），
+                # 价位已对上却被 300 秒规则挡掉属于漏单（实测 ch1 丢 91%）。
+                if not price_ok:
+                    gap = self._now() - self._last_open_ts
+                    if self._last_open_ts > 0 and gap > 300:
+                        log.warning("止盈止损无币种，距最近开仓信号已 %.0f 秒，"
+                                    "无法确认归属，跳过", gap)
+                        self.stats["ignore"] += 1
+                        return
             if not target and len(pending) > 1:
                 log.warning("有 %d 个待更新仓位且消息未带币种名，价位也无法唯一匹配，"
                             "已跳过。请手动执行：python main.py amend --symbol <币种> "
@@ -1243,6 +1263,25 @@ class Trader:
         direction = (info.get("direction") or "").lower()
         # 成本上方 0.5%：多单在成本之上，空单在成本之下
         new_sl = entry * 1.005 if direction == "long" else entry * 0.995
+        # 2026-12-07：必须校验新止损是否已经在现价的「错误一侧」。
+        # 多单成本损价在成本上方，若当前只涨了 0.3%（mark < entry*1.005），
+        # 新止损高于现价 → 挂出即触发（-2021），回滚后 _be_retry 再失败 3 次，
+        # 白烧权重且保本永远不生效。现价还没到成本损位就跳过，等涨到再挂。
+        try:
+            _mk = await asyncio.to_thread(self.ex.c.get_mark_price, sym)
+        except Exception:
+            _mk = 0.0
+        if _mk > 0:
+            if direction == "long" and new_sl >= _mk * 0.9995:
+                log.info("成本损 %s：新止损 %.8g 已接近/高于现价 %.8g，"
+                         "价格还没走够，跳过（等更高再挂）", sym, new_sl, _mk)
+                self.stats["skip"] += 1
+                return
+            if direction == "short" and new_sl <= _mk * 1.0005:
+                log.info("成本损 %s：新止损 %.8g 已接近/低于现价 %.8g，"
+                         "价格还没走够，跳过（等更低再挂）", sym, new_sl, _mk)
+                self.stats["skip"] += 1
+                return
         cur_sl = info.get("sl") or 0.0
         # 只在能改善保护时移：新止损必须比现止损更靠近成本/更优
         if direction == "long" and new_sl <= cur_sl:
@@ -1357,6 +1396,11 @@ class Trader:
         last_pos_check = 0.0
         idle_logged = False
         pos_check_warned = False
+        # 2026-12-07：启动后【首次】必须查一次持仓，哪怕 active 为空——
+        # 崩溃重启后交易所可能还有仓、pending 却空（裸仓）。.7 版删掉空闲
+        # 查询后这个能力一并丢失，裸仓永远不会被发现。只查这一次，查完
+        # 恢复零请求，兼顾发现裸仓与省权重。
+        _startup_reconcile = True
         while True:
             await asyncio.sleep(15)
             # 整个循环体包在 try 里：一次异常不能把巡检任务搞死
@@ -1430,7 +1474,10 @@ class Trader:
                   for sym in list(_be_retry)[:3]:
                     item = _be_retry[sym]
                     info = self.ex.pending.get(sym) or {}
-                    if (not info or info.get("status") != "protected"
+                    # 2026-12-06：放宽到 provisional —— profit_move 已支持
+                    # 兜底仓（用 prov_sl/prov_tp），它失败入队后若这里仍只认
+                    # protected，重试项会被立刻 pop，重试永远不执行。
+                    if (not info or info.get("status") not in ("protected", "provisional")
                             or item.get("retry", 0) > 3):
                         _be_retry.pop(sym, None)
                         continue
@@ -1468,19 +1515,26 @@ class Trader:
                 # 关键：只在「有待管理仓位」且距上次检查够久时才连币安，
                 # 空闲时（active 为空）完全不发请求 —— 以前这里每 15 秒
                 # 无条件查一次持仓，是「没信号也一直连币安」的根源
-                # 2026-11-29：空闲(active空)时也要低频查一次裸仓——
-                # 交易所有仓但 pending 空（崩溃/紧急平仓失败）时，旧逻辑
-                # 因为 `active` 为空永不查 → 裸仓无止损且永不告警。
-                # 5 分钟一次、权重约5，不会是 418 元凶，但能兜住裸仓。
-                _idle_check = (not active and not self.ex.dry_run
-                               and now - last_pos_check >= 300)
+                # 2026-12-04：删掉「空闲时也每5分钟查一次裸仓」——
+                # 用户一个bot一个账户、没信号就是没持仓，主动查币安纯属浪费
+                # 权重（positionRisk×5，两bot一天2880权重），还是418元凶。
+                # 改为：active 空时【零请求】，只用本地计时做「长时间无信号」
+                # 提醒（见下方 _no_signal 块），完全不碰 API。
+                # 真正需要查持仓的是有 active 仓时的对账，保留。
+                _idle_check = False
                 if (not self.ex.dry_run
-                        and (active or _idle_check)
+                        and (active or _startup_reconcile)
                         and now - last_pos_check >= self.cfg.pos_check_interval):
                     last_pos_check = now
+                    _startup_reconcile = False   # 首次对账已执行，恢复零请求
                     api_calls += 1
                     try:
-                        all_pos = self.ex.c.get_positions()
+                        # 2026-12-04：同步 HTTP 会阻塞事件循环（权重排队最多
+                        # 65 秒），期间收不到 TG 消息 → 漏单。丢到线程里跑。
+                        all_pos = await asyncio.to_thread(self.ex.c.get_positions)
+                        # 2026-12-04：成功查到持仓 → 重置失败告警计时，
+                        # 下次真出问题还能立刻通知。
+                        self._pos_check_fail_at = 0.0
                         live = {p["symbol"] for p in all_pos}
                         # 清理已恢复的：仓位进入 pending 或已平掉 → 移出去重集合，
                         # 这样同一币以后再出现无管理仓时还能告警。
@@ -1565,38 +1619,50 @@ class Trader:
                             self.ex.pending.remove(sym)
                     except Exception as e:
                         # 连接类错误限流：连不上时不要每轮刷一条
-                        if not pos_check_warned:
-                            pos_check_warned = True
-                            log.warning("巡检查询持仓失败（%s），稍后重试", e)
-                            # 2026-12-03：418 封禁/API 不可用时巡检查不到持仓，
-                            # 以前只打日志——用户 TG 没配等于完全不知道 bot
-                            # 已无法管理仓位。首次失败发邮件，限流靠
-                            # pos_check_warned（恢复后才重置）。
+                        # 2026-12-04：这个标志以前每轮 while 都会因「零请求轮」
+                        # 走 else 重置 → 5 分钟一次巡检失败就发一封邮件，刷屏。
+                        # 改为实例变量 + 30 分钟限流；只有【真正成功查到持仓】
+                        # 才重置，「没到巡检时间」的零请求轮不重置。
+                        _pcn = getattr(self, "_pos_check_fail_at", 0.0)
+                        if now - _pcn >= 1800:
+                            self._pos_check_fail_at = now
+                            log.warning("巡检查询持仓失败（%s），30分钟内不再重复告警", e)
                             try:
                                 self.ex._critical(
                                     f"⚠️ 巡检查询持仓失败：{e}" + chr(10)
                                     + "   暂无法对账/发现裸仓，请检查 API 状态"
-                                    + "（如 418 封禁需等解封）",
-                                    key="pos_check_fail")
+                                    + "（30 分钟内不再重复提醒）",
+                                    key="pos_check_fail_30m")
                             except Exception:
                                 pass
-                else:
-                    pos_check_warned = False
+                        pos_check_warned = True
+                # 2026-12-04：注意这里只有「本轮真的成功查询过」才重置告警。
+                # 原来的 else 在「没到巡检时间」时也重置，导致 5 分钟后
+                # 再次失败又发一封。改用查询成功分支里单独重置（见上方
+                # all_pos 查询成功后 self._pos_check_fail_at = 0）。
 
                 # 让用户能从日志确认「空闲时没有连币安」
                 if api_calls == 0:
                     if not idle_logged:
                         idle_logged = True
                         log.info("空闲巡检：无待管理仓位/改单，本轮零币安请求"
-                                 "（只在有信号时才连币安）")
+                                 "（只在有信号时才连币安；无信号超时会本地提醒）")
                 else:
                     idle_logged = False
                     log.debug("巡检本轮发出 %d 次币安请求", api_calls)
 
-                health.beat(stats=str(self.stats),
-                            pending=len(self.ex.pending.all()))
             except Exception as e:
                 log.exception("巡检异常（不影响主流程）: %s", e)
+            finally:
+                # 2026-12-06：beat 必须在 finally —— 巡检是唯一的心跳来源，
+                # 以前 beat 在 try 末尾，中间任何异常（API 超时/字段畸形）
+                # 都跳过它 → 120 秒后 /health 报 503，但 TG 监听/下单其实
+                # 都正常，造成误报死亡、触发外部重启。
+                try:
+                    health.beat(stats=str(self.stats),
+                                pending=len(self.ex.pending.all()))
+                except Exception as e:
+                    log.debug("health.beat 异常: %s", e)
 
 
 # ----------------------------------------------------------------------
@@ -1610,6 +1676,32 @@ async def run_live(cfg: Config, trader: Trader):
     # （裸仓对账 / 盈亏补记 / 失败改单重试全部跳过）。
     # 在事件循环已运行的这里重建锁，让 on_message 和 housekeeping 用同一个 loop 的锁。
     trader._lock = asyncio.Lock()
+
+    # 2026-12-07：重启后从本地 pending 恢复「最近开仓」上下文。
+    # _last_open_sym/_last_open_ts 是内存变量，进程一停就丢；而频道常在
+    # 开仓后几分钟才发无币种的止盈止损价位簇，靠它归属。不恢复的话，
+    # 重启后这条消息只能靠价位反推（多仓时会落空）→ 仓位停在兜底保护、
+    # 后续止盈止损无人操作。这里按 created_at 取最近的仓恢复。
+    try:
+        _all_p = trader.ex.pending.all() or {}
+        # pending 的 key 就是 symbol（add 时以 symbol.upper() 存）
+        _recent_key, _recent = "", None
+        for _k, _v in _all_p.items():
+            if isinstance(_v, dict) and (str(_v.get("created_at") or "")
+                                         > str((_recent or {}).get("created_at") or "")):
+                _recent_key, _recent = _k, _v
+        if _recent_key and _recent:
+            trader._last_open_sym = str(_recent_key).upper()
+            try:
+                from datetime import datetime
+                trader._last_open_ts = datetime.fromisoformat(
+                    _recent["created_at"]).timestamp()
+            except Exception:
+                trader._last_open_ts = trader._now()
+            print(f"🔄 已从本地状态恢复最近开仓：{trader._last_open_sym} "
+                  f"（{len(_all_p)} 个待管理仓位）")
+    except Exception as e:
+        log.debug("恢复最近开仓上下文失败: %s", e)
 
     problem = check_ready(cfg.tg_api_id, cfg.tg_api_hash, cfg.tg_channel)
     if problem:

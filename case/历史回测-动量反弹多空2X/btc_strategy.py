@@ -310,6 +310,11 @@ def ensure_data(symbol, refresh=False):
         log("  拉取 %-9s ..." % symbol)
         try:
             rows = fetch_klines(symbol, FETCH_START)
+            # ⚠ API 偶发返回空列表（不是抛异常）：旧代码用 "w" 把好缓存覆盖成只有表头，
+            #   load() 拿到空数据 → 下游可能算出错误信号。空结果一律视为拉取失败，
+            #   保留原缓存（后面有 lag>3天硬闸兜底，不会拿旧数据偷偷下单）。
+            if not rows:
+                raise RuntimeError("交易所返回 0 根K线（疑似接口异常），已保留原缓存不覆盖")
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 w.writerow(["open_time", "open", "high", "low", "close", "volume", "close_time"])
@@ -685,9 +690,12 @@ def backtest_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
             if not hit:
                 hit = h >= liq_px
             if hit:
-                eq -= margin
+                # 强平也要结算累计资金费（空头收/多头付），否则和正常平仓口径不一致：
+                # 正常平仓 pnl = ... - fund_acc，强平旧代码 pnl=-margin 把 fund_acc 吞了。
+                liq_pnl = -margin - fund_acc
+                eq += liq_pnl
                 trades.append({"entry_i": entry_i, "exit_i": i, "dir": pos, "entry_px": entry_px,
-                               "exit_px": px, "pnl": -margin, "liq": True, "leg": "fut"})
+                               "exit_px": px, "pnl": liq_pnl, "liq": True, "leg": "fut"})
                 liq_days.append(i)
                 block_until = i + cooldown_after_liq
                 pos, units, entry_px, margin, fund_acc, entry_i = 0, 0.0, 0.0, 0.0, 0.0, -1
@@ -708,10 +716,12 @@ def backtest_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
             hit = l <= liq_px
             if hit:
                 px = o if o <= liq_px else liq_px
-                eq -= margin
+                # 同空头强平：累计资金费必须结算，不能吞掉
+                liq_pnl = -margin - fund_acc
+                eq += liq_pnl
                 trades.append({"entry_i": entry_i, "exit_i": i, "dir": pos,
                                "entry_px": entry_px, "exit_px": px,
-                               "pnl": -margin, "liq": True, "leg": "fut"})
+                               "pnl": liq_pnl, "liq": True, "leg": "fut"})
                 liq_days.append(i)
                 block_until = i + cooldown_after_liq
                 pos, units, entry_px, margin, fund_acc, entry_i = 0, 0.0, 0.0, 0.0, 0.0, -1
@@ -816,7 +826,9 @@ def audit_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
             else:
                 hit, px = (h >= lp), lp
             if hit:
-                eq -= margin
+                # 强平也要结算累计资金费，与引擎 liq_pnl=-margin-fund 一致，
+                # 否则 08_无前视自检 会在有强平的场景误报「两处实现分歧」。
+                eq += (-margin - fund)
                 tr.append((ei, i, pos, epx, px))
                 pos, units, epx, margin, fund, ei = 0, 0.0, 0.0, 0.0, 0.0, -1
             elif short_stop:
@@ -831,7 +843,7 @@ def audit_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
             lp = epx * (1 - 1.0 / L)
             if l <= lp:
                 px = o if o <= lp else lp
-                eq -= margin
+                eq += (-margin - fund)   # 同空头：强平结算资金费
                 tr.append((ei, i, pos, epx, px))
                 pos, units, epx, margin, fund, ei = 0, 0.0, 0.0, 0.0, 0.0, -1
         if pos > 0 and long_stop:
@@ -1358,6 +1370,11 @@ def main():
         cpx = bars[-1]["close"]
         days = n - 1 - ei
         if s > 0:
+            # 多头载体可能是现货或合约：费率必须跟着载体走。
+            # 当前 long_leg="fut"，多头走合约，应付 FUT_FEE + 每日资金费；
+            # 旧代码无条件用 SPOT_FEE(0.1%) 且漏资金费，让固定本金行的浮盈偏小。
+            if LONG_ON_FUT:
+                return q * (cpx - e_px) - q * (cpx + e_px) * FUT_FEE + q * cpx * FUNDING_D * days
             return q * cpx * (1 - SPOT_FEE) - q * e_px * (1 + SPOT_FEE)
         return q * (e_px - cpx) - q * cpx * FUT_FEE + q * cpx * FUNDING_D * days
 

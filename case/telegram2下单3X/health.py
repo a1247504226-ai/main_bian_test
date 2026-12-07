@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +63,9 @@ class _Handler(BaseHTTPRequestHandler):
 def start(port: int = 8080):
     def _run():
         try:
-            srv = HTTPServer(("0.0.0.0", port), _Handler)
+            # 2026-12-06：单线程 HTTPServer 会被一个「连上不发请求」的
+            # 客户端堵死 serve_forever，后续 /health 全超时 → 误报死亡。
+            srv = ThreadingHTTPServer(("0.0.0.0", port), _Handler)
             log.info("心跳服务监听 :%d/health", port)
             srv.serve_forever()
         except OSError as e:

@@ -159,16 +159,10 @@ EOF
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1 || true
 
-cat > "/etc/logrotate.d/${SERVICE}" <<EOF
-$APP_DIR/logs/*.log {
-    daily
-    rotate 14
-    compress
-    missingok
-    notifempty
-    copytruncate
-}
-EOF
+# 2026-12-07：不装 logrotate，日志轮转由程序 TimedRotatingFileHandler
+# 内置（每天、保留14天）。两套同时轮转同一文件会互相踩（copytruncate
+# 截断瞬间 TimedRotatingFileHandler 正在改名 → 日志丢失/被截断）。
+echo "==> 日志轮转由程序内置，跳过 logrotate"
 
 # ---------- 7. 防火墙 + 定时任务 ----------
 echo "==> [7/7] 防火墙 + 定时任务"

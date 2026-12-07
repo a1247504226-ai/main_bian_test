@@ -26,6 +26,20 @@ PY="$(command -v python3 || command -v python || true)"
 say() { printf '%s\n' "$*"; }
 hr()  { printf '%s\n' "================================================================================"; }
 
+# 安全地把现有 crontab 读到文件 $1。
+# 关键：`( crontab -l | grep -v TAG ) | crontab -` 是整表替换 —— 若 crontab -l
+# 因权限/IO 出错返回空，就会把你**所有其它定时任务**一起清空。这里区分两种情况：
+#   · 本来就没有 crontab（"no crontab"）→ 视为空表，安全，可新建
+#   · 读取失败（其它错误）→ 中止，绝不覆盖
+read_crontab_safe() {
+    _out="$1"; _err="$(mktemp 2>/dev/null || echo "/tmp/btc_cronerr.$$")"
+    if crontab -l >"$_out" 2>"$_err"; then rm -f "$_err"; return 0; fi
+    if grep -qi "no crontab" "$_err" 2>/dev/null; then : >"$_out"; rm -f "$_err"; return 0; fi
+    say " ✘ 读取现有 crontab 失败：$(cat "$_err" 2>/dev/null)"
+    say "   为避免整表替换清空你其它的定时任务，已中止。请手动检查：crontab -l"
+    rm -f "$_err"; return 1
+}
+
 # ---------------------------------------------------------------- 卸载
 if [ "${1:-}" = "--uninstall" ]; then
     hr
@@ -35,9 +49,12 @@ if [ "${1:-}" = "--uninstall" ]; then
         say " ✘ 这台机器没有 crontab 命令"
         exit 1
     fi
-    BEFORE="$(crontab -l 2>/dev/null | wc -l)"
-    ( crontab -l 2>/dev/null | grep -v "$CRON_TAG" ) | crontab - || true
+    TMP="$(mktemp 2>/dev/null || echo "/tmp/btc_cron.$$")"
+    read_crontab_safe "$TMP" || { rm -f "$TMP"; exit 1; }
+    BEFORE="$(wc -l < "$TMP")"
+    grep -v "$CRON_TAG" "$TMP" | crontab - || true
     AFTER="$(crontab -l 2>/dev/null | wc -l)"
+    rm -f "$TMP"
     say " ✔ 已移除（crontab 行数 $BEFORE -> $AFTER）"
     say ""
     say " 手动确认：crontab -l"
@@ -132,10 +149,14 @@ say "            = UTC 00:02（币安日线收盘后 2 分钟）"
 
 CRON_LINE="$CRON_MIN $CRON_HOUR * * * cd '$DIR' && '$PY' btc_monitor.py >> '$DIR/cron.log' 2>&1  # $CRON_TAG"
 
-# 幂等：先删掉所有调用 btc_monitor.py 的旧行，再写新的
-BEFORE="$(crontab -l 2>/dev/null | wc -l)"
-( crontab -l 2>/dev/null | grep -v "$CRON_TAG" ; echo "$CRON_LINE" ) | crontab -
+# 幂等：先删掉所有调用 btc_monitor.py 的旧行，再写新的。
+# 用安全读取：crontab -l 失败时绝不整表覆盖（否则会清空你其它定时任务）。
+TMP="$(mktemp 2>/dev/null || echo "/tmp/btc_cron.$$")"
+read_crontab_safe "$TMP" || { rm -f "$TMP"; exit 1; }
+BEFORE="$(wc -l < "$TMP")"
+{ grep -v "$CRON_TAG" "$TMP"; echo "$CRON_LINE"; } | crontab -
 AFTER="$(crontab -l 2>/dev/null | wc -l)"
+rm -f "$TMP"
 say " ✔ 已写入 crontab（行数 $BEFORE -> $AFTER）"
 say ""
 say " 当前 crontab 里的策略行："

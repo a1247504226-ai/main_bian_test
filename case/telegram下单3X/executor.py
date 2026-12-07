@@ -121,10 +121,18 @@ class PendingStore:
                 # 文件合法 JSON 但类型错（[]/null/值非 dict）会让 stale()/all()
                 # 抛 AttributeError，housekeeping 每轮在首行中断 → 全部管理失效。
                 # 这里校验类型，非法就当空并备份原文件，避免静默停摆。
-                if not isinstance(data, dict) or any(
-                        not isinstance(v, dict) for v in data.values()):
+                if not isinstance(data, dict):
                     raise ValueError(f"pending 结构非法（{type(data).__name__}）")
-                self._data = data
+                # 2026-12-07：逐条过滤坏记录，不再因一条 null 丢掉全部仓位。
+                # 旧版 any(非dict) → 整个文件判非法 → _data={} → 所有仓位
+                # 失去保护/盈亏补记，且不会再被发现（裸仓）。
+                _bad = [k for k, v in data.items() if not isinstance(v, dict)]
+                if _bad:
+                    log.error("pending 有 %d 条非法记录（%s），已跳过；"
+                              "其余 %d 条正常加载", len(_bad), _bad[:5],
+                              len(data) - len(_bad))
+                self._data = {k: v for k, v in data.items()
+                              if isinstance(v, dict)}
             except Exception as e:
                 log.warning("读取 pending 状态失败: %s，按空状态启动", e)
                 try:
@@ -153,6 +161,11 @@ class PendingStore:
             try:
                 import msvcrt
                 acquired = open(lock_path, "a+")
+                # 2026-12-04：msvcrt.locking 锁的是「当前文件指针位置」起的
+                # 1 字节。a+ 打开时指针在末尾，两进程各自 open 后锁的位置
+                # 可能不同 → 都以为拿到锁 → RMW 并发丢数据（共享权重账本
+                # 早已修过同样问题，这里漏了）。必须 seek(0) 锁同一字节。
+                acquired.seek(0)
                 for _ in range(10):
                     try:
                         msvcrt.locking(acquired.fileno(), msvcrt.LK_NBLCK, 1)
@@ -169,9 +182,17 @@ class PendingStore:
             # 文件锁已保证 read-modify-write 串行；快照新鲜度由 add/remove
             # 操作前的显式 reload 负责。
             tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.path)
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self._data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.path)
+            except Exception as e:
+                # 2026-12-05：写盘失败（磁盘满/权限）绝不能冒泡到 open() ——
+                # 真实仓位已开、保护单已挂，若这里抛异常，open() 宽 except
+                # 会返回「开仓失败」，bot 认为无仓 = 裸仓还不知道。
+                # 内存状态保留（本进程仍知道有仓），打 error 让运维发现。
+                log.error("❌ pending 状态写盘失败（磁盘满？）：%s。"
+                          "本进程内存状态仍在，但重启后会丢失，请立即处理！", e)
         finally:
             if acquired is not None:
                 try:
@@ -337,6 +358,11 @@ class Executor:
         self.c = client
         self.risk = risk
         self.dry_run = dry_run
+        # 2026-12-05：dry-run 的 pending/虚拟持仓必须和实盘 state 隔离。
+        # 以前 --dry-run 直接写 state/pending_protection.json，和实盘共用，
+        # 模拟单会被实盘进程读到→误判「仓位已有保护」或重复记账。
+        if dry_run and (state_dir or "state").rstrip("/\\") in ("state", ""):
+            state_dir = "state_dry"
         self.notify = notify
         self.demo_equity = demo_equity
         # replay 历史消息时关掉价位校验（历史价位与当前价必然不匹配）
@@ -583,8 +609,21 @@ class Executor:
                          float(bal.get("available") or 0), used_margin)
                 margin = avail
                 notional = margin * max(1, sig.leverage)
+                # 2026-12-05：同步下调后的 available 给风控。旧版传原始
+                # real_avail，风控反推 used_margin=equity-real_avail，再加
+                # 下调后的 margin = 100%，必然超 98% → 第二仓恒被拒。
+                # 用开仓前的口径：available_after = equity - margin。
+                real_avail = equity - margin
 
-            qty = self.c.round_qty(sym, notional / mark)
+            # 2026-12-07：用 Decimal 做除法。float 除法会有 1ulp 误差，
+            # 如 119.1/39.7 = 2.9999999999999996 → 向下取整成 2 档，
+            # 名义只有目标的 67%（-33%），甚至跌破 minNotional 被拒。
+            from decimal import Decimal as _D
+            try:
+                _q = float(_D(str(notional)) / _D(str(mark)))
+            except Exception:
+                _q = notional / mark
+            qty = self.c.round_qty(sym, _q)
             est_notional = qty * mark            # 风控用这个，与实际成交口径一致
 
             # 数量为 0 要在风控前拦掉，否则风控会报「名义价值 0 低于最小」，
@@ -832,7 +871,11 @@ class Executor:
                                        f"   止损已生效，仓位有保护；收到真实止盈止损后会重挂",
                                        key=f"open_tp_{sym}")
 
-            except BinanceError as e:
+            # 2026-12-07：必须捕获【所有】异常。旧版只 catch BinanceError，
+            # 而 get_mark_price() 的 requests.ConnectionError、字段畸形的
+            # KeyError/TypeError 都会逃出 open() → 仓位已开、保护没挂、
+            # 也不紧急平仓 = 裸仓。BinanceError 是 Exception 子类，原路径不变。
+            except Exception as e:
                 log.error("保护单挂单失败 %s，紧急平仓", e)
                 self._critical(f"[紧急] {sym} 保护单失败 {e}，正在平仓",
                                key=f"protect_{sym}")
@@ -1167,24 +1210,37 @@ class Executor:
 
             sl_delta = (sl_price - entry) / entry * 100
             tp_delta = ((tp_price - entry) / entry * 100) if tp_price else 0.0
+            # 2026-12-07：百分比统一用「相对入场的盈亏方向」（abs），
+            # 做多/做空都显示对持仓有利的正数。旧版日志用 abs 显示 +14.45%，
+            # 通知用带符号 tp_delta 显示 -14.45%，同一笔自相矛盾。
             sl_pct = abs(sl_delta)
             tp_pct = abs(tp_delta)
-            # 结构化单行日志
+            _res = "部分成功(止盈未挂上)" if tp_err else "成交"
+            # 2026-12-07：止盈失败时不能先打「改单成交/已更新」成功日志，
+            # 否则用户看到 id= 空还显示「已更新」，与紧随的失败告警矛盾。
             log.info(
-                "改单成交 | %s %s | 入场 %.6g | 止损 %.6g (%+.2f%%) id=%s | "
+                "改单%s | %s %s | 入场 %.6g | 止损 %.6g (%+.2f%%) id=%s | "
                 "止盈 %s (%+.2f%%) id=%s | 目标 %s",
-                sym, direction.upper(), entry, sl_price,
-                (sl_price - entry) / entry * 100, sl_id,
-                f"{tp_price:.6g}" if tp_price else "无", tp_pct, tp_id,
+                _res, sym, direction.upper(), entry, sl_price,
+                sl_delta, sl_id,
+                f"{tp_price:.6g}" if tp_price else "无", tp_pct, tp_id or "-",
                 tp_all or "-")
             self._alert(
-                f"🔄 保护单已更新 {sym} {direction.upper()}\n"
-                f"   止损 {sl_price} ({sl_delta:+.2f}%) id={sl_id}\n"
-                f"   止盈 {tp_price or '无'} ({tp_delta:+.2f}%) id={tp_id}"
+                f"🔄 保护单已更新（{_res}）{sym} {direction.upper()}\n"
+                f"   止损 {sl_price:.8g} ({sl_pct:+.2f}%) id={sl_id}\n"
+                f"   止盈 {f'{tp_price:.8g}' if tp_price else '无'} ({tp_pct:+.2f}%)"
+                f"{' [未挂上]' if tp_err else ''} id={tp_id or '-'}"
             )
             if tp_err:
+                # 2026-12-07：-4509（GTE TIF 不支持 closePosition TP）是
+                # 业务性拒单，重试同样会失败。别再误导用户「巡检会重试补挂」。
+                _perm = (('-4509' in tp_err) or ('-4116' in tp_err))
+                _hint = ("该币止盈单被币安拒绝（TIF/持仓方向不支持），巡检重试"
+                         "也会失败；仓位仍有止损保护，止盈需人工处理"
+                         if _perm else
+                         "仓位仍有止损保护，巡检会重试补挂止盈")
                 self._critical(f"⚠️ {sym} 止盈未挂上（止损已生效）\n   {tp_err}\n"
-                               f"   仓位仍有止损保护，巡检会重试补挂止盈",
+                               f"   {_hint}",
                                key=f"amend_tp_{sym}")
                 return OrderResult(False, sym, direction, abs(p["amount"]), p["mark"],
                                    sl_order_id=sl_id,

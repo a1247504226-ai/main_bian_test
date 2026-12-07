@@ -54,6 +54,11 @@ class RiskManager:
         self.limits = limits
         self.state_file = state_file
         self.stats = self._load()
+        # 2026-12-04：巡检(to_thread) 与 on_message 的 close 可能同时调用
+        # record_trade_once —— check-then-act 无锁会双记同一笔（连亏翻倍、
+        # 熔断误触发）。用线程锁把整个「检查+记账+登记key」串行化。
+        import threading
+        self._trade_lock = threading.Lock()
 
     # ---------------- 持久化 ----------------
     def _load(self) -> DailyStats:
@@ -93,9 +98,16 @@ class RiskManager:
         if d:
             os.makedirs(d, exist_ok=True)
         tmp = self.state_file + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(asdict(self.stats), f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.state_file)
+        # 2026-12-05：写盘失败不能冒泡。record_trade_once 是「先记账成功
+        # 再登记 key」，若 _save 抛异常，key 不登记 → 下次重试同一笔会
+        # 重复记账。内存统计已经更新，这里吞异常+error 告警即可。
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(asdict(self.stats), f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.state_file)
+        except Exception as e:
+            log.error("❌ 风控状态写盘失败（磁盘满？）：%s。"
+                      "本进程统计已更新，但重启后会丢失，请立即处理！", e)
 
     # ---------------- 跨日 ----------------
     def _ensure_today(self):
@@ -171,16 +183,17 @@ class RiskManager:
         进程内去重；跨进程场景由 PendingStore.on_disk 检查覆盖。
         返回 True 表示这次真的记了账。
         """
-        if not hasattr(self, "_accounted"):
-            self._accounted = set()
-        if key in self._accounted:
-            return False
-        # 2026-12-01：必须先记账成功再登记 key。以前先 add(key) 再 record_trade，
-        # 若 record_trade 抛异常（磁盘满/写盘失败），key 已登记 → 之后重试
-        # 直接返回 False，这笔盈亏永久丢失（连亏/日亏熔断漏统计）。
-        self.record_trade(pnl, equity_after)
-        self._accounted.add(key)
-        return True
+        with self._trade_lock:
+            if not hasattr(self, "_accounted"):
+                self._accounted = set()
+            if key in self._accounted:
+                return False
+            # 2026-12-01：必须先记账成功再登记 key。以前先 add(key) 再
+            # record_trade，若 record_trade 抛异常（磁盘满），key 已登记 →
+            # 之后重试直接返回 False，盈亏永久丢失。
+            self.record_trade(pnl, equity_after)
+            self._accounted.add(key)
+            return True
 
     def set_start_equity(self, equity: float):
         if self.stats.start_equity <= 0:

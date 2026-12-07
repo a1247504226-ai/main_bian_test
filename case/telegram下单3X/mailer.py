@@ -31,7 +31,10 @@ class Mailer:
         to: str = "",
         max_retries: int = 3,
         timeout: int = 15,
+        tag: str = "",
     ):
+        # 2026-12-04：两个 bot 各发一封告警时，主题带服务名才能分清来源。
+        self.tag = str(tag or "").strip()
         self.server = server
         self.port = port
         self.user = user
@@ -62,6 +65,11 @@ class Mailer:
         """同步发送，返回是否成功（部署自检用）"""
         return self._post(subject, body)
 
+    def _tag_subject(self, subject: str) -> str:
+        if not self.tag:
+            return subject
+        return f"[{self.tag}] {subject}"
+
     def _worker(self):
         while True:
             item = None
@@ -74,6 +82,11 @@ class Mailer:
                 continue
             try:
                 self._post(*item)
+            except Exception as e:
+                # 2026-12-05：_post 内部已吞大部分异常，但 MIMEText/Header
+                # 构造在 try 外（非法字符会抛）。这里兜底，绝不因一封邮件
+                # 让 worker 线程死亡——否则之后所有告警邮件全发不出去。
+                log.error("邮件 worker 处理异常（线程继续）: %s", e)
             finally:
                 with self._lock:
                     self._inflight -= 1
@@ -105,6 +118,7 @@ class Mailer:
         if not self.enabled:
             return False
         msg = MIMEText(body, "plain", "utf-8")
+        subject = self._tag_subject(subject)
         msg["Subject"] = Header(subject, "utf-8")
         # 中文发件人名会被 formataddr 用 ascii 编码而报错，直接只写邮箱地址
         msg["From"] = self.user

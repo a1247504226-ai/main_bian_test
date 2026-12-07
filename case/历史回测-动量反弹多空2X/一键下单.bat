@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableDelayedExpansion
 title BTC Strategy - Place Orders
 cd /d "%~dp0"
 
@@ -67,6 +67,15 @@ set "PYFLAG=-S"
 %PY% -S -c "import sys" >nul 2>&1
 if errorlevel 1 set "PYFLAG="
 
+rem ---- Filter out --live from user args --------------------------------------
+rem  STEP 1 must NEVER place orders. If the user passes --live (e.g. following
+rem  install.sh guidance) it would enter the dry run and trade BEFORE the Y
+rem  confirmation. Build ARGS without --live; STEP 2 adds --live itself.
+set "ARGS="
+for %%A in (%*) do (
+    if /i not "%%~A"=="--live" set "ARGS=!ARGS! %%~A"
+)
+
 echo ================================================================================
 echo  BTC Strategy - Place Orders
 echo  Python : %PY%
@@ -77,7 +86,7 @@ echo.
 rem ---- 2. STEP 1: dry run (never places anything) ----------------------------
 echo [STEP 1/2] Dry run - nothing will be sent to the exchange.
 echo.
-%PY% %PYFLAG% "%~dp0btc_trade.py" %*
+%PY% %PYFLAG% "%~dp0btc_trade.py" %ARGS%
 set "RC=%ERRORLEVEL%"
 
 if not "%RC%"=="0" (
@@ -109,7 +118,7 @@ rem ---- 3. STEP 2: real orders ------------------------------------------------
 echo.
 echo [STEP 2/2] Placing real orders ...
 echo.
-%PY% %PYFLAG% "%~dp0btc_trade.py" --live %*
+%PY% %PYFLAG% "%~dp0btc_trade.py" --live %ARGS%
 set "RC=%ERRORLEVEL%"
 
 echo.

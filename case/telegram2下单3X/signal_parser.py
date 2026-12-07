@@ -120,7 +120,10 @@ ENTRY_MKT_RE = re.compile(r"进场\s*[：:]?\s*市价\s*[（(]\s*([\d.,]+)\s*[)�
 NUM_LIST_RE = re.compile(r"^\s*([\d.,]+(?:\s*-\s*[\d.,]+)+)\s*$")
 # 裸币名+市价多/空开仓（无#）：行首精确币名 + 方向，极严防战绩误开
 BARE_OPEN_RE = re.compile(
-    r"^\s*([A-Za-z][A-Za-z0-9]{1,14})"       # 行首裸币名
+    # 2026-12-07：允许单字符币名（B/H/W/F…）。ch2 历史 39 条单字符裸币
+    # 信号（如「B市價多」「H市價空」），旧版 {1,14} 要求≥2字符整类漏单。
+    # 仍靠「行首+紧跟市价多/空」严格约束，不会把战绩文字误开。
+    r"^\s*([A-Za-z][A-Za-z0-9]{0,14})"       # 行首裸币名（含单字符）
     r"\s*(?:\d[\d.,]*\s*附近)?"                  # 可选「0.36附近」
     r"\s*(?:轻仓|小仓|輕倉|短)?\s*"            # 可选仓位词
     r"(?:市价|现价)\s*(多|空)"                 # 市价多/空
@@ -185,7 +188,23 @@ def _clean(text: str) -> str:
     t = t.replace("，", ",").replace("、", ",").replace("。", ".")
     t = t.replace("：", ":").replace("；", ";")
     # 数字之间的逗号当小数点：0,0269 → 0.0269
+    # 2026-12-04：但「1,234.56」是千分位（逗号后3位且后面还有小数点），
+    # 旧版无脑转点 → 「1.234.56」→ float 崩 → 整个止盈丢失。
+    # 先把千分位逗号换成占位符，做完欧洲小数转换再换回来。
+    # 千分位判据（历史消息验证）：
+    #   a) 逗号后3位 + 后面还有小数点 → 千分位（1,234.56）
+    #   b) 逗号后3位 + 逗号前是【两位以上整数】→ 千分位（76,500 / 60,000）
+    #      欧洲小数几乎都是 0,xxx 或 一位整数,xxx（0,000119 / 6,875），
+    #      把 6,875 误判成 6875 会挂高 1000 倍的止损（等于裸奔），
+    #      所以「一位整数,3位」保守按欧洲小数处理。
+    def _thousands(m):
+        return m.group(1) + "\x01" + m.group(2)
+    t = re.sub(r"(\d),(\d{3})(?=\.\d)", _thousands, t)
+    t = re.sub(r"(\d{2,}),(\d{3})(?!\d)", _thousands, t)
     t = re.sub(r"(\d),(\d)", r"\1.\2", t)
+    # 占位符直接删除：千分位是分组符，删掉才是真数字（76500）。
+    # 不能换回逗号——那样 _to_float 又会当欧洲小数算成 76.5。
+    t = t.replace("\x01", "")
     # tp1/tp2/tp3 大小写归一为大写：NOISE_KEYS 里的「TP1」拦不住「Tp1/tp1」，
     # 带方向词的战绩消息（如「#IO 市價空單 Tp1拿下」）会被误判成 OPEN 真开仓。
     t = re.sub(r"(?i)tp([123])", lambda m: "TP" + m.group(1), t)
@@ -193,8 +212,15 @@ def _clean(text: str) -> str:
 
 
 def _to_float(s: str) -> Optional[float]:
+    s = s.strip()
+    # 2026-12-04：千分位写法「1,234.56」→ 1234.56。旧版直接把逗号换点
+    # → float("1.234.56") 崩 → 整个止盈丢失（高价币 BTC/ETH 常见写法）。
+    # 判据：逗号和点同时存在，且逗号后正好 3 位数字 = 千分位。
+    # 只有逗号的「6,875」仍是欧洲小数 6.875，不受影响。
+    if "," in s and "." in s and re.search(r",\d{3}(?:\D|$)", s):
+        s = s.replace(",", "")
     try:
-        return float(s.strip().replace(",", "."))
+        return float(s.replace(",", "."))
     except (ValueError, AttributeError):
         return None
 
@@ -605,6 +631,15 @@ def parse(text: str) -> ParsedEvent:
             return ParsedEvent(CLOSE, symbol=norm, direction=close_dir, raw=raw)
 
     # ---------- 5. 到达某个止盈目标 ----------
+    # 2026-12-07：排除「战绩播报」——频道会发「今日止盈1️⃣單 #SOL TP1 +593%
+    # 聯繫助理加入會員群」，这是战绩广告不是真实持仓信号。若我们恰好持有
+    # SOL，会被它误触发 TP1 移动止损。强特征词只在 TP_HIT 分支拦截，
+    # 不影响真实的「#SOL TP1 已到」通知。
+    _brag_marks = ("今日止盈", "今日止賺", "加入會員", "加入会员",
+                   "聯繫助理", "联系助理", "免費永久", "免费永久",
+                   "上电视", "上電視", "感謝信任", "感谢信任")
+    if any(k in t for k in _brag_marks):
+        return ParsedEvent(IGNORE, raw=raw, note="战绩播报/广告，非真实止盈信号")
     # 频道三种写法都要认（2026-11-23 用户反馈「推送了到达TP1但日志没动静」）：
     #   ① 「#SOL TP1」「TP2 已抵达」
     #   ② 「止盈1單」「止盈2️⃣單」「止盈3拿下」= 第几档止盈成交
@@ -640,7 +675,15 @@ def parse(text: str) -> ParsedEvent:
             if norm:
                 return ParsedEvent(TP_HIT, symbol=norm, level=level, raw=raw)
         else:
-            # 没带币种：不猜归属（「止盈2單」也可能是别人的战绩），
+            # 2026-12-07：裸币名（如「BAKE市價多第一止盈觸發」）在开仓分支
+            # 被 _perfx 的「止盈」战绩词挡掉，但这里【已确认是 TP_HIT 事件】，
+            # 再用 BARE_OPEN_RE 提一次币种即可（44 条真实历史写法）。
+            _bm2 = BARE_OPEN_RE.match(t)
+            if _bm2:
+                _n2 = normalize_symbol(_bm2.group(1).upper())
+                if _n2:
+                    return ParsedEvent(TP_HIT, symbol=_n2, level=level, raw=raw)
+            # 真的没带币种：不猜归属（「止盈2單」也可能是别人的战绩），
             # 但要把事件交出去，让 trader 打一行日志说明「为什么没动」
             return ParsedEvent(TP_HIT, symbol="", level=level, raw=raw)
 

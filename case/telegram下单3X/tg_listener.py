@@ -262,23 +262,29 @@ class TgListener:
             if msg_id in self._seen:
                 log.info("   └ #%d 已在去重记录中，跳过（重复/重启补发）", msg_id)
                 return
-            self._seen.add(msg_id)
+            # 2026-12-06：seen 必须在回调【成功】后才写。旧版先写再调，
+            # 回调一旦抛异常（网络抖动/解析bug/临时错误），这条消息永久
+            # 被当「已处理」→ 信号永久漏单。成功后写若遇进程崩溃，重启
+            # 重放一条，由 30 秒开仓冷却兜住，代价远小于漏单。
             self._last_text[msg_id] = text
             # 长期运行防内存膨胀：超过 1 万条只留最近 5000
             if len(self._last_text) > 10000:
                 keep = list(self._last_text)[-5000:]
                 self._last_text = {k: self._last_text[k] for k in keep}
+            _ok = False
             try:
                 if _accepts_dt:
                     await on_message(text, msg_id, msg_dt=event.message.date)
                 else:
                     await on_message(text, msg_id)
+                _ok = True
             except Exception as e:
                 log.exception("处理消息异常: %s", e)
-            finally:
-                # 每条立即落盘：以前每 5 条才写，进程被杀会重放最多 4 条旧消息，
-                # 重启后冷却又清零 → 可能重复开仓。一天几十条消息，IO 可忽略。
-                self._save_seen()
+            if _ok:
+                self._seen.add(msg_id)
+            # 每条立即落盘（成功/失败都写，保证 _last_text 不丢）：
+            # 一天几十条消息，IO 可忽略。
+            self._save_seen()
 
         # 频道经常编辑消息修正止盈止损，不监听的话会一直用错的价位
         @self.client.on(events.MessageEdited(chats=entity))
@@ -305,7 +311,11 @@ class TgListener:
                 # 那会把回调内部的 TypeError 当成签名问题再跑一遍 → 重复下单
                 if _accepts_dt:
                     await on_message(text, msg_id, from_edit=True,
-                                     msg_dt=event.message.date)
+                                     # 2026-12-07：编辑消息是「现在」的指令，
+                                     # 用 edit_date 算时效；原始 date 会让
+                                     # 1 小时后的修正被 max_signal_age 拦掉。
+                                     msg_dt=(getattr(event.message, "edit_date", None)
+                                             or event.message.date))
                 else:
                     await on_message(text, msg_id, from_edit=True)
             except Exception as e:

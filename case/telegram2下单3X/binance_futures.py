@@ -298,6 +298,7 @@ class BinanceFutures:
         # 到软上限就等窗口释放，绝不硬撞 429/418
         self._w_win: deque = deque()          # [(时间戳, 权重)] —— 本地 fallback
         self._w_used_header = 0               # 最近一次服务端报的权重
+        self._srv_header_at = 0.0              # 该快照的时间（超过60秒视为过期）
         self._last_warn = 0.0                 # 权重告警限流（10 秒一次）
         # 2026-11-26：跨 bot 共享权重账本（两 bot 同机同出口 IP，必须合力限速）
         _book = os.environ.get("BINANCE_WEIGHT_BOOK", "").strip()
@@ -464,27 +465,51 @@ class BinanceFutures:
         # 服务端权重头：币安按整个出口 IP 计，含我们看不到的第三方。
         # >=2000 时非紧急请求退让一次（3 秒），给突发流量让路；不循环，
         # 否则服务端 60 秒内不降会把请求卡死 65 秒。保护单(urgent)不因此等待。
-        srv = self._w_used_header or 0
+        # 2026-12-05：过期快照（>60秒没新响应）不算数，否则上次请求时
+        # 的 2469 会让后续每个请求都白等 3 秒，即使 IP 权重早已恢复。
+        _fresh = time.time() - getattr(self, "_srv_header_at", 0.0) < 60
+        srv = (self._w_used_header or 0) if _fresh else 0
         if srv >= 2000 and not urgent:
             self._warn_limited("srv_high", "服务端权重 %d/%d 接近上限，非保护请求退让 3 秒",
                                srv, WEIGHT_LIMIT_1M)
             time.sleep(3.0)
 
-        deadline = time.time() + (5 if urgent else 65)
+        # 2026-12-04：服务端权重已爆表（>硬上限）时，非保护请求多等一会，
+        # 不要在币安正在断连的窗口硬撞（日志里 ConnectionReset 10054
+        # 就是这么来的）。保护单仍走 5 秒上限，宁可撞一次也不能裸仓。
+        _srv_over = ((self._w_used_header or 0) > WEIGHT_LIMIT_1M
+                     and time.time() - getattr(self, "_srv_header_at", 0.0) < 60)
+        deadline = time.time() + (5 if urgent else (120 if _srv_over else 65))
         warned = False
         while True:
             now = time.time()
             own = self._w_trim(now)
             shared = self._shared_book.read(now) if self._shared_book else 0
-            # 合计取较大值：共享账本含两个 bot 用量；账本不可用时退回本地
-            used = max(own, shared)
+            # 2026-12-04：服务端权重头必须纳入决策！旧版只用「我们自己发的
+            # 请求预估权重」判断，第三方/旧版本 bot 把 IP 刷到 5546 时，
+            # 账本里仍只有自己的 5 → 判定「没超限」照发 → 撞 ConnectionReset
+            # /418。服务端头是币安按【整个出口 IP】算的真实值，取三者最大。
+            # 2026-12-05：服务端权重头是【上次请求时】的快照，不会自己变。
+            # 超过 60 秒没收到新响应就视为过期（那 60 秒窗口早已滚走），
+            # 否则循环里拿旧值 2469 空等到 deadline，白白卡住请求线程。
+            _srv_at = getattr(self, "_srv_header_at", 0.0)
+            srv = (self._w_used_header or 0) if (now - _srv_at < 60) else 0
+            used = max(own, shared, srv)
             if used + weight <= WEIGHT_SOFT_LIMIT:
                 return
-            if not self._w_win and not shared:
+            # 2026-12-04：即使本进程和账本都没记录，服务端权重爆表时
+            # 也不能早退放行——第三方刷爆 IP 时正是这种情况。
+            if not self._w_win and not shared and not srv:
                 return
             wait = (60 - (now - self._w_win[0][0]) + 0.2) if self._w_win else 3.0
             wait = min(wait, deadline - now)
             if wait <= 0.2:
+                if srv > WEIGHT_LIMIT_1M and not urgent:
+                    # 服务端仍爆表：非保护请求宁可跳过本次，也不能硬撞导致
+                    # 418 封禁（封禁后两个 bot 全停，代价远大于漏一次查询）。
+                    raise BinanceError(-1003,
+                        f"服务端权重 {srv}/{WEIGHT_LIMIT_1M} 超限，"
+                        f"跳过非保护请求 {path.rsplit('/', 1)[-1]}（保护单不受影响）")
                 log.warning("共享权重预算 65 秒内降不下来（%d/%d），继续发送 %s",
                             used, WEIGHT_SOFT_LIMIT, path.rsplit("/", 1)[-1])
                 return
@@ -506,6 +531,8 @@ class BinanceFutures:
                 self._w_used_header = int(used_header)
             except ValueError:
                 pass
+            else:
+                self._srv_header_at = now   # 服务端权重快照时间
 
     def _w_diagnose(self, used: str):
         """服务端权重高时，判断是自己刷的还是别人刷的"""
@@ -727,9 +754,19 @@ class BinanceFutures:
                     _mx = flt.get("maxQty")
                     if _mx and Decimal(_mx) > 0:
                         f["maxQty"] = Decimal(_mx)
-                elif t == "LOT_SIZE" and f.get("step") is None:
-                    f["step"] = Decimal(flt["stepSize"])
-                    f["minQty"] = Decimal(flt["minQty"])
+                # 2026-12-07：判 `not f.get("step")` 而不是 `is None`。
+                # MARKET_LOT_SIZE 的 stepSize 常是 "0.00000000"，Decimal('0')
+                # 不是 None → 旧判断让 LOT_SIZE 打底失效，step=0 导致
+                # round_qty 完全不对齐（-1111）；且 LOT_SIZE 分支漏读 maxQty
+                # → 只有 LOT_SIZE 的币 maxQty 截断失效。
+                elif t == "LOT_SIZE" and not f.get("step"):
+                    if flt.get("stepSize"):
+                        f["step"] = Decimal(flt["stepSize"])
+                    if flt.get("minQty"):
+                        f["minQty"] = Decimal(flt["minQty"])
+                    _lmx = flt.get("maxQty")
+                    if _lmx and Decimal(_lmx) > 0 and not f.get("maxQty"):
+                        f["maxQty"] = Decimal(_lmx)
                 elif t == "PRICE_FILTER":
                     f["tick"] = Decimal(flt["tickSize"])
                 elif t == "MIN_NOTIONAL":
@@ -747,18 +784,24 @@ class BinanceFutures:
         查询失败返回 None，让调用方放行（RSI 只是补充过滤，不能因它丢单）。
         """
         try:
+            # 2026-12-04：真正的 Wilder RSI(14) 需要【period+1 个价格变化】
+            # 才能做 1 次平滑：前 period 个变化算初始 SMA，第 period+1 个变化
+            # 做第一次 Wilder 平滑。旧版 limit=period+2 → 去掉未收盘一根后
+            # 只有 period 个变化，平滑循环 range(period, period) 是空的 —— 
+            # 名为 Wilder、实为 SMA，过滤阈值（>90/<10）判断会失真。
+            # 改为 period+3 根 K 线 → period+2 个变化 → 平滑 2 次。
             data = self._request("GET", "/fapi/v1/klines", {
                 "symbol": symbol.upper(),
                 "interval": interval,
-                "limit": period + 2,          # 多取2根，丢掉未收盘的最后一根
+                "limit": period + 3,
             }, signed=False)
             # 最后一根可能未收盘，去掉；只取已收盘的
             closes = []
             for k in data[:-1]:
                 closes.append(float(k[4]))     # k[4] = close
-            if len(closes) < period + 1:
+            if len(closes) < period + 2:
                 return None
-            # Wilder RSI
+            # Wilder RSI（标准实现：SMA 初始化 + 逐根平滑）
             gains, losses = [], []
             for i in range(1, len(closes)):
                 ch = closes[i] - closes[i - 1]
@@ -905,9 +948,14 @@ class BinanceFutures:
                 rows.extend(page)
                 if len(page) < params["limit"]:
                     break
-                params["endTime"] = int(page[-1].get("time", 0))
-                if not params["endTime"]:
+                # 2026-12-05：分页推进 startTime 到上一页最后一笔【之后】。
+                # 旧代码只设 endTime=page[-1].time，income 接口返回闭区间
+                # [startTime, endTime] → endTime 那一笔在下一页重复出现，
+                # 长持仓跨多页时盈亏被重复累加、补记翻倍、熔断误触发。
+                _last_t = int(page[-1].get("time", 0))
+                if not _last_t or _last_t <= int(params.get("startTime", 0)):
                     break
+                params["startTime"] = _last_t + 1   # 毫秒时间戳，+1 避开重复
         except Exception:
             if not rows:
                 return 0.0
@@ -1103,7 +1151,17 @@ class BinanceFutures:
                 self._dual_side = self.get_position_mode(force=True)
                 if self._dual_side:
                     params.pop("reduceOnly", None)
-                    ps = position_side or ("LONG" if side.upper() == "BUY" else "SHORT")
+                    # 2026-12-04：双向模式下 positionSide 是【仓位方向】不是
+                    # 【交易方向】。旧版没传 position_side 时按 side 推：
+                    # 平多仓(SELL)会被推成 SHORT → 币安当作「开空仓」而非平多，
+                    # 仓位直接翻倍。必须按仓位方向推，和主路径完全一致：
+                    # 平多(SELL, reduce_only)→LONG；平空(BUY, reduce_only)→SHORT。
+                    if position_side:
+                        ps = position_side
+                    elif reduce_only:
+                        ps = "LONG" if side.upper() == "SELL" else "SHORT"
+                    else:
+                        ps = "LONG" if side.upper() == "BUY" else "SHORT"
                     params["positionSide"] = ps.upper()
                 else:
                     params.pop("positionSide", None)

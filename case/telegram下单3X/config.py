@@ -103,6 +103,8 @@ class Config:
     state_dir: str = "state"
     log_dir: str = "logs"
     service_name: str = "tradebot"   # systemd 服务名（setup_full.sh 读取）
+    mail_tag: str = ""                # 邮件标题前缀（如 TG1/TG2，区分两个 bot）
+    no_signal_alert_min: int = 60     # 无信号超过N分钟提醒一次（0=关闭；零权重）
     health_port: int = 8080
     # serve 模式下主动 ping 币安做存活检测的间隔秒数。0 = 不主动 ping，
     # 完全「有信号才连币安」；>0 才每 N 秒探一次（探测失败会告警）。

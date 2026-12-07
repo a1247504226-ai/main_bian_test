@@ -152,16 +152,11 @@ systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null
 
 # ---------- 9. 日志轮转 ----------
-cat > "/etc/logrotate.d/${SERVICE}" <<EOF
-$APP_DIR/logs/*.log {
-    daily
-    rotate 14
-    compress
-    missingok
-    notifempty
-    copytruncate
-}
-EOF
+# 2026-12-07：不再装 logrotate —— 程序自己用 TimedRotatingFileHandler
+# 每天轮转 trader.log（保留14天）。两套机制同时轮转同一文件会互相踩：
+# copytruncate 截断的瞬间 TimedRotatingFileHandler 可能正在改名，
+# 导致日志丢失或 .YYYYMMDD 被截断。日志轮转完全交给程序。
+echo "日志轮转由程序内置（TimedRotatingFileHandler，保留14天），跳过 logrotate"
 
 # ---------- 10. 完成 ----------
 echo
