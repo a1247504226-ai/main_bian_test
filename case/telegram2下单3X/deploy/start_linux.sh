@@ -61,7 +61,7 @@ case "$CHOICE" in
   2) echo "=== 测试网 + 真实下单 ==="; $PY trader.py --live ;;
   3)
      read -r -p "历史消息文件路径: " F
-     [ -z "$F" ] && F="telegram_history_10000.txt"
+     [ -z "$F" ] && F="telegram_history2_10000.txt"
      [ -f "$F" ] || { echo "[错误] 文件不存在: $F"; exit 1; }
      $PY trader.py --replay "$F" --limit 50 ;;
   4) $PY main.py check ;;

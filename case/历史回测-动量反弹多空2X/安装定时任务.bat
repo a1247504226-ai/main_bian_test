@@ -30,8 +30,18 @@ set "RUNAT=%~1"
 if "%RUNAT%"=="" set "RUNAT=08:02"
 
 rem ---------------------------------------------------------------- elevation
+rem Detect admin. NOTE: "net session" alone is unreliable - on stripped/LTSC
+rem images the Server service is disabled, so it fails EVEN WHEN elevated, which
+rem causes an endless UAC re-launch loop. If net session fails, double-check with
+rem fltmc (also admin-only, but does not depend on the Server service).
+set "ISADMIN=0"
 net session >nul 2>&1
-if errorlevel 1 (
+if not errorlevel 1 set "ISADMIN=1"
+if "%ISADMIN%"=="0" (
+    fltmc >nul 2>&1
+    if not errorlevel 1 set "ISADMIN=1"
+)
+if "%ISADMIN%"=="0" (
     echo.
     echo  Administrator rights are required to create a scheduled task.
     echo  Re-launching with elevation - please click "Yes" on the prompt.
@@ -87,7 +97,11 @@ echo.
 echo  Registering the task ...
 echo.
 
-set "TR=cmd /c ""%TARGET%" silent"
+rem NOTE: the trailing "" is REQUIRED. set "V=..." strips the outer quotes,
+rem so the value must itself contain FOUR quotes: cmd /c ""<path>" silent"
+rem With only three (old bug) cmd /c strips the leading+trailing quote and
+rem merges "silent" into the path -> task fails every day with "file not found".
+set "TR=cmd /c ""%TARGET%" silent""
 schtasks /Create /F /TN "%TASKNAME%" /TR "%TR%" /SC DAILY /ST %RUNAT%
 
 if errorlevel 1 (

@@ -15,8 +15,16 @@ rem ============================================================================
 set "TASKNAME=BTC_Strategy_DailyCheck"
 
 rem ---------------------------------------------------------------- elevation
+rem Same as install: net session alone loops forever on images where the Server
+rem service is disabled (fails even when elevated). Fall back to fltmc.
+set "ISADMIN=0"
 net session >nul 2>&1
-if errorlevel 1 (
+if not errorlevel 1 set "ISADMIN=1"
+if "%ISADMIN%"=="0" (
+    fltmc >nul 2>&1
+    if not errorlevel 1 set "ISADMIN=1"
+)
+if "%ISADMIN%"=="0" (
     echo.
     echo  Administrator rights are required to remove a scheduled task.
     echo  Re-launching with elevation - please click "Yes" on the prompt.

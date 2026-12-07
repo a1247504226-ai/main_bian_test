@@ -1017,7 +1017,8 @@ async def main():
     # ---- 2026-12-03：income 翻页避免长持仓漏盈亏 ----
     _srcInc9 = open(os.path.join(BOT, "binance_futures.py"), encoding="utf-8").read()
     check("income默认1000+翻页",
-          "limit: int = 1000" in _srcInc9 and 'params["endTime"]' in _srcInc9)
+          "limit: int = 1000" in _srcInc9
+          and 'params["startTime"]' in _srcInc9)
     _ci9 = _BF8.BinanceFutures.__new__(_BF8.BinanceFutures)
     _p9 = [[{"incomeType": "REALIZED_PNL", "symbol": "XUSDT",
              "income": str(i), "time": 1000 + i} for i in range(3)],
@@ -1075,6 +1076,213 @@ async def main():
           "市价单返回空响应" in open(os.path.join(BOT,
                                             "binance_futures.py"),
                                      encoding="utf-8").read())
+
+    # ---- 2026-12-04：RSI真Wilder + 双向-4061平仓方向 ----
+    _srcH9 = open(os.path.join(BOT, "binance_futures.py"),
+                  encoding="utf-8").read()
+    check("RSI用真Wilder平滑(limit=period+3)",
+          "period + 3" in _srcH9 and "平滑 2 次" in _srcH9)
+    check("-4061重试按仓位方向推positionSide",
+          "平多(SELL, reduce_only)→LONG" in _srcH9)
+
+    # ---- 2026-12-04：千分位价位（1,234.56）----
+    check("千分位止盈解析",
+          sp.parse("止盈：1,234.56").tp == 1234.56,
+          str(sp.parse("止盈：1,234.56").tp))
+    check("欧洲小数不受千分位影响",
+          sp.parse("止损:6,875").sl == 6.875
+          and sp.parse("止损:0,000119").sl == 0.000119)
+    check("千分位多档解析",
+          sp.parse("止盈：12,345.67-13,000.5").tp_all == [12345.67, 13000.5])
+
+    # ---- 2026-12-04：整数千分位76,500 + ch2卸载任务名 ----
+    check("整数千分位止损76,500→76500",
+          sp.parse("止损：76,500").sl == 76500.0,
+          str(sp.parse("止损：76,500").sl))
+    check("一位整数逗号仍是欧洲小数6,875",
+          sp.parse("止损：6,875").sl == 6.875)
+    _un9 = os.path.join(os.path.dirname(BOT), "uninstall_autostart.bat")
+    if os.path.exists(_un9):
+        _want9 = ("BinanceTGTrader2" if "telegram2" in os.path.basename(BOT)
+                  else "BinanceTGTrader")
+        check("卸载脚本任务名与install一致",
+              'TASK=' + _want9 in
+              open(_un9, encoding="utf-8", errors="ignore").read())
+
+    # ---- 2026-12-04：并发去重/锁seek/事件循环不阻塞 ----
+    import threading as _th9
+    _wd9c = _tf9.mkdtemp()
+    _r9c = _RM9(_RL9(), os.path.join(_wd9c, "s.json"))
+    _res9c = []
+    def _work9c(): _res9c.append(_r9c.record_trade_once("same", -5, 995))
+    _ts9c = [_th9.Thread(target=_work9c) for _ in range(8)]
+    for _t in _ts9c: _t.start()
+    for _t in _ts9c: _t.join()
+    check("★并发记账只记一次(线程锁)",
+          sum(_res9c) == 1 and _r9c.stats.trades == 1,
+          "成功%s trades%s" % (sum(_res9c), _r9c.stats.trades))
+    _srcJ9 = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()
+    check("PendingStore锁seek(0)", "acquired.seek(0)" in _srcJ9)
+    _srcK9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("巡检查持仓不阻塞事件循环",
+          "await asyncio.to_thread(self.ex.c.get_positions)" in _srcK9)
+    _wr9 = open(os.path.join(os.path.dirname(BOT) if "telegram2" in BOT
+                             else BOT, "weekly_report.py"),
+                encoding="utf-8").read() if os.path.exists(
+        os.path.join(os.path.dirname(BOT), "weekly_report.py")) else ""
+    if _wr9:
+        check("周报id透传去重", '"id"] = str(raw[_k])' in _wr9)
+
+    # ---- 2026-12-04：服务端权重纳入决策（第三方刷爆IP） ----
+    _srcW9 = open(os.path.join(BOT, "binance_futures.py"),
+                  encoding="utf-8").read()
+    check("服务端权重头纳入限速决策",
+          "used = max(own, shared, srv)" in _srcW9)
+    check("权重爆表时非保护请求跳过",
+          "跳过非保护请求" in _srcW9 and "保护单不受影响" in _srcW9)
+    check("服务端权重高时不早退放行",
+          "not srv:" in _srcW9)
+
+    # ---- 2026-12-04：巡检告警30分钟限流 + 邮件bot标识 ----
+    _srcZ9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("巡检失败告警30分钟限流",
+          "_pos_check_fail_at" in _srcZ9 and "1800" in _srcZ9)
+    check("查询成功重置失败告警",
+          "self._pos_check_fail_at = 0.0" in _srcZ9)
+    import mailer as _ML9
+    _want_tag9 = "TG2" if "telegram2" in os.path.basename(BOT) else "TG1"
+    _ml9 = _ML9.Mailer(server="", tag=_want_tag9)
+    check("邮件主题带TG1/TG2标识",
+          _ml9._tag_subject("测试").startswith("[" + _want_tag9 + "]"))
+
+    # ---- 2026-12-04：空闲零请求 + 本地无信号提醒 ----
+    check("空闲不再每5分钟查币安",
+          "_idle_check = False" in open(os.path.join(BOT, "trader.py"),
+                                        encoding="utf-8").read())
+    check("无信号提醒邮件已移除",
+          "本提醒不查询币安" not in _srcK9
+          and "no_signal_long" not in _srcK9)
+    check("配置有无信号提醒阈值",
+          "no_signal_alert_min" in open(os.path.join(BOT, "config.py"),
+                                        encoding="utf-8").read())
+
+    # ---- 2026-12-05：服务端权重快照过期 + 无信号提醒移除 ----
+    _srcV9 = open(os.path.join(BOT, "binance_futures.py"),
+                  encoding="utf-8").read()
+    check("服务端权重快照有60秒过期",
+          "_srv_header_at" in _srcV9 and "_srv_at < 60" in _srcV9)
+    check("两处退让都用过期判断",
+          _srcV9.count("getattr(self, \"_srv_header_at\", 0.0)") >= 3)
+
+    # ---- 2026-12-05：dry-run隔离 + 写盘失败不冒泡 + worker兜底 ----
+    check("dry-run state隔离state_dry",
+          'state_dir = "state_dry"' in open(os.path.join(BOT,
+                                       "executor.py"), encoding="utf-8").read())
+    check("pending写盘失败不冒泡",
+          "pending 状态写盘失败" in open(os.path.join(BOT,
+                                    "executor.py"), encoding="utf-8").read())
+    check("风控写盘失败不冒泡",
+          "风控状态写盘失败" in open(os.path.join(BOT,
+                                  "risk.py"), encoding="utf-8").read())
+    check("邮件worker异常兜底",
+          "邮件 worker 处理异常" in open(os.path.join(BOT,
+                                     "mailer.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-05：income分页 + 第二仓下调口径 ----
+    check("income分页推进startTime不重复",
+          "params[\"startTime\"] = _last_t + 1" in open(os.path.join(BOT,
+                                   "binance_futures.py"), encoding="utf-8").read())
+    check("保证金下调同步available给风控",
+          "real_avail = equity - margin" in open(os.path.join(BOT,
+                                   "executor.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-06：TG seen成功后写 + 心跳finally + 重试放宽 ----
+    _srcT9 = open(os.path.join(BOT, "tg_listener.py"), encoding="utf-8").read()
+    check("TG消息回调成功才写seen", "_ok = False" in _srcT9
+          and "if _ok:" in _srcT9)
+    _srcH9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("心跳finally保证刷新", "finally:" in _srcH9
+          and "health.beat" in _srcH9)
+    check("重试队列支持provisional",
+          'info.get("status") not in ("protected", "provisional")' in _srcH9)
+    _srcHz9 = open(os.path.join(BOT, "health.py"), encoding="utf-8").read()
+    check("health多线程server", "ThreadingHTTPServer" in _srcHz9)
+
+    # ---- 2026-12-07：保护阶段捕获所有异常防裸仓 ----
+    check("保护单失败捕获所有异常",
+          "except Exception as e:" in open(os.path.join(BOT,
+                            "executor.py"), encoding="utf-8").read()
+          and "保护单挂单失败" in open(os.path.join(BOT,
+                            "executor.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-07：启动对账 + pending坏记录隔离 + 单字符裸币 ----
+    check("启动后首次对账查裸仓",
+          "_startup_reconcile" in open(os.path.join(BOT, "trader.py"),
+                            encoding="utf-8").read())
+    check("pending坏记录逐条隔离",
+          "已跳过" in open(os.path.join(BOT, "executor.py"),
+                       encoding="utf-8").read())
+    check("单字符裸币开仓", sp.parse("B市價多").kind == sp.OPEN
+          and sp.parse("B市價多").symbol == "BUSDT")
+    check("裸币TP_HIT带币种", sp.parse("BAKE市價多第一止盈觸發").symbol == "BAKEUSDT")
+
+    # ---- 2026-12-07：反向信号豁免skip_new + ch1价位优先 + 日志单轮转 ----
+    _srcR9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("反向信号豁免skip_new拦截",
+          "_reverse_signal" in _srcR9 and "not _reverse_signal" in _srcR9)
+    check("无币种TPSL价位优先于300秒",
+          "if not price_ok:" in _srcR9)
+    _setup9 = os.path.join(BOT, "deploy", "setup.sh")
+    if os.path.exists(_setup9):
+        check("部署脚本不再双重轮转日志",
+              "copytruncate" not in open(_setup9, encoding="utf-8").read()
+              .replace("copytruncate 截断", ""))
+
+    # ---- 2026-12-07：qty精度 + 成本损现价校验 + LOT_SIZE打底 ----
+    from decimal import Decimal as _Dq9
+    _BF9 = _BF8
+    _cq9 = _BF9.BinanceFutures.__new__(_BF9.BinanceFutures)
+    _cq9.offline = True
+    _cq9._filters = {"XUSDT": {"step": _Dq9("1"), "minQty": _Dq9("1"),
+                               "maxQty": None, "qtyPrecision": 0,
+                               "tick": _Dq9("0.01"), "pricePrecision": 2}}
+    _q9 = float(_Dq9(str(119.1)) / _Dq9(str(39.7)))
+    check("qty用Decimal除法不丢档",
+          _cq9.round_qty("XUSDT", _q9) == 3.0,
+          "qty=%s" % _cq9.round_qty("XUSDT", _q9))
+    _srcC9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("成本损校验现价防-2021",
+          "价格还没走够" in _srcC9)
+    check("LOT_SIZE打底用falsy判断",
+          'not f.get("step")' in open(os.path.join(BOT,
+                                     "binance_futures.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-07：改单日志不误导 + 百分比一致 + -4509文案 ----
+    _srcE9 = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()
+    check("改单止盈失败标部分成功", "部分成功(止盈未挂上)" in _srcE9)
+    check("百分比日志通知一致", "sl_pct:+.2f" in _srcE9
+          and "tp_pct:+.2f" in _srcE9)
+    check("-4509不再误导重试补挂", "-4509" in _srcE9
+          and "巡检重试" in _srcE9)
+    check("通知价格无浮点尾巴", "sl_price:.8g" in _srcE9)
+
+    # ---- 2026-12-07：战绩播报过滤 + 编辑消息时效 ----
+    check("战绩播报不误判TP_HIT",
+          sp.parse("今日止盈1️⃣單 #SOL 多單 TP1 +593% 聯繫助理加入會員群").kind == sp.IGNORE)
+    check("真实TP1通知仍识别",
+          sp.parse("#SOL 多單 TP1 已到，移動止損").kind == sp.TP_HIT)
+    check("编辑消息用edit_date算时效",
+          "edit_date" in open(os.path.join(BOT, "tg_listener.py"),
+                         encoding="utf-8").read())
+
+    # ---- 2026-12-07：重启恢复pending开仓上下文 + 裸仓对账 ----
+    _srcZ9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("重启从pending恢复最近开仓",
+          "已从本地状态恢复最近开仓" in _srcZ9
+          and "_last_open_sym = str(_recent_key).upper()" in _srcZ9)
+    check("启动时反向对账查裸仓",
+          "_startup_reconcile" in _srcZ9
+          and "交易所有持仓但本地无 pending" in _srcZ9)
 
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")

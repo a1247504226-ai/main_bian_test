@@ -70,7 +70,8 @@ def build(cfg: Config):
     risk = RiskManager(limits, os.path.join(cfg.state_dir, "daily_stats.json"))
     notifier = TelegramNotifier(cfg.tg_token, cfg.tg_chat_id)
     mailer = Mailer(cfg.smtp_server, cfg.smtp_port, cfg.smtp_user,
-                    cfg.smtp_password, cfg.smtp_to, cfg.smtp_max_retries)
+                    cfg.smtp_password, cfg.smtp_to, cfg.smtp_max_retries,
+                    tag=(getattr(cfg, "mail_tag", "") or getattr(cfg, "service_name", "")))
     watcher = BalanceWatcher(
         mailer, threshold=cfg.balance_alert_threshold,
         step=cfg.balance_alert_step,

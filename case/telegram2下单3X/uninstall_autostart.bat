@@ -14,7 +14,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "TASK=BinanceTGTrader"
+set "TASK=BinanceTGTrader2"
 
 schtasks /query /tn "%TASK%" >nul 2>&1
 if errorlevel 1 (

@@ -104,7 +104,7 @@ DEFAULT_CFG = {
         "sender": "", "password": "", "to": [],
         "server": "smtp.163.com", "port": 465, "use_ssl": True,
         "max_retries": 3,
-        "strategy_label": "BTC动量策略 · SMA50过滤多头 1×做空",
+        "strategy_label": "BTC动量策略 · SMA50过滤 双腿合约 2× 全仓",
         # 邮件标题的短标签：标题刻意做短，避免 QQ 邮箱等客户端截断关键信息。
         # 想改标题前缀就改这里（如 "BTC策略"）；完整策略名仍由 strategy_label 显示在正文。
         "subject_tag": "BTC",
@@ -116,7 +116,12 @@ DEFAULT_CFG = {
         "futures_base": "https://fapi.binance.com",
         "testnet_spot_base": "https://testnet.binance.vision",
         "testnet_futures_base": "https://testnet.binancefuture.com",
-        "symbol": "BTCUSDT", "leverage": 1, "margin_type": "ISOLATED",
+        # ⚠ 这些默认值必须与当前交付策略口径一致（2× 全仓双腿合约），
+        #   否则误删配置文件后全新安装会生成另一套策略：邮件按全仓2×写、
+        #   实际演练却按逐仓1×跑，用户完全看不出口径变了。
+        "symbol": "BTCUSDT", "leverage": 2, "margin_type": "CROSSED",
+        "long_leg": "fut", "auto_live": False, "auto_stop_order": True,
+        "stop_working_type": "MARK_PRICE",
         "min_notional_usdt": 20.0,
         # 持仓期间要不要按当日波动率调仓。默认 False = 只在进场那天定名义，
         # 之后整段持有不动（= 回测口径）。开成 True 等于给策略加「每日再平衡」，
@@ -127,7 +132,7 @@ DEFAULT_CFG = {
         "proxy": "",
     },
     "strategy": {
-        "symbol": "BTCUSDT", "vt": 0.03, "exposure_cap": 1.0, "atr_n": 14,
+        "symbol": "BTCUSDT", "vt": 0.06, "exposure_cap": 2.0, "atr_n": 14,
         "regime_ma": 50,          # 只约束多头：收盘价 > SMA(regime_ma) 才允许做多；0 = 关闭
         "warmup": 60, "cache_max_age_hours": 1,
         "base_capital_usdt": 1000.0,
@@ -328,6 +333,11 @@ def regime_long(bars, sig, ma):
     挡掉「均线下方抄底做多」能明显削回撤（2022 年 -33.0% → -19.6%）；
     而空头本来就靠下跌赚钱，不该被均线挡住 —— 实测「只约束空头」或「双向过滤」都更差。
     """
+    # ⚠ 与回测 E.regime_long 严格对齐：None 视为「用默认 SMA」而不是「关闭过滤」。
+    #   否则配置写成 "regime_ma": null 时，实盘会静默变成无过滤（多开均线下方的多头），
+    #   而回测仍按 SMA50 过滤 —— 实盘信号与回测分叉，回撤改善全部失效。
+    if ma is None:
+        ma = E.REGIME_MA
     if not ma or int(ma) <= 1:
         return list(sig)
     c = [b["close"] for b in bars]
@@ -903,7 +913,7 @@ def build_order_plan(pos, cfg, binance, price):
         # 距现价的百分比也要跟着重算，否则详情卡会显示旧的「距现价 -12%」
         pos["stop_pct"] = ((pos["stop_px"] / price - 1.0) if price > 0 else 0.0)
         pos["entry_px_real"] = _real_entry
-        notes.append("⚠ 止损价已按**实盘成本价** %.2f 重算为 %.2f"
+        notes.append("⚠ 止损价已按【实盘成本价】%.2f 重算为 %.2f"
                      "（若按引擎推演价 %.2f 会算成 %.2f，偏差 %.1f%%）→ 请按 %.2f 挂单。"
                      % (_real_entry, pos["stop_px"], pos["entry_px"], _old_stop,
                         (_old_stop / pos["stop_px"] - 1.0) * 100.0, pos["stop_px"]))
@@ -1003,6 +1013,12 @@ def build_mail_html(res):
     rma = cfg["strategy"].get("regime_ma", 0)
     regime_txt = ("SMA%d 只约束多头（收盘价在均线下方时不开多、空头照做）" % int(rma)
                   if rma else "无长期均线过滤")
+    # 均线周期从配置取，别硬编码 10/30 —— 改了 primary_set 后标题/卡片要跟着变
+    _pset = cfg["strategy"].get("primary_set") or [10, 30]
+    try:
+        _fast, _slow = int(_pset[0]), int(_pset[1])
+    except Exception:
+        _fast, _slow = 10, 30
     _ss = float(cfg["strategy"].get("short_stop") or 0.0)
     _ls = float(cfg["strategy"].get("long_stop") or 0.0)
     if _ss > 0 and _ls > 0:
@@ -1332,6 +1348,7 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
 <div class="wrap" style="max-width:680px;margin:0 auto;padding:20px 14px 40px">
 
 %(banner)s
+%(env_banner)s
 
 <div style="background:#fff;border-radius:12px;padding:16px 18px">
   <div style="font-size:18px;font-weight:800;color:#1c2833">BTC 日线趋势策略 · 每日检测</div>
@@ -1385,6 +1402,18 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
 </div>
 
 </div></body></html>""" % {
+        # 环境横幅：主网/测试网必须一眼分清，否则切到实盘后邮件措辞和演练一模一样，
+        # 用户分不清刚才那笔是虚拟币还是真金白银（上主网前的真实风险）。
+        # 用 strict_bool，和 Binance 客户端的环境判定完全一致（避免 "false" 字符串误判）。
+        "env_banner": (
+            ('<div style="background:#fff1f0;border:2px solid #e74c3c;border-radius:10px;'
+             'padding:12px 16px;margin-bottom:12px;font-size:14px;font-weight:700;color:#c0392b">'
+             '⚠ 实盘主网（MAINNET）· 真金白银 — 本邮件涉及真实资金，请仔细核对</div>')
+            if not strict_bool((cfg.get("binance") or {}).get("use_testnet", True),
+                               "binance.use_testnet", default=True) else
+            ('<div style="background:#f4f6f8;border-radius:8px;padding:8px 14px;'
+             'margin-bottom:12px;font-size:12px;color:#7f8c8d">'
+             '测试网（TESTNET）· 虚拟资金，不涉及真实资产</div>')),
         "banner": banner, "muted": C_MUTED, "sym": sym,
         "bar": res["bar_date"], "close": res["close"], "gen": fdt(),
         # 代码版本 = 本文件的最后修改时间：换机器/换副本后一眼能看出
@@ -1437,7 +1466,7 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
         "adv_txt": "%.1f%%" % (pos["adverse"] * 100),
         "row": pos_row(pos, (("当前信号（空仓中）" if pos["dir"] == 0 else "当前信号（未参与）")
                              if pending else "当前策略")),
-        "detail": detail_card(pos, "混合载体 · 双均线 10/30", extra),
+        "detail": detail_card(pos, "混合载体 · 双均线 %d/%d" % (_fast, _slow), extra),
         "orders": orders_html, "warn": warn,
         "recent": recent,
     }
@@ -1477,13 +1506,25 @@ def send_mail(cfg, subject, html):
                                  local_hostname="localhost")
                 s.starttls(context=ctx)
             s.login(em["sender"], em["password"])
-            s.sendmail(em["sender"], em["to"], msg.as_string())
+            # sendmail 返回「被拒收件人」字典：多收件人时部分被拒不抛异常。
+            # 旧代码丢弃它 → 误报「已发送至全部」+ 写 last_mailed_bar → 被拒者永不补发。
+            refused = s.sendmail(em["sender"], em["to"], msg.as_string())
             delivered = True
             try:
                 s.quit()
             except Exception:
                 # 信已经交出去了，收尾断开失败不能算失败，更不能触发重发
                 pass
+            if refused:
+                ok_list = [x for x in em["to"] if x not in refused]
+                bad_list = list(refused.keys())
+                if not ok_list:
+                    # 全部被拒 = 发送失败，让上层重试/告警，别写「已发」
+                    last_err = "所有收件人被拒：%s" % ", ".join(bad_list)
+                    log("  ✘ %s" % last_err)
+                    continue
+                return True, ("已发送至 %s；⚠ 被拒未送达：%s"
+                              % (", ".join(ok_list), ", ".join(bad_list)))
             return True, "已发送至 " + ", ".join(em["to"])
         except Exception as e:
             if delivered:
@@ -1572,6 +1613,15 @@ def release_mail_slot(path):
     if not path:
         return
     try:
+        if not os.path.exists(path):
+            return
+        # 只删「自己创建的」锁：若本进程卡了超过僵尸超时、锁已被另一副本接管，
+        # 无条件删会把别人的锁删掉 → 第三个进程进来 = 同日线三封重复邮件。
+        # 这和 btc_trade.release_lock() 的 owner 校验是对称的。
+        with open(path, encoding="utf-8") as f:
+            content = f.read()
+        if ("pid=%d" % os.getpid()) not in content:
+            return
         os.remove(path)
     except Exception:
         pass
@@ -1678,7 +1728,14 @@ def doctor():
     # ---------------------------------------------------------------- 结论
     log("")
     log("【4】结论")
-    if n_task > 1:
+    if n_task == 0:
+        # ⚠ 扫到 0 个任务 ≠ 一切正常：Linux 没有 PowerShell、_ps 直接返回空，
+        #   n_task 必然是 0；Windows 上没装任务也是 0。旧代码把 0 并进「正常」，
+        #   在 Linux 上永远报「只有一份副本一个任务」，是假结论。
+        log("      ? 没扫到任何计划任务（可能未安装，或非 Windows / 无 PowerShell 时无法枚举）。")
+        log("        若本机应当在跑定时任务，请手动确认：Linux 用 `crontab -l`，")
+        log("        Windows 用「任务计划程序」看有没有 BTC_Strategy_DailyCheck。")
+    elif n_task > 1:
         log("      ✘ 本机有 %d 个计划任务在跑本策略 —— 每个任务都会发一封邮件，这就是重复的来源。" % n_task)
         log("        只留一个：任务计划程序里删掉多余的，或用「卸载定时任务.bat」删完再重新装一次。")
     elif n_task == 1:
@@ -1686,7 +1743,7 @@ def doctor():
     if n_copy > 1:
         log("      ✘ 本机有 %d 份策略副本 —— 如果它们各自都装了计划任务，就会各发一封。" % n_copy)
         log("        留一份最新的，其余删掉（或至少删掉它们的计划任务）。")
-    if n_task <= 1 and n_copy <= 1:
+    if n_task == 1 and n_copy <= 1:
         log("      · 本机只有一份副本、一个任务。若仍然收到两封，第二封来自另一台机器")
         log("        （那台机器上的计划任务也要卸掉），或者来自邮箱侧的自动转发/分类。")
     log("")
@@ -1706,6 +1763,10 @@ def main():
     refresh = "--refresh" in argv
     reset = "--reset-state" in argv
     force_mail = "--force-mail" in argv
+    # --testnet：强制连测试网（和 btc_trade.py 一致）。不解析会导致
+    # 「--testnet --live 以为在练手、实际连主网真下单」—— 和 use_testnet 的 strict_bool
+    # 修复同属环境误判，必须在此覆盖。None = 用配置值。
+    testnet_override = True if "--testnet" in argv else None
     json_out = None
     if "--json" in argv:
         try:
@@ -1768,14 +1829,21 @@ def main():
     prev_pos = state.get("position") or (state.get("positions") or {}).get("a") or {}
 
     # 「从下一笔开始参与」：配置打开且还没开始 → 当前这笔不算你的，账户就是本金
-    want_pending = bool(st.get("participate_from_next_trade", False))
+    # 用 strict_bool：bool("false")==True 会把「从当前这笔参与」误判成「尚未参与」，
+    # 导致账户现值/邮件记账全错（和 enabled/auto_live 的同类坑）。
+    want_pending = strict_bool(st.get("participate_from_next_trade", False),
+                               "strategy.participate_from_next_trade", default=False)
     participating = bool(state.get("participating", not want_pending))
     pending = want_pending and not participating
 
+    _pset = cfg["strategy"].get("primary_set") or [10, 30]
+    _rma = cfg["strategy"].get("regime_ma", 0)
+    _ma_txt = ("EMA %d/%d" % (int(_pset[0]), int(_pset[1])))
+    _reg_txt = ("+ SMA%d 只约束多头" % int(_rma)) if _rma else ""
     log("=" * 100)
     log(" BTC 日线趋势策略 · 每日检测")
-    log(" 唯一方案：双均线 EMA 10/30 + SMA50 只约束多头 + 空头 %d× %s（无现货）"
-        % (int(float(cfg["binance"]["leverage"])), E.MARGIN_CN))
+    log(" 唯一方案：双均线 %s %s + 空头 %d× %s（无现货）"
+        % (_ma_txt, _reg_txt, int(float(cfg["binance"]["leverage"])), E.MARGIN_CN))
     log("=" * 100)
     log("")
 
@@ -1800,7 +1868,7 @@ def main():
     clock_off = 0
     try:
         import btc_trade as T
-        clock_off = T.Binance(cfg).sync_time()
+        clock_off = T.Binance(cfg, testnet_override).sync_time()
     except Exception as e:
         log("      （时钟校准跳过：%s）" % e)
     if abs(clock_off) > 600000:
@@ -1846,7 +1914,19 @@ def main():
     # ---- 信号 ----
     log("[2/6] 计算当前信号")
     rma = st.get("regime_ma", 0)
-    fast, slow = st["primary_set"]
+    if rma is None:                 # 显式 null：与回测一致按默认 SMA 处理（regime_long 内部也这么做）
+        rma = E.REGIME_MA
+    # ⚠ 必须转 int：配置若写成 ["10","30"]（JSON 手滑带引号），config_problems
+    #   会因为自己做了 int() 而放行，但这里直接解包会把字符串传进 ema() →
+    #   `len < "10"` 抛 TypeError，整个检测崩掉、邮件也发不出（静默失联）。
+    #   而信号计算发生在 config_problems 检查之前，拦不住。这里显式转 + 兜底。
+    try:
+        fast, slow = int(st["primary_set"][0]), int(st["primary_set"][1])
+    except (KeyError, IndexError, TypeError, ValueError) as _e:
+        log("      ✘ 配置 strategy.primary_set 非法（%r）：%s"
+            % (st.get("primary_set"), _e))
+        log("        应为两个整数，例如 [10, 30]。本次不下单。")
+        return 1
     sig = regime_long(bars, E.sig_ema_cross(bars, fast, slow), rma)
     log("      参数：双均线 EMA %d/%d" % (fast, slow))
     if rma:
@@ -1992,7 +2072,8 @@ def main():
     # 否则用户只看到「脚本崩了」，根本不知道是配置写错了。
     bnc = None
     try:
-        bnc = T.Binance(cfg)
+        # 传 testnet_override：--testnet 必须真正覆盖配置，否则会误连主网真下单。
+        bnc = T.Binance(cfg, testnet_override)
     except Exception as e:
         log("      ✘ 下单模块初始化失败：%s" % e)
         log("        → 本次不下单，邮件照发。请检查 monitor_config.json 的 binance.symbol。")
@@ -2065,6 +2146,7 @@ def main():
     #      同一台机器上就算有两份策略副本、两个计划任务同时跑，也只有一份能发出去
     mailed_bar = state.get("last_mailed_bar")
     dup = (mailed_bar == res["bar_date"]) and not force_mail
+    skip_state_save = False   # 被本机其他副本抢先发信时置 True，避免旧 state 覆盖新值
 
     if no_mail:
         ok, info = False, "已跳过（--no-mail）"
@@ -2085,6 +2167,7 @@ def main():
             log("  ✘ " + info)
             log("  占用者：%s" % owner)
             log("  想只留一份：删掉多余的文件夹，或删掉多余的计划任务。")
+            skip_state_save = True   # 本进程什么都没做，别用旧 state 覆盖别人的
         else:
             log("正在发送邮件 ...")
             ok, info = send_mail(cfg, subject, mail_html)
@@ -2105,7 +2188,10 @@ def main():
     if changes:
         state.setdefault("alerts", []).append({"at": fdt(), "changes": changes})
         state["alerts"] = state["alerts"][-50:]
-    save_state(state)
+    # ⚠ 被本机其他副本抢先发信时，本进程的 state 是启动时加载的旧值，
+    #   落盘会把人家刚写的 last_mailed_bar 覆盖回去 → 后续重跑重复发信。跳过。
+    if not skip_state_save:
+        save_state(state)
 
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as f:
