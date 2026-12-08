@@ -776,12 +776,21 @@ class TPSLBuffer:
             b["relaxed"] = True
         b["ts"] = time.time()
         b["retry"] = b.get("retry", 0) + 1
+        # 2026-12-08：必须指数退避！旧版 ready() 无退避 → housekeeping 每
+        # 15 秒就重试一次，每次 amend 242 权重：1 个币 = 968 权重/分钟，
+        # 3 个币 = 2904/分钟直接打满 IP 权重（用户「一天三四单却刷爆」的
+        # 真相：不是正常下单，是失败重试风暴）。
+        # 退避 30s → 60s → 120s → 240s（上限 300s）。
+        _r = b["retry"]
+        b["next_try_at"] = time.time() + min(30 * (2 ** max(0, _r - 1)), 300)
         self._buf[symbol] = b
 
     def ready(self):
-        """tp 和 sl 都齐了的，供重试"""
+        """tp 和 sl 都齐了、且已过退避时间的，供重试"""
+        now = time.time()
         return {s: dict(b) for s, b in self._buf.items()
-                if b.get("tp") is not None and b.get("sl") is not None}
+                if b.get("tp") is not None and b.get("sl") is not None
+                and now >= b.get("next_try_at", 0)}
 
     def drop(self, symbol: str):
         self._buf.pop(symbol, None)

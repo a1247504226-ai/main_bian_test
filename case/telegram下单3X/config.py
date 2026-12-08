@@ -95,7 +95,11 @@ class Config:
     max_signal_age_sec: int = 600
     # 巡检查真实持仓的间隔（秒）。只在有待管理仓位时才查，
     # 空闲时一个币安请求都不发。默认 5 分钟
-    pos_check_interval: int = 300
+    # 2026-12-08：默认 3 小时（原 5 分钟 → 1 小时 → 3 小时）。
+    # 用户口径：启动时必对一次（_startup_reconcile），开仓后再对一次
+    # （_force_reconcile），之后靠 TG 消息驱动；静默期 3 小时对账足够。
+    # 每次查 positionRisk 权重 5，3 小时 = 一天 8 次 = 40 权重，极省。
+    pos_check_interval: int = 10800
     # 启动时是否查一次现有持仓（1 次请求）。默认关闭：启动完全零请求，
     # 想看重启后还有哪些仓，改成 true
     print_positions_on_start: bool = False

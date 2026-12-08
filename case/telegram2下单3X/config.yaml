@@ -118,7 +118,7 @@ health_ping_interval: 0
 
 # 后台巡检：只有「有待管理仓位」时才查币安，空闲时零请求
 # 有仓位时多久查一次真实持仓（秒），用来清理已被条件单平掉的仓位
-pos_check_interval: 300         # 5 分钟
+pos_check_interval: 10800       # 3 小时（启动/开仓各对一次，之后静默期3小时对账）
 # 启动时打印一次现有持仓（会发 1 次请求）。默认 false = 启动完全不碰币安
 # 想重启后确认还有哪些仓没平，改成 true
 print_positions_on_start: false
