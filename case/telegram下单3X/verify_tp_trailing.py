@@ -1284,6 +1284,109 @@ async def main():
           "_startup_reconcile" in _srcZ9
           and "交易所有持仓但本地无 pending" in _srcZ9)
 
+    # ---- 2026-12-08：首次对账失败可重试 + msg_age时钟校正 ----
+    check("首次对账成功后才消费标志",
+          "_startup_reconcile = False" in open(os.path.join(BOT,
+                            "trader.py"), encoding="utf-8").read()
+          and "查询成功" in open(os.path.join(BOT, "trader.py"),
+                              encoding="utf-8").read())
+    check("msg_age用时间偏移校正",
+          "_msg_age += _off / 1000.0" in open(os.path.join(BOT,
+                            "trader.py"), encoding="utf-8").read())
+    check("msg_age负值clamp到0",
+          "if self._msg_age < 0:" in open(os.path.join(BOT,
+                            "trader.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：平仓余额跨档 + 复用equity ----
+    _srcEx9 = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()
+    check("主动平仓检查余额跨档",
+          'self._check_balance(f"平仓 {sym}", bal["total"])' in _srcEx9)
+    check("余额检查可复用equity省权重",
+          "def _check_balance(self, context: str = \"\", equity: float = None)" in _srcEx9)
+    _srcTr9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("交易所平仓检查余额跨档",
+          '交易所止盈/止损平仓 {sym}", bal["total"]' in _srcTr9)
+
+    # ---- 2026-12-08：撤单未确认告警状态化去重 ----
+    check("撤单未确认告警只发一次",
+          "_cancel_unconfirmed_warned" in open(os.path.join(BOT,
+                                  "executor.py"), encoding="utf-8").read()
+          and "本轮不重复" in open(os.path.join(BOT,
+                                  "executor.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：撤单失败根因诊断日志 ----
+    check("撤单诊断日志-快照与错误码",
+          "[CANCEL_DIAG]" in open(os.path.join(BOT,
+                             "binance_futures.py"), encoding="utf-8").read()
+          and "撤单前 algo 快照" in open(os.path.join(BOT,
+                             "binance_futures.py"), encoding="utf-8").read())
+    check("撤单诊断日志-确认轮次",
+          "撤单确认第" in open(os.path.join(BOT,
+                        "executor.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：撤单/市价单标urgent防权重跳过 ----
+    _srcU9 = open(os.path.join(BOT, "binance_futures.py"),
+                  encoding="utf-8").read()
+    check("撤algo单标urgent",
+          'DELETE", "/fapi/v1/algoOrder",' in _srcU9
+          and 'urgent=True)' in _srcU9)
+    check("撤普通单标urgent",
+          'DELETE", "/fapi/v1/allOpenOrders",' in _srcU9)
+    check("市价单标urgent",
+          'POST", "/fapi/v1/order", params, urgent=True' in _srcU9)
+
+    # ---- 2026-12-08：权重上限从exchangeInfo动态读 ----
+    check("权重上限动态读取",
+          "rateLimitType" in open(os.path.join(BOT,
+                        "binance_futures.py"), encoding="utf-8").read()
+          and "WEIGHT_LIMIT_1M = _lim" in open(os.path.join(BOT,
+                        "binance_futures.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：权重告警枚举本机进程 ----
+    check("权重告警枚举本机进程",
+          "权重诊断" in open(os.path.join(BOT,
+                       "binance_futures.py"), encoding="utf-8").read()
+          and "wmic" in open(os.path.join(BOT,
+                       "binance_futures.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：权重告警区分本机bot/外部 ----
+    check("权重告警打印本机账本合计",
+          "本机共享账本" in open(os.path.join(BOT,
+                          "binance_futures.py"), encoding="utf-8").read()
+          and "本机以外的程序" in open(os.path.join(BOT,
+                          "binance_futures.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：对账结果日志 ----
+    check("对账打印pending与交易所仓位",
+          "对账结果：pending" in open(os.path.join(BOT,
+                            "trader.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：对账间隔默认1小时 + 开仓后强制对账 ----
+    from config import Config as _Cfg9
+    check("对账间隔默认3小时", _Cfg9().pos_check_interval == 10800,
+          "interval=%s" % _Cfg9().pos_check_interval)
+    check("开仓后强制对账",
+          "_force_reconcile" in open(os.path.join(BOT,
+                         "trader.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：移损轻量路径省权重 + 现价校验 ----
+    _srcE10 = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()
+    check("移损轻量路径存在", "移损(轻量)" in _srcE10)
+    check("amend存保护单号", '"sl_order_id": sl_id or ""' in _srcE10)
+    check("amend现价校验防立即触发", "会立即触发，拒绝改单" in _srcE10)
+    check("单撤algo方法", "def cancel_algo" in open(os.path.join(BOT,
+                            "binance_futures.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-08：重试退避防权重风暴 ----
+    from signal_parser import TPSLBuffer as _TB9
+    _tb = _TB9()
+    _tb.restore("X", tp=1.0, sl=2.0, tp_all=[1.0], relaxed=True)
+    check("重试立即不放行(有退避)", not _tb.ready())
+    check("重试带next_try_at", "next_try_at" in str(_tb.pending()))
+    check("业务性错误不重试",
+          "_permanent_amend_err" in open(os.path.join(BOT,
+                        "trader.py"), encoding="utf-8").read())
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1

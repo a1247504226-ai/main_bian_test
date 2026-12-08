@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-07.7"
+BUILD = "2026-12-08.13"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -143,6 +143,8 @@ class Trader:
         # 2026-12-04：无信号提醒基准（任意消息更新）与启动时间兜底
         self._last_any_signal_ts: float = 0.0
         self._start_ts: float = time.time()
+        # 开仓后强制下一次巡检对账（配合 1 小时长间隔，避免新仓等太久）
+        self._force_reconcile: bool = False
         self._no_signal_alerted: bool = False
         # 当前消息的「发出到处理」秒数（None = 不知道，回放/CLI 场景）
         self._msg_age: Optional[float] = None
@@ -267,6 +269,17 @@ class Trader:
                     if msg_dt.tzinfo is None:
                         msg_dt = msg_dt.replace(tzinfo=timezone.utc)
                     self._msg_age = (datetime.now(timezone.utc) - msg_dt).total_seconds()
+                    # 2026-12-08：用币安服务器时间偏移校正本机墙钟——本机
+                    # 快/慢十几分钟时会把正常信号误判过期（或不判过期）。
+                    # 负 age（消息来自「未来」）clamp 到 0，避免时效保护被绕过。
+                    _off = getattr(getattr(self.ex, "c", None),
+                                   "_time_offset", 0) or 0
+                    # _time_offset = 币安服务器时间 - 本机时间（毫秒）。
+                    # 本机快690秒时 _off=-690000，正确 age = msg_age + (-690)。
+                    if _off:
+                        self._msg_age += _off / 1000.0
+                    if self._msg_age < 0:
+                        self._msg_age = 0.0
                 except Exception:
                     self._msg_age = None
             ev = sp.parse(text)
@@ -578,9 +591,22 @@ class Trader:
             # 失败/跳过的信号不写，否则会把已有仓位的止盈止损顶掉（实盘 bug）。
             self._last_open_sym = sym
             self._last_open_ts = self._now()
+            # 2026-12-08：对账间隔改为 1 小时后，新仓最坏要等 1 小时才第一次
+            # 对账确认。开仓成功后置标志，让下一轮巡检验立即对账一次
+            # （确认仓位真在、保护单真挂上），之后回到 1 小时间隔。
+            self._force_reconcile = True
         else:
             self.stats["fail"] += 1
             log.error("开仓失败 %s %s: %s", sym, ev.direction, r.error)
+
+    @staticmethod
+    def _permanent_amend_err(err) -> bool:
+        """2026-12-08：判断改单错误是否为「重试必然失败」的业务性错误。
+        -4509 TIF 不支持 closePosition TP、-1121 无效symbol、-4131 杠杆
+        等，重试只是白烧权重（每次 242），必须直接放弃并告警。
+        """
+        e = str(err or "")
+        return any(k in e for k in ("-4509", "-1121", "-4131", "-4164"))
 
     async def _handle_tpsl(self, ev: sp.ParsedEvent):
         # 2026-12-03：断线补发的旧 TPSL 会把现仓止损改成过期价位，拦掉。
@@ -1470,6 +1496,15 @@ class Trader:
                         if r.ok:
                             self.buf.drop(sym)
                             self.stats["amend"] += 1
+                        elif self._permanent_amend_err(r.error):
+                            # 2026-12-08：业务性错误（-4509 TIF不支持等）
+                            # 重试必然失败，直接放弃，省下每轮 242 权重。
+                            self.buf.drop(sym)
+                            self.ex._critical(
+                                f"⚠️ {sym} 改单遇业务性错误，重试无意义已放弃\n"
+                                f"   {r.error}\n"
+                                f"   仓位仍有止损保护，请手动 amend",
+                                key=f"amend_perm_{sym}")
                         else:
                             self.buf.restore(sym, data["tp"], data["sl"],
                                              data.get("tp_all"), relaxed)
@@ -1483,6 +1518,9 @@ class Trader:
                   _be_retry = getattr(self, "_be_retry", {})
                   for sym in list(_be_retry)[:3]:
                     item = _be_retry[sym]
+                    # 2026-12-08：指数退避，避免每 15 秒重试一次把权重打满
+                    if time.time() < item.get("next_try_at", 0):
+                        continue
                     info = self.ex.pending.get(sym) or {}
                     # 2026-12-06：放宽到 provisional —— profit_move 已支持
                     # 兜底仓（用 prov_sl/prov_tp），它失败入队后若这里仍只认
@@ -1501,13 +1539,23 @@ class Trader:
                     except Exception as e:
                         log.warning("保本重试 %s 异常: %s", sym, e)
                         item["retry"] = item.get("retry", 0) + 1
+                        item["next_try_at"] = time.time() + min(
+                            30 * (2 ** max(0, item["retry"] - 1)), 300)
                         continue
                     if r.ok:
                         _be_retry.pop(sym, None)
                         self.stats["trail"] += 1
                         self.ex._alert(f"🔒 {sym} 保本移损重试成功")
+                    elif self._permanent_amend_err(r.error):
+                        _be_retry.pop(sym, None)
+                        self.ex._critical(
+                            f"⚠️ {sym} 保本移损遇业务性错误，已放弃重试\n"
+                            f"   {r.error}", key=f"be_perm_{sym}")
                     else:
                         item["retry"] = item.get("retry", 0) + 1
+                        # 2026-12-08：指数退避 30/60/120 秒，防重试风暴
+                        item["next_try_at"] = time.time() + min(
+                            30 * (2 ** max(0, item["retry"] - 1)), 300)
                         if item["retry"] > 3:
                             _be_retry.pop(sym, None)
                             self.ex._critical(
@@ -1532,20 +1580,40 @@ class Trader:
                 # 提醒（见下方 _no_signal 块），完全不碰 API。
                 # 真正需要查持仓的是有 active 仓时的对账，保留。
                 _idle_check = False
+                _force_rc = getattr(self, "_force_reconcile", False)
                 if (not self.ex.dry_run
-                        and (active or _startup_reconcile)
-                        and now - last_pos_check >= self.cfg.pos_check_interval):
+                        and (active or _startup_reconcile or _force_rc)
+                        and (_force_rc
+                             or now - last_pos_check >= self.cfg.pos_check_interval)):
                     last_pos_check = now
-                    _startup_reconcile = False   # 首次对账已执行，恢复零请求
                     api_calls += 1
                     try:
                         # 2026-12-04：同步 HTTP 会阻塞事件循环（权重排队最多
                         # 65 秒），期间收不到 TG 消息 → 漏单。丢到线程里跑。
                         all_pos = await asyncio.to_thread(self.ex.c.get_positions)
+                        # 2026-12-08：必须在【查询成功】后才消费首次对账标志。
+                        # 放在 try 之前时，首次查询失败（权重爆表/网络错）
+                        # 标志就被清掉，之后 active 空 → 永不重试 → 崩溃窗口
+                        # 留下的裸仓永远不会被发现。
+                        _startup_reconcile = False
+                        self._force_reconcile = False
                         # 2026-12-04：成功查到持仓 → 重置失败告警计时，
                         # 下次真出问题还能立刻通知。
                         self._pos_check_fail_at = 0.0
                         live = {p["symbol"] for p in all_pos}
+                        # 2026-12-08：对账结果必须打出来！以前只在异常（裸仓）
+                        # 时打日志，正常时静默 → 用户看到「每5分钟查一次
+                        # positionRisk」却不知道查到了什么，误以为在空转。
+                        # 现在明确列出：pending 里有哪些、交易所实际有哪些。
+                        _only_p = active - live
+                        _only_l = live - active
+                        log.info("对账结果：pending %d 个%s | 交易所 %d 个%s%s",
+                                 len(active),
+                                 f"({','.join(sorted(active)[:5])})" if active else "",
+                                 len(live),
+                                 f"({','.join(sorted(live)[:5])})" if live else "",
+                                 (f" | pending多出:{','.join(sorted(_only_p)[:5])}"
+                                  if _only_p else ""))
                         # 清理已恢复的：仓位进入 pending 或已平掉 → 移出去重集合，
                         # 这样同一币以后再出现无管理仓时还能告警。
                         self._unmanaged_warned &= (live - active)
@@ -1626,6 +1694,14 @@ class Trader:
                                     info.get("tp"), bal["total"],
                                     info.get("provisional_sl"),
                                     info.get("provisional_tp"))
+                            # 2026-12-08：交易所止盈止损平仓也是余额跨档事件，
+                            # 以前只有开仓才调 _check_balance，主动平仓也不调，
+                            # 这条主要离场路径跨档从不提醒（+2000u 那档永远不报）。
+                            try:
+                                self.ex._check_balance(
+                                    f"交易所止盈/止损平仓 {sym}", bal["total"])
+                            except Exception:
+                                pass
                             self.ex.pending.remove(sym)
                     except Exception as e:
                         # 连接类错误限流：连不上时不要每轮刷一条
@@ -1760,7 +1836,13 @@ async def run_live(cfg: Config, trader: Trader):
             # 启动连不上币安不影响监听；真正下单时会重试
             log.debug("启动查询持仓失败: %s", e)
     else:
-        print("启动零请求模式：无信号时不连币安（有信号下单时才连）")
+        # 2026-12-08：措辞改准确——启动后 15 秒会对账一次（查持仓），
+        # 之后静默期按 pos_check_interval（默认3小时）对账，不是"零请求"。
+        _iv = cfg.pos_check_interval
+        _iv_s = (f"{_iv // 3600}小时" if _iv >= 3600 and _iv % 3600 == 0
+                 else f"{_iv // 60}分钟" if _iv >= 60 else f"{_iv}秒")
+        print(f"启动零请求模式：启动后15秒对账1次，之后静默期每{_iv_s}"
+              f"对账1次（有信号时随消息实时处理）")
         print()
 
     health.start(cfg.health_port)

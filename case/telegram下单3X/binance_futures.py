@@ -545,17 +545,48 @@ class BinanceFutures:
         except (TypeError, ValueError):
             return
         own = self._w_trim(now)
+        # 2026-12-08：同时给出「共享账本合计」（含另一个 bot 的用量）。
+        # 旧版只打 own，用户看到「本进程5、服务端1928」无法判断是另一个
+        # bot 还是出口 IP 上第三方。三个数一摆，责任一目了然。
+        try:
+            shared = self._shared_book.read(now) if self._shared_book else 0
+        except Exception:
+            shared = 0
         ratio = n / WEIGHT_LIMIT_1M * 100
         # 80% 以下正常波动，不刷日志
         if n < WEIGHT_LIMIT_1M * 0.8:
             return
         if own * 4 < n:
             # 自己几乎没用量，服务端却很高 → 同一 IP 上有别的程序/机器
+            # 共享账本（两个 bot 合计）能解释大部分 → 本机；否则是外部
+            _who = ("本机两个 bot 合计" if shared >= n * 0.8
+                    else "本机以外的程序/共享出口 IP")
             log.warning(
-                "API 权重 %d/%d（%.0f%%），但本进程近 60 秒只用了 %d —— "
-                "消耗不是本进程产生的。请确认没有重复启动（start.bat + 开机自启各一个），"
-                "或同一个出口 IP 上还有别的机器在跑",
-                n, WEIGHT_LIMIT_1M, ratio, own)
+                "API 权重 %d/%d（%.0f%%）：本进程 %d，本机共享账本 %d"
+                "（含另一个 bot），差额 %d 来自【%s】。"
+                "若 shared 也很小，说明是代理出口 IP 上别的用户/机器在刷"
+                "（127.0.0.1 代理的上游节点可能是共享的）",
+                n, WEIGHT_LIMIT_1M, ratio, own, shared,
+                max(0, n - max(own, shared)), _who)
+            # 2026-12-08：直接列出本机所有相关进程（PID/启动时间/命令行），
+            # 一锤定音定位「是不是重复启动」。只在告警时执行（60秒一次）。
+            try:
+                import subprocess
+                _ps = subprocess.run(
+                    ["wmic", "process", "where",
+                     "name='python.exe' or name='pythonw.exe'",
+                     "get", "ProcessId,CreationDate,CommandLine", "/format:csv"],
+                    capture_output=True, text=True, timeout=5).stdout
+                _lines = [ln.strip() for ln in _ps.splitlines()
+                          if ln.strip() and ("trader" in ln.lower()
+                                             or "python" in ln.lower())][:12]
+                log.warning("[权重诊断] 本机 python 进程(最多12条): %s", _lines)
+                # 共享权重账本里记录的「其他进程」用量
+                if self._shared_book:
+                    log.warning("[权重诊断] 共享权重账本路径: %s",
+                                getattr(self._shared_book, "path", "?"))
+            except Exception as e:
+                log.debug("枚举本机进程失败: %s", e)
         else:
             log.warning("API 权重 %d/%d（%.0f%%）已超 90%%，本进程近 60 秒用了 %d。"
                         "近 60s 请求: %s",
@@ -732,6 +763,27 @@ class BinanceFutures:
         if self._info_loaded:
             return
         data = self._request("GET", "/fapi/v1/exchangeInfo", signed=False)
+        # 2026-12-08：从 exchangeInfo 动态读取 REQUEST_WEIGHT 上限。
+        # 测试网与主网限制可能不同，硬编码 2400 会让权重诊断失真
+        # （日志明明是 TESTNET 却按主网 2400 判"超限"）。
+        global WEIGHT_LIMIT_1M
+        try:
+            for _rl in data.get("rateLimits", []):
+                if (_rl.get("rateLimitType") == "REQUEST_WEIGHT"
+                        and _rl.get("interval") == "MINUTE"):
+                    _lim = int(_rl.get("limit") or 0)
+                    if _lim > 0:
+                        global WEIGHT_SOFT_LIMIT
+                        WEIGHT_LIMIT_1M = _lim
+                        # 软上限 = 硬上限 - 600 余量（与默认值同策略）
+                        WEIGHT_SOFT_LIMIT = max(1, _lim - 600)
+                        log.info("从 exchangeInfo 读到权重上限 %d/分钟"
+                                 "（%s）", _lim,
+                                 "测试网" if self.testnet else "主网")
+                        break
+        except Exception as e:
+            log.debug("读取权重上限失败，沿用默认 %d: %s",
+                      WEIGHT_LIMIT_1M, e)
         for s in data["symbols"]:
             sym = s["symbol"]
             f = {"step": None, "tick": None, "minQty": None,
@@ -1135,7 +1187,9 @@ class BinanceFutures:
             params.pop("positionSide", None)
 
         try:
-            r = self._request("POST", "/fapi/v1/order", params)
+            # 2026-12-08：市价单含开仓/紧急平仓，属保护操作，必须 urgent，
+            # 否则权重爆表时被跳过 → 仓位已开却没下成单/平不掉。
+            r = self._request("POST", "/fapi/v1/order", params, urgent=True)
             if not isinstance(r, dict):
                 # HTTP 200 空 body：不能当成功，更不能让调用方 .get() 崩
                 raise BinanceError(-1,
@@ -1169,7 +1223,7 @@ class BinanceFutures:
                         params["reduceOnly"] = "true"
                 log.warning("持仓模式判断有误(-4061)，按%s模式重试 %s",
                             "双向" if self._dual_side else "单向", client_order_id)
-                r = self._request("POST", "/fapi/v1/order", params)
+                r = self._request("POST", "/fapi/v1/order", params, urgent=True)
                 self._invalidate()
                 return r
             if e.code == -4116:
@@ -1345,33 +1399,86 @@ class BinanceFutures:
         """
         sym = symbol.upper()
         out: Dict[str, Any] = {}
+        # 2026-12-08：[CANCEL_DIAG] 撤单失败根因诊断日志。
+        # 只在【有 algo 单要撤】或【撤单失败】时打，正常无挂单不刷屏。
         try:
+            # 2026-12-08：同样必须 urgent——改单前撤旧普通挂单也是保护操作。
             out["regular"] = self._request("DELETE", "/fapi/v1/allOpenOrders",
-                                           {"symbol": sym})
+                                           {"symbol": sym}, urgent=True)
+            log.debug("[CANCEL_DIAG] %s 撤普通单 OK", sym)
         except BinanceError as e:
             # -2011 没有挂单，属正常
             if e.code != -2011:
-                log.warning("%s 撤普通单失败: %s", sym, e)
+                log.warning("[CANCEL_DIAG] %s 撤普通单失败 code=%s http=%s msg=%s",
+                            sym, e.code, getattr(e, "http_status", None), e)
+        algos = []
         try:
             algos = self._algo_list(
                 self._request("GET", "/fapi/v1/openAlgoOrders", {"symbol": sym},
                               urgent=True))
-            n = 0
-            for a in algos:
-                aid = a.get("algoId")
-                if not aid:
-                    continue
-                try:
-                    self._request("DELETE", "/fapi/v1/algoOrder",
-                                  {"symbol": sym, "algoId": aid})
-                    n += 1
-                except BinanceError as e:
-                    log.warning("%s 撤 algo %s 失败: %s", sym, aid, e)
-            out["algo_cancelled"] = n
+            # 打印撤单前的完整快照：type/algoId/triggerPrice/status/clientAlgoId
+            if algos:
+                log.warning("[CANCEL_DIAG] %s 撤单前 algo 快照(%d张): %s",
+                            sym, len(algos),
+                            [{k: a.get(k) for k in
+                              ("algoId", "orderType", "triggerPrice",
+                               "algoStatus", "side", "clientAlgoId")}
+                             for a in algos])
         except BinanceError as e:
-            log.warning("%s 查询/撤 algo 单失败: %s", sym, e)
+            log.warning("[CANCEL_DIAG] %s 查询 openAlgoOrders 失败 "
+                        "code=%s http=%s msg=%s",
+                        sym, e.code, getattr(e, "http_status", None), e)
+        n = 0
+        for a in algos:
+            aid = a.get("algoId")
+            if not aid:
+                log.warning("[CANCEL_DIAG] %s algo 单无 algoId，跳过: %s", sym, a)
+                continue
+            try:
+                # 2026-12-08：撤旧保护单本身就是保护操作，必须 urgent！
+                # 12-04 加的「权重爆表跳过非保护请求」把撤单当成普通请求
+                # 跳过(-1003)，但查询(urgent)成功→看到旧单还在→误报
+                # 「撤旧保护单未确认」并放弃改单（多个币先后告警的根因）。
+                self._request("DELETE", "/fapi/v1/algoOrder",
+                              {"symbol": sym, "algoId": aid}, urgent=True)
+                n += 1
+                log.debug("[CANCEL_DIAG] %s 撤 algo OK id=%s type=%s",
+                            sym, aid, a.get("orderType"))
+            except BinanceError as e:
+                log.warning("[CANCEL_DIAG] %s 撤 algo 失败 id=%s type=%s "
+                            "code=%s http=%s msg=%s",
+                            sym, aid, a.get("orderType"), e.code,
+                            getattr(e, "http_status", None), e)
+            except Exception as e:
+                log.warning("[CANCEL_DIAG] %s 撤 algo 非Binance异常 id=%s %s: %s",
+                            sym, aid, type(e).__name__, e)
+        out["algo_cancelled"] = n
         self._invalidate()
         return out
+
+    def cancel_algo(self, symbol: str, algo_id: str) -> bool:
+        """单独撤一张 Algo 条件单（按 algoId）。成功/已不存在返回 True。
+
+        2026-12-08：移损只动 SL 时用这个，避免为了撤一张 SL 去查
+        openAlgoOrders（40 权重）+ 逐张撤（40×N）。省 160+ 权重/次。
+        -2011（单子已不存在）视为成功——目标状态已达成。
+        """
+        try:
+            self._request("DELETE", "/fapi/v1/algoOrder",
+                          {"symbol": symbol.upper(), "algoId": algo_id},
+                          urgent=True)
+            self._invalidate()
+            return True
+        except BinanceError as e:
+            if e.code == -2011:      # 单子已不存在 = 目标状态已达成
+                return True
+            log.warning("[CANCEL_DIAG] %s 单撤 algo 失败 id=%s code=%s msg=%s",
+                        symbol, algo_id, e.code, e)
+            return False
+        except Exception as e:
+            log.warning("[CANCEL_DIAG] %s 单撤 algo 异常 id=%s %s",
+                        symbol, algo_id, e)
+            return False
 
     def get_open_orders(self, symbol: Optional[str] = None,
                         strict: bool = False) -> List[Dict[str, Any]]:
@@ -1385,6 +1492,15 @@ class BinanceFutures:
         orders = list(self._request("GET", "/fapi/v1/openOrders", params))
         try:
             algos = self._algo_list(self._request("GET", "/fapi/v1/openAlgoOrders", params))
+            # 2026-12-08：[CANCEL_DIAG] strict 模式（改单撤单确认）打印查询到的
+            # 完整挂单快照，定位「撤单成功但确认时仍有 STOP_MARKET」的根因。
+            if strict and algos:
+                log.warning("[CANCEL_DIAG] %s strict查询 algo(%d张): %s",
+                            symbol, len(algos),
+                            [{k: a.get(k) for k in
+                              ("algoId", "orderType", "triggerPrice",
+                               "algoStatus", "side", "clientAlgoId")}
+                             for a in algos])
             for a in algos:
                 orders.append({
                     "type": a.get("orderType"),
@@ -1397,6 +1513,9 @@ class BinanceFutures:
                 })
         except BinanceError as e:
             if strict:
+                log.warning("[CANCEL_DIAG] %s strict查询 algo 失败 "
+                            "code=%s http=%s msg=%s",
+                            symbol, e.code, e.http_status, e)
                 raise
             log.debug("查询 algo 挂单失败: %s", e)
         return orders

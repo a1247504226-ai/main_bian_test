@@ -373,6 +373,10 @@ class Executor:
         self.dry = DryPositionStore(os.path.join(state_dir, "dry_positions.json"))
         # 告警邮件限流：同类失败 60 秒最多一封，避免币安抽风时刷爆邮箱
         self._mail_at: Dict[str, float] = {}
+        # 2026-12-08：「撤旧保护单未确认」是持续状态，60秒限流不够——
+        # 每60秒还会再发一封。用状态集合：同一币只告警一次，直到
+        # 下次成功确认撤单/改单才清除。
+        self._cancel_unconfirmed_warned: set = set()
 
     # ------------------------------------------------------------------
     def _alert(self, text: str):
@@ -501,13 +505,15 @@ class Executor:
         except Exception as e:
             log.warning("平仓邮件发送失败: %s", e)
 
-    def _check_balance(self, context: str = ""):
-        """交易后检查余额，跨档发邮件。失败不影响主流程"""
+    def _check_balance(self, context: str = "", equity: float = None):
+        """交易后检查余额，跨档发邮件。失败不影响主流程。
+        2026-12-08：可传已知 equity，避免重复查余额（省 5 权重）。"""
         if self.dry_run or not self.balance_watcher:
             return
         try:
-            bal = self.c.get_balance()
-            self.balance_watcher.check(bal["total"], context)
+            if equity is None:
+                equity = self.c.get_balance()["total"]
+            self.balance_watcher.check(equity, context)
         except Exception as e:
             log.warning("余额检查失败: %s", e)
 
@@ -1027,6 +1033,56 @@ class Executor:
             direction = pos_side.lower()
             entry = p["entry"]
 
+            # ===== 2026-12-08 轻量路径：只移动止损（TP 不变）=====
+            # 一次完整 amend 要 242 权重（查algo40+撤SL40+撤TP40+确认41+
+            # 挂SL40+挂TP40）。两个 bot 同出口 IP、权重按 IP 合并，频道
+            # 频繁发 TPSL/TP1/TP2 时极易把 IP 权重打满（实测刷到 5000）。
+            # 移损（TP 不变）只需「撤旧SL→挂新SL」= 80 权重，省 162。
+            _info = self.pending.get(sym) or {}
+            _cur_tp = _info.get("tp")
+            _cur_sl_id = _info.get("sl_order_id")
+            _tp_same = bool(_cur_tp) and (
+                tp_price is None
+                or abs(float(tp_price) - float(_cur_tp)) < 1e-12)
+            if (sl_price and _cur_sl_id and _tp_same and not self.dry_run):
+                # 基本方向校验：SL 不能在现价的错误一侧（会立即触发）
+                _mk = 0.0
+                try:
+                    _mk = self.c.get_mark_price(sym)
+                except Exception:
+                    pass
+                _ok_side = True
+                if _mk > 0:
+                    if direction == "long" and sl_price >= _mk * 0.9995:
+                        _ok_side = False
+                    if direction == "short" and sl_price <= _mk * 1.0005:
+                        _ok_side = False
+                if _ok_side and self.c.cancel_algo(sym, _cur_sl_id):
+                    try:
+                        _stamp = (f"{int(time.time() * 1000) % 10 ** 10}"
+                                  f"{os.urandom(1).hex()}")
+                        _r = self.c.stop_loss(sym, pos_side, sl_price,
+                                              f"SL{_stamp}")
+                        _nid = str(_r.get("orderId", ""))
+                        if _nid:
+                            self.pending.add(sym, {
+                                **_info, "status": "protected",
+                                "sl": sl_price, "sl_order_id": _nid,
+                            })
+                            # 注意：Executor 没有 self.stats（那是 Trader 的），
+                            # 这里不能统计，只打日志（调用方从返回值计数）。
+                            log.info("移损(轻量) %s %s | SL %.6g → %.6g | "
+                                     "id=%s | 只动SL，省约162权重",
+                                     sym, direction.upper(),
+                                     float(_info.get("sl") or 0), sl_price, _nid)
+                            return OrderResult(
+                                True, sym, direction, abs(p["amount"]),
+                                p["mark"], sl_order_id=_nid,
+                                tp_order_id=str(_info.get("tp_order_id") or ""))
+                    except Exception as e:
+                        log.warning("轻量移损挂新SL失败(%s)，回退完整流程", e)
+                # 轻量路径未成功 → 继续走下面的完整流程（安全兜底）
+
             # 只给一边时，从现有挂单里取另一边的价位
             if tp_price is None or sl_price is None:
                 try:
@@ -1047,6 +1103,24 @@ class Executor:
                     if direction == "long" and not (sl_price < tp_price):
                         return OrderResult(False, sym, direction,
                                            error=f"多单移动止损不合理 tp={tp_price} sl={sl_price}")
+                    # 2026-12-08：还必须确认止损不在现价错误一侧，否则挂出
+                    # 立即触发（-2021），白烧 242 权重（旧单已撤、新单被拒）。
+                    # 轻量路径已拦，但 fallback 到完整流程时会漏，这里补上。
+                    try:
+                        _mk2 = self.c.get_mark_price(sym)
+                    except Exception:
+                        _mk2 = 0.0
+                    if _mk2 > 0:
+                        if direction == "long" and sl_price >= _mk2 * 0.9995:
+                            return OrderResult(
+                                False, sym, direction,
+                                error=f"多单止损 {sl_price:.6g} 已在现价 "
+                                      f"{_mk2:.6g} 上方，会立即触发，拒绝改单")
+                        if direction == "short" and sl_price <= _mk2 * 1.0005:
+                            return OrderResult(
+                                False, sym, direction,
+                                error=f"空单止损 {sl_price:.6g} 已在现价 "
+                                      f"{_mk2:.6g} 下方，会立即触发，拒绝改单")
                 else:
                     # 初次挂单：止损必须在入场价外侧
                     if direction == "long" and not (sl_price < entry < tp_price):
@@ -1107,9 +1181,17 @@ class Executor:
             remaining = []
             try:
                 # 6 次 × 0.4s = 2.4 秒，比原来 10 次 × 0.2s 少 4 个请求（省权重）
-                for _ in range(6):
+                for _i in range(6):
                     # strict：algo 查询失败必须抛，不能把「查不到」当成「已撤干净」
                     remaining = list(self.c.get_open_orders(sym, strict=True) or [])
+                    # 2026-12-08：[CANCEL_DIAG] 每轮确认打印剩余挂单详情，
+                    # 定位「撤单报成功但确认时 STOP_MARKET 还在」的根因。
+                    log.warning("[CANCEL_DIAG] %s 撤单确认第%d轮 剩余%d张: %s",
+                                sym, _i + 1, len(remaining),
+                                [{k: o.get(k) for k in
+                                  ("type", "stopPrice", "algoId",
+                                   "clientAlgoId", "status", "side")}
+                                 for o in remaining[:8]])
                     if not remaining:
                         cancelled = True
                         break
@@ -1126,17 +1208,26 @@ class Executor:
                     time.sleep(0.4)
             except Exception as e:
                 confirm_error = e
-                log.warning("%s 撤单确认查询失败: %s", sym, e)
+                log.warning("[CANCEL_DIAG] %s 撤单确认查询失败 %s: %s",
+                            sym, type(e).__name__, e)
 
             if not cancelled and not confirm_error:
                 # 查询成功、且止损确实还在 → 旧保护仍在，放弃改单是安全的
                 log.error("%s 撤旧保护单未确认（仍有止损挂单），拒绝挂新单", sym)
-                self._critical(f"⚠️ {sym} 撤旧保护单未确认，已放弃本次改单\n"
-                               f"   当前仍是旧保护单，请手动检查挂单",
-                               key=f"cancel_{sym}")
+                # 2026-12-08：这是持续状态，60秒限流挡不住每隔一分钟再发一封。
+                # 同一币只告警一次，直到下次成功撤单确认才清除。
+                if sym not in self._cancel_unconfirmed_warned:
+                    self._cancel_unconfirmed_warned.add(sym)
+                    self._critical(f"⚠️ {sym} 撤旧保护单未确认，已放弃本次改单\n"
+                                   f"   当前仍是旧保护单，请手动检查挂单",
+                                   key=f"cancel_{sym}")
+                else:
+                    log.debug("%s 撤旧未确认告警已发过，本轮不重复", sym)
                 return OrderResult(False, sym, direction,
                                    error="撤旧保护单未确认，拒绝挂新单避免重复")
 
+            if cancelled:
+                self._cancel_unconfirmed_warned.discard(sym)
             if confirm_error:
                 # 查询失败 ≠ 旧单还在：旧单可能已经被撤掉，仓位此刻可能裸奔。
                 # 不能在这里直接 return（之前就是误判成「旧单还在」导致裸仓），
@@ -1206,6 +1297,10 @@ class Executor:
                 # 即使这次止盈没挂上，价格到 TP1 也要把止损提上来，
                 # 清空会导致后续 TP1/TP2 全被当成「目标价不全」忽略
                 "tp_all": tp_all or ([tp_price] if tp_price else []),
+                # 2026-12-08：保存新单号，下次移损若 TP 不变可走「只动 SL」
+                # 轻量路径（省 openAlgoOrders 40 + 撤TP 40 + 挂TP 40 = 120 权重）。
+                "sl_order_id": sl_id or "",
+                "tp_order_id": tp_id or "",
             })
 
             sl_delta = (sl_price - entry) / entry * 100
@@ -1353,6 +1448,12 @@ class Executor:
                                    error=f"平仓未完全成交，剩余 {left:.6g}")
 
             bal = self.c.get_balance()
+            # 2026-12-08：主动平仓也是余额跨档事件。以前只有开仓调
+            # _check_balance，平仓后跨档永不提醒（+2000u 提利提醒失效）。
+            try:
+                self._check_balance(f"平仓 {sym}", bal["total"])
+            except Exception:
+                pass
             if bal_before is not None:
                 pnl = bal["total"] - bal_before
             else:
