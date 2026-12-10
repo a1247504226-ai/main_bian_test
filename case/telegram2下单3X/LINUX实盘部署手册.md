@@ -242,7 +242,7 @@ SMTP_PASSWORD=授权码
 SMTP_TO=xxx@qq.com
 
 # ---- 其他 ----
-POS_CHECK_INTERVAL=300               # 巡检持仓间隔（秒）
+POS_CHECK_INTERVAL=10800              # 巡检持仓间隔（秒，3小时）
 ```
 
 ### 7.2 config.yaml（策略参数，进 git）

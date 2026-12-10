@@ -59,6 +59,19 @@ class RiskManager:
         # 熔断误触发）。用线程锁把整个「检查+记账+登记key」串行化。
         import threading
         self._trade_lock = threading.Lock()
+        # 2026-12-09：从 state.json 恢复已记账 key。重启后内存 _accounted
+        # 全空，若 pending 还在（崩在记账后、删pending前），巡检会再记一笔
+        # → 连亏翻倍、熔断误触发。key 必须持久化。
+        self._accounted: set = set()
+        try:
+            if os.path.exists(self.state_file):
+                with open(self.state_file, "r", encoding="utf-8") as f:
+                    _d = json.load(f)
+                for _k in _d.get("accounted", []) or []:
+                    if isinstance(_k, str):
+                        self._accounted.add(_k)
+        except Exception:
+            pass
 
     # ---------------- 持久化 ----------------
     def _load(self) -> DailyStats:
@@ -103,7 +116,13 @@ class RiskManager:
         # 重复记账。内存统计已经更新，这里吞异常+error 告警即可。
         try:
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(asdict(self.stats), f, ensure_ascii=False, indent=2)
+                _out = asdict(self.stats)
+                # 只留最近 500 个 key（按 created_at 字符串排序，时间戳前缀
+                # 天然有序），防止 state.json 无限增长。500 笔远超任何
+                # 合理的历史窗口，且崩溃重启去重只需最近几笔。
+                _keys = sorted(getattr(self, "_accounted", set()))[-500:]
+                _out["accounted"] = _keys
+                json.dump(_out, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.state_file)
         except Exception as e:
             log.error("❌ 风控状态写盘失败（磁盘满？）：%s。"
@@ -147,6 +166,14 @@ class RiskManager:
             # 只在同一天才覆盖：跨日的磁盘值是旧基数，不能拿来冲掉今天
             if st.day == date.today().isoformat():
                 self.stats = st
+            # 2026-12-09：同步磁盘上的已记账 key（CLI 进程记的账，常驻
+            # 进程必须知道，否则同一笔会重复记账）。取并集，不丢本进程的。
+            _disk_keys = d.get("accounted", []) or []
+            if _disk_keys:
+                if not hasattr(self, "_accounted"):
+                    self._accounted = set()
+                self._accounted.update(k for k in _disk_keys
+                                       if isinstance(k, str))
         except Exception as e:
             log.debug("重读风控状态失败（继续用内存值）: %s", e)
 
@@ -193,6 +220,9 @@ class RiskManager:
             # 之后重试直接返回 False，盈亏永久丢失。
             self.record_trade(pnl, equity_after)
             self._accounted.add(key)
+            # 2026-12-09：key 登记后必须落盘，否则重启丢失 → 重复记账。
+            # record_trade 内部已 _save 过一次（含统计），这里再存一次把 key 带上。
+            self._save()
             return True
 
     def set_start_equity(self, equity: float):

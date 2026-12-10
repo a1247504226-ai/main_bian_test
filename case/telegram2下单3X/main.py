@@ -285,14 +285,17 @@ def cmd_serve(cfg: Config, client: BinanceFutures, risk: RiskManager, notifier):
     last_check = 0
     while running["v"]:
         now = time.time()
-        health.beat(risk=risk.summary())
+        # 2026-12-09：这里不能再 health.beat()——之前的独立 while 每5秒
+        # 刷心跳，即使 trader 主循环（巡检/风控/改单）完全卡死，/health
+        # 仍返回 200，外部监控永远看不到故障。心跳只由 housekeeping
+        # 的 finally 刷新（它卡住→120秒后 /health 变 503→触发外部重启）。
         # 仅在显式开启 health_ping_interval 时才主动探活；
         # 默认 0 = 完全「有信号才连币安」，不在后台轮询币安
         if cfg.health_ping_interval > 0 and now - last_check > cfg.health_ping_interval:
             ok = client.ping()
             if not ok:
                 notifier.send("⚠️ API 连通性异常，策略可能无法下单")
-            health.beat(api_ok=ok)
+            health.set_extra(api_ok=ok)   # 不刷新心跳（防主循环卡死假活）
             last_check = now
         time.sleep(5)
 

@@ -469,7 +469,9 @@ class BinanceFutures:
         # 的 2469 会让后续每个请求都白等 3 秒，即使 IP 权重早已恢复。
         _fresh = time.time() - getattr(self, "_srv_header_at", 0.0) < 60
         srv = (self._w_used_header or 0) if _fresh else 0
-        if srv >= 2000 and not urgent:
+        # 2026-12-09：阈值随动态上限走（exchangeInfo 读到真实上限后，
+        # 写死 2000 会在高上限测试网上白等 3 秒、低上限时退让太晚）。
+        if srv >= WEIGHT_LIMIT_1M * 0.8 and not urgent:
             self._warn_limited("srv_high", "服务端权重 %d/%d 接近上限，非保护请求退让 3 秒",
                                srv, WEIGHT_LIMIT_1M)
             time.sleep(3.0)
@@ -725,11 +727,13 @@ class BinanceFutures:
                             f"IP 被币安封禁（418），需等 {wait} 秒（{wait/3600:.1f} 小时）。"
                             f"期间本程序不再发任何请求，避免封禁被延长",
                             418)
+                    # 2026-12-09：429 后【绝不能在本次调用内重试】。
+                    # 旧版 sleep(wait) 后 continue，最多重试3次 → 权重已经
+                    # 爆表时还连发3个请求，越撞越深。设冷却期后直接抛，
+                    # 让上层决定何时重试（保护单 urgent 会在 5 秒后自动重试）。
                     self._cool_until = time.time() + wait
-                    self._warn_limited("429", "触发限频 429，按 Retry-After 等待 %d 秒", wait)
-                    time.sleep(wait)
-                    last_err = BinanceError(code, msg, resp.status_code)
-                    continue
+                    self._warn_limited("429", "触发限频 429，冷却 %d 秒，本次不重试", wait)
+                    raise BinanceError(code, msg, 429)
 
                 # 5xx 服务端错误：退避重试
                 if resp.status_code >= 500:
@@ -779,7 +783,7 @@ class BinanceFutures:
                         WEIGHT_SOFT_LIMIT = max(1, _lim - 600)
                         log.info("从 exchangeInfo 读到权重上限 %d/分钟"
                                  "（%s）", _lim,
-                                 "测试网" if self.testnet else "主网")
+                                 "测试网" if self.base == TESTNET else "主网")
                         break
         except Exception as e:
             log.debug("读取权重上限失败，沿用默认 %d: %s",

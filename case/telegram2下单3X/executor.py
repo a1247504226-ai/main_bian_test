@@ -957,8 +957,21 @@ class Executor:
                                actual_margin, sl_id, tp_id, provisional=provisional)
 
         except RiskRejected as e:
-            self._alert(f"⛔ 风控拒单 {sym} {direction}: {e}")
-            return OrderResult(False, sym, direction, error=f"风控: {e}")
+            _msg = str(e)
+            # 2026-12-09：用户改口径——不满仓正常开新仓，满仓才要提醒
+            # 手动平仓。关掉 skip_new_if_position_open 后，满仓由风控
+            # max_open_positions 拦，但原来只走 _alert（只发TG，用户没配
+            # TG=静默）。满仓必须走 _critical 发邮件提醒。
+            if "持仓数" in _msg and "上限" in _msg:
+                self._critical(
+                    f"🛑 已满仓，新开仓信号已跳过（{sym} {direction}）\n"
+                    f"   {_msg}\n"
+                    f"   若要继续跟单，请先手动平掉一个仓位："
+                    f"python main.py positions",
+                    key="max_positions_reached")
+            else:
+                self._alert(f"⛔ 风控拒单 {sym} {direction}: {_msg}")
+            return OrderResult(False, sym, direction, error=f"风控: {_msg}")
         except BinanceError as e:
             self._alert(f"❌ 下单失败 {sym} {direction}: {e}")
             return OrderResult(False, sym, direction, error=str(e))
@@ -1466,6 +1479,9 @@ class Executor:
             _key = str(_pinfo.get("created_at") or sym)
             self.risk.record_trade_once(_key, pnl, bal["total"])
             self.pending.remove(sym)
+            # 2026-12-09：仓位结束，清除「撤单未确认」告警去重标记，
+            # 下次同币开仓再遇撤单失败能正常告警（否则永久沉默）。
+            self._cancel_unconfirmed_warned.discard(sym)
             # 结构化单行日志
             log.info(
                 "平仓成交 | %s %s | 数量 %s | 成交价 %.6g | 入场 %.6g | 盈亏 %+.2fU | "
