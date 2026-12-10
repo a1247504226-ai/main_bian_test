@@ -1,14 +1,12 @@
 {
-  "ETHUSDT": {
-    "status": "protected",
+  "SOLUSDT": {
     "direction": "long",
-    "entry": 1915.4,
+    "entry": 3.0,
     "qty": 735.0,
-    "tp": 1984.0945000000002,
-    "sl": 0.07085,
-    "tp_all": [
-      1945.0
-    ],
-    "created_at": "2026-12-08T19:25:09.808469"
+    "provisional_sl": 0.95,
+    "provisional_tp": 1.07,
+    "leverage": 3,
+    "dry_run": true,
+    "created_at": "2026-12-10T10:14:26.526820"
   }
 }

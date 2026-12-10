@@ -115,6 +115,33 @@ def build_proxy(proxy_url: str):
 
 
 class TgListener:
+    async def _extract_reply_ctx(self, message):
+        """2026-12-10：提取 Telegram 引用/回复消息的上下文（只观测，不参与下单）。
+
+        Telethon 1.45 的 Message.reply_to 是 MessageReplyHeader：
+          - reply_to_msg_id：被引用消息ID → 可 get_messages 取原文
+          - quote_text：Telegram 新版「引用片段」文字，事件里直接带
+        返回 dict 或 None。取原文失败不影响主流程（引用仍是空的，退化为现有猜测逻辑）。
+        """
+        rt = getattr(message, "reply_to", None)
+        if not rt:
+            return None
+        ctx = {
+            "reply_to_id": getattr(rt, "reply_to_msg_id", None),
+            "quote_text": (getattr(rt, "quote_text", None) or "").strip(),
+            "ref_text": "",
+        }
+        # 尝试取被引用消息原文（TG 请求，不消耗币安权重）
+        rid = ctx["reply_to_id"]
+        if rid and self.client is not None:
+            try:
+                ref = await self.client.get_messages(self._entity, ids=rid)
+                if ref and getattr(ref, "message", None):
+                    ctx["ref_text"] = ref.message.strip()
+            except Exception as e:
+                log.debug("取引用消息 #%s 原文失败: %s", rid, e)
+        return ctx
+
     def __init__(
         self,
         api_id: int,
@@ -227,6 +254,8 @@ class TgListener:
         target = resolve_channel(self.channel)
         try:
             entity = await self.client.get_entity(target)
+            # 2026-12-10：保存实体，供 _extract_reply_ctx 取被引用消息原文
+            self._entity = entity
         except Exception as e:
             log.error("找不到频道 %s: %s", target, e)
             raise
@@ -237,7 +266,10 @@ class TgListener:
         # 用签名探测而不是 try/except TypeError —— 后者会把回调内部的 TypeError
         # 也当成「签名不兼容」，接着再调一次 → 同一条信号被处理两遍。
         try:
-            _accepts_dt = "msg_dt" in inspect.signature(on_message).parameters
+            _params = inspect.signature(on_message).parameters
+            _accepts_dt = "msg_dt" in _params
+            # 2026-12-10：reply_ctx 是可选观测参数，老回调（回放/测试）没有也能跑
+            _accepts_reply = "reply_ctx" in _params
         except (TypeError, ValueError):
             _accepts_dt = False
 
@@ -251,6 +283,19 @@ class TgListener:
             # 以前这里是静默的，无法区分「没收到」和「收到但被去重挡了」。
             log.info("📩 TG 收到消息 #%d：%s", msg_id,
                      text.replace("\n", " ")[:80])
+            # 2026-12-10：提取 Telegram 引用/回复消息的上下文（引用优先归属）。
+            # 【必须定义 _reply_ctx】——传参处会用它，漏定义会让每条消息
+            # 都抛 NameError、信号全丢（2026-12-10 实盘事故）。
+            _reply_ctx = None
+            try:
+                _reply_ctx = await self._extract_reply_ctx(event.message)
+            except Exception as e:
+                log.debug("提取引用上下文失败: %s", e)
+            if _reply_ctx:
+                log.info("🔗 消息 #%d 带引用：引用ID=%s | 引用文字=%r | 原文=%r",
+                         msg_id, _reply_ctx.get("reply_to_id"),
+                         (_reply_ctx.get("quote_text") or "")[:60],
+                         (_reply_ctx.get("ref_text") or "")[:80])
             # 2026-12-03：把「最后收到 TG 消息的时间」报给健康检查。
             # 心跳以前只在 housekeeping 打（它不依赖 TG），TG 断线时健康检查
             # 照样 ok，外部监控发现不了「进程活着但收不到信号」。
@@ -274,7 +319,11 @@ class TgListener:
             _ok = False
             try:
                 if _accepts_dt:
-                    await on_message(text, msg_id, msg_dt=event.message.date)
+                    if _accepts_reply:
+                        await on_message(text, msg_id, msg_dt=event.message.date,
+                                         reply_ctx=_reply_ctx)
+                    else:
+                        await on_message(text, msg_id, msg_dt=event.message.date)
                 else:
                     await on_message(text, msg_id)
                 _ok = True

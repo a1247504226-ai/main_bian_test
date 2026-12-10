@@ -1,10 +1,10 @@
 [
   {
-    "symbol": "ETHUSDT",
+    "symbol": "SOLUSDT",
     "amount": 735.0,
     "side": "LONG",
-    "entry": 1915.4,
-    "mark": 1915.4,
+    "entry": 3.0,
+    "mark": 3.0,
     "leverage": 3
   }
 ]

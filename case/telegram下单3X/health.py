@@ -30,6 +30,13 @@ def beat(**kwargs):
         STATE.extra.update(kwargs)
 
 
+def set_extra(**kwargs):
+    """2026-12-09：只补充状态信息，【不刷新心跳】。
+    用于辅助线程（API ping、监控）记录状态，避免主循环卡死时假活。"""
+    if kwargs:
+        STATE.extra.update(kwargs)
+
+
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?")[0] not in ("/health", "/"):

@@ -1,5 +1,5 @@
 {
-  "day": "2026-12-08",
+  "day": "2026-12-10",
   "realized_pnl": 0.0,
   "trades": 0,
   "wins": 0,
@@ -7,5 +7,6 @@
   "consecutive_losses": 0,
   "start_equity": 500.0,
   "halted": false,
-  "halt_reason": ""
+  "halt_reason": "",
+  "accounted": []
 }

@@ -1266,7 +1266,7 @@ INFO 空闲巡检：无待管理仓位/改单，本轮零币安请求（只在�
 配置（`config.yaml`）：
 
 ```yaml
-pos_check_interval: 300          # 有仓位时多久查一次持仓（秒）
+pos_check_interval: 10800        # 有仓位时多久查一次持仓（秒，3小时）
 print_positions_on_start: false  # 改成 true 可恢复「启动打印持仓」（会发 1 次请求）
 health_ping_interval: 0         # serve 模式主动探活间隔；0 = 不主动 ping（完全「有信号才连币安」）
 ```

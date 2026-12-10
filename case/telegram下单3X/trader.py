@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-08.13"
+BUILD = "2026-12-10.5"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -144,7 +144,9 @@ class Trader:
         self._last_any_signal_ts: float = 0.0
         self._start_ts: float = time.time()
         # 开仓后强制下一次巡检对账（配合 1 小时长间隔，避免新仓等太久）
-        self._force_reconcile: bool = False
+        # 2026-12-09：用计数器而非布尔——查询期间开新仓会 +1，
+        # 返回时只需消费「查询前的那一次」，新增的仍保留。
+        self._force_reconcile: int = 0
         self._no_signal_alerted: bool = False
         # 当前消息的「发出到处理」秒数（None = 不知道，回放/CLI 场景）
         self._msg_age: Optional[float] = None
@@ -252,11 +254,48 @@ class Trader:
         log.info("止盈止损无币种，按最近开仓归属 %s（价位方向校验通过）", sym)
         return sym
 
+    @staticmethod
+    def _symbol_from_reply(reply_ctx) -> str:
+        """2026-12-10：从引用消息上下文提取币名（引用优先，失败返回空）。
+
+        引用原文是频道之前的开仓/信号消息，用 sp.parse 解析最稳；
+        parse 失败时用 #币名 正则兜底（繁体/带括号格式 parse 可能不认）。
+        """
+        if not reply_ctx or not isinstance(reply_ctx, dict):
+            return ""
+        import re as _re
+        import signal_parser as _sp
+        for _field in ("ref_text", "quote_text"):
+            _t = (reply_ctx.get(_field) or "").strip()
+            if not _t:
+                continue
+            try:
+                _ev = _sp.parse(_t)
+                if _ev.symbol:
+                    return _ev.symbol
+            except Exception:
+                pass
+            # 正则兜底：#SOL / #SOLUSDT / 裸 SOL
+            _m = _re.search(r"#\s*([A-Za-z][A-Za-z0-9]{1,14})", _t)
+            if _m:
+                try:
+                    _sym = _sp.normalize_symbol(_m.group(1))
+                    if _sym:
+                        return _sym
+                except Exception:
+                    pass
+        return ""
+
     # ---------------- 消息处理 ----------------
     async def on_message(self, text: str, msg_id: int, from_edit: bool = False,
-                         msg_dt=None):
+                         msg_dt=None, reply_ctx=None):
         async with self._lock:      # 串行化，杜绝并发下单
             self.stats["msg"] += 1
+            # 2026-12-10：引用消息【观测层】——只记录最近一条引用上下文，
+            # 暂不参与任何归属/下单判断。跑几天确认频道是否真带引用再接入。
+            if reply_ctx:
+                self._last_reply_ctx = reply_ctx
+                self._reply_ctx_count = getattr(self, "_reply_ctx_count", 0) + 1
             # 2026-12-04：任意频道消息都算「有信号」，重置无信号提醒基准
             self._last_any_signal_ts = time.time()
             self._no_signal_alerted = False
@@ -283,6 +322,32 @@ class Trader:
                 except Exception:
                     self._msg_age = None
             ev = sp.parse(text)
+
+            # 2026-12-10：引用优先归属——消息本身没带币名时，从引用的原消息
+            # 提取币名补上；下游各 handler 读 ev.symbol 自动受益。
+            # 【安全】只在消息无币名时补，不覆盖明确币名；补上后必须由下游
+            # _price_fits 校验价位（对不上仍会拒绝），引用错也不会挂错仓。
+            # 引用缺失/解析失败 → ev.symbol 仍为空 → 原有猜测逻辑全部兜底。
+            if not ev.symbol and reply_ctx and ev.kind in (
+                    sp.TPSL, sp.TP_HIT, sp.CLOSE, sp.BREAKEVEN,
+                    sp.PROFIT_MOVE):
+                _rsym = ""
+                try:
+                    _rsym = self._symbol_from_reply(reply_ctx)
+                except Exception as e:
+                    log.debug("引用提取币名失败: %s", e)
+                if _rsym:
+                    _pending = self.ex.pending.all()
+                    # 只在币确实在 pending 里时才用（引用老消息提到已平仓的币
+                    # 不能顶替当前仓位的归属）
+                    if _rsym in _pending:
+                        ev.symbol = _rsym
+                        log.info("🔗 #%s 无币名，按引用归属 %s（引用ID=%s，"
+                                 "下游仍做价位校验）", msg_id, _rsym,
+                                 reply_ctx.get("reply_to_id"))
+                    else:
+                        log.info("🔗 #%s 引用币 %s 不在当前持仓，忽略引用、"
+                                 "走原有归属逻辑", msg_id, _rsym)
 
             # 每条消息都留一行「解析结果」痕迹（2026-11-23 用户排查「推送TP1但日志没动静」）：
             # 以前解析成 IGNORE 的消息完全不落日志，事后无法判断到底是没收到、
@@ -579,7 +644,11 @@ class Trader:
             tp_all=list(ev.tp_all or []),
             leverage=use_lev,
             margin_pct=use_margin,
-            signal_id=f"tg-{int(time.time())}",
+            # 2026-12-08：秒级时间戳不够——同一秒内两条同价同向信号会生成
+            # 相同 coid（seed 不含 entry），第二笔被币安 -4116 当重复拒掉 →
+            # 漏开仓。加毫秒+随机后缀，保证同秒不同信号 ID 唯一。
+            signal_id=(f"tg-{int(time.time() * 1000)}-"
+                       f"{os.urandom(2).hex()}"),
             provisional_sl_pct=self.cfg.provisional_sl_pct,
             provisional_tp_pct=self.cfg.provisional_tp_pct,
         )
@@ -595,10 +664,23 @@ class Trader:
             # 2026-12-08：对账间隔改为 1 小时后，新仓最坏要等 1 小时才第一次
             # 对账确认。开仓成功后置标志，让下一轮巡检验立即对账一次
             # （确认仓位真在、保护单真挂上），之后回到 1 小时间隔。
-            self._force_reconcile = True
+            self._force_reconcile += 1
         else:
             self.stats["fail"] += 1
             log.error("开仓失败 %s %s: %s", sym, ev.direction, r.error)
+            # 2026-12-09：保证金不足/持仓已满这类「需要用户手动处理」的
+            # 失败，必须发邮件（原来只记日志，TG没配=完全静默）。
+            # 普通失败（信号无效/价位不合理）不发，避免刷屏。
+            _fail = str(getattr(r, "error", "") or "")
+            # 「持仓数已达上限」已由 executor 的 RiskRejected 分支发过
+            # （key=max_positions_reached），这里不再重复发，否则用户收两封。
+            if "可用保证金不足" in _fail:
+                self.ex._critical(
+                    f"⛔ 开仓被跳过（资金/仓位已满）{sym} {ev.direction}\n"
+                    f"   {_fail}\n"
+                    f"   若要继续跟单，请先手动平掉一个仓位或补充保证金："
+                    f"python main.py positions",
+                    key="open_blocked_by_funds")
 
     @staticmethod
     def _permanent_amend_err(err) -> bool:
@@ -1090,10 +1172,20 @@ class Trader:
             # TP3→TP2→TP1→成本，取第一个能挂上的。预检已拦大部分，
             # 但取现价失败/价格瞬间跳动时仍可能走到这里。
             _err = str(getattr(r, "error", "") or "")
-            if "-2021" in _err or "immediately trigger" in _err.lower():
+            _was_2021 = ("-2021" in _err or "immediately trigger" in _err.lower())
+            if _was_2021:
                 chain = self._sl_fallback_chain(level, tp_all, entry, direction)
                 retried = []
+                # 2026-12-08：回退链最多 10 档，每档一次完整 amend=242 权重，
+                # 一条 TP_HIT 就能烧 2420 权重、把单个 bot 的 IP 权重打满。
+                # 限制为最多 2 次尝试，其余交退避重试队列（30s 后），
+                # 保护效果不变（最终仍会挂上回退止损），但权重摊到时间上。
+                _chain_budget = 2
                 for label, price in chain[1:]:
+                    if len(retried) >= _chain_budget:
+                        log.warning("%s TP%d 回退链本轮已达预算%d次，"
+                                    "剩余档位交退避重试", sym, level, _chain_budget)
+                        break
                     _better = (price < cur_sl if direction == "short"
                                else price > cur_sl) if cur_sl else True
                     if not _better:
@@ -1119,7 +1211,22 @@ class Trader:
             # 移动止损失败必须重试：否则止损永远停在旧位置，风险敞口一直扩大
             log.warning("%s TP%d 移动止损失败（%s），放入缓存等重试",
                         sym, level, _err)
-            self.buf.restore(sym, new_tp, new_sl, new_tp_all, relaxed=True)
+            # 2026-12-08：回退链预算耗尽时，重试若再从原始 new_sl 开始会
+            # 重复走整条链、反复烧权重。改为把最保守的「成本保本价」放进
+            # 重试队列（一定能挂上），下一次退避到期后一次成功，不再循环。
+            _retry_sl = new_sl
+            if _was_2021:   # 只有 -2021（立即触发）才退到保本价重试
+                try:
+                    _last_chain = self._sl_fallback_chain(
+                        level, tp_all, entry, direction)
+                    if _last_chain:
+                        _retry_sl = _last_chain[-1][1]
+                        log.info("%s TP%d 回退预算耗尽，下次改用最保守止损 "
+                                 "%.8g（避免重试再烧整条链）",
+                                 sym, level, _retry_sl)
+                except Exception:
+                    pass
+            self.buf.restore(sym, new_tp, _retry_sl, new_tp_all, relaxed=True)
 
     async def _handle_profit_move(self, ev: sp.ParsedEvent):
         # 2026-12-03：旧盈利移损消息同理，断线补发时现仓可能已换。
@@ -1455,14 +1562,18 @@ class Trader:
                 # 重试之前失败的 amend（最多 3 次，超过就告警放弃）
                 # 每轮最多处理 3 个符号：amend 一次 ≈ 14 权重，
                 # 几十个符号同时重试会把 2400/分钟 打爆（418 的来源）
-                _ready = list(self.buf.ready().items())
-                if len(_ready) > 3:
-                    log.warning("待重试改单 %d 个，本轮只处理 3 个（控制 API 权重）",
-                                len(_ready))
+                # 2026-12-09：快照必须在【锁内】取。旧版在锁外取 _ready，
+                # 若 on_message 持锁期间收到新 TPSL 调用 buf.drop(sym)+feed
+                # 新价位，巡检拿着锁外旧快照仍会用旧价位 amend →
+                # 新 TPSL 被旧价覆盖（用户改价失效）。
                 # 必须持锁：amend 是「撤旧保护单→挂新保护单」的非原子操作。
                 # 以前巡检不持锁，与 on_message 的 TPSL 改单/TP移损在线程池并发，
                 # 两个 cancel_all→挂单 交错会互相撤掉对方的止损 → 裸仓。
                 async with self._lock:
+                    _ready = list(self.buf.ready().items())
+                    if len(_ready) > 3:
+                        log.warning("待重试改单 %d 个，本轮只处理 3 个（控制 API 权重）",
+                                    len(_ready))
                     for sym, data in _ready[:3]:
                         if sym not in self.ex.pending.all():
                             self.buf.drop(sym)
@@ -1570,7 +1681,7 @@ class Trader:
                 # 提醒（见下方 _no_signal 块），完全不碰 API。
                 # 真正需要查持仓的是有 active 仓时的对账，保留。
                 _idle_check = False
-                _force_rc = getattr(self, "_force_reconcile", False)
+                _force_rc = getattr(self, "_force_reconcile", 0)
                 if (not self.ex.dry_run
                         and (active or _startup_reconcile or _force_rc)
                         and (_force_rc
@@ -1586,7 +1697,13 @@ class Trader:
                         # 标志就被清掉，之后 active 空 → 永不重试 → 崩溃窗口
                         # 留下的裸仓永远不会被发现。
                         _startup_reconcile = False
-                        self._force_reconcile = False
+                        # 2026-12-09：只能在「查询期间没有新代码重新置位」
+                        # 时才清标志。旧版无条件清 False，而 get_positions
+                        # 可能排队 65 秒，期间 on_message 开新仓置了 True，
+                        # 返回后被误清 → 新仓强制对账丢失，要等3小时才补记。
+                        # 消费查询前已有的次数；查询期间新增的保留
+                        if getattr(self, "_force_reconcile", 0) >= _force_rc > 0:
+                            self._force_reconcile -= _force_rc
                         # 2026-12-04：成功查到持仓 → 重置失败告警计时，
                         # 下次真出问题还能立刻通知。
                         self._pos_check_fail_at = 0.0
@@ -2032,11 +2149,36 @@ async def run_replay(cfg: Config, trader: Trader, path: str,
     for b in blocks:
         msg_id += 1
         trader._vclock_offset += msg_interval     # 虚拟时钟前进
+        # 2026-12-10：剥掉引用标记行 <!--REF id|quote|ref -->，
+        # 单独构造 reply_ctx 传给 on_message（走引用优先归属）。
+        # 不剥掉会让引用里的币名/方向污染解析（#SOL 现价多 → 误开仓）。
+        _reply_ctx = None
+        if "<!--REF " in b:
+            _lines = b.splitlines()
+            _body = []
+            for _ln in _lines:
+                if _ln.strip().startswith("<!--REF ") and _ln.strip().endswith("-->"):
+                    _inner = _ln.strip()[8:-3].strip()   # 去 <!--REF 和 -->
+                    _parts = _inner.split("|", 2)
+                    if len(_parts) == 3:
+                        _reply_ctx = {
+                            "reply_to_id": _parts[0].strip(),
+                            "quote_text": _parts[1].replace("｜", "|").strip(),
+                            "ref_text": _parts[2].replace("｜", "|").strip(),
+                        }
+                else:
+                    _body.append(_ln)
+            b = "\n".join(_body)
         ev = sp.parse(b)
         if ev.kind != sp.IGNORE:
+            # 只在消息【无币名】时才标🔗（有币名的消息不需要引用归属，
+            # 标了会误导成"引用生效了"）
+            _uses_ref = bool(_reply_ctx and not ev.symbol and ev.kind in (
+                sp.TPSL, sp.TP_HIT, sp.CLOSE, sp.BREAKEVEN, sp.PROFIT_MOVE))
             print(f"[{msg_id:03d}] {ev.kind:7s} {ev.symbol or '-':12s} "
-                  f"{ev.direction or '-':6s} tp={ev.tp} sl={ev.sl}")
-        await trader.on_message(b, msg_id)
+                  f"{ev.direction or '-':6s} tp={ev.tp} sl={ev.sl}"
+                  + ("  🔗引用归属" if _uses_ref else ""))
+        await trader.on_message(b, msg_id, reply_ctx=_reply_ctx)
         await asyncio.sleep(delay)
 
     print(f"\n完成：处理 {trader.stats['msg']} 条 → 开仓 {trader.stats['open']}，"

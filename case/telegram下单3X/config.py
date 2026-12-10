@@ -65,7 +65,8 @@ class Config:
     skip_limit_orders: bool = True
     # 有未平仓位就不再开新仓（用户 2026-11-19 定稿，两频道同口径）。
     # 当天没平不开、隔天没平也不开 —— 只要账户还有仓，新信号一律跳过。
-    skip_new_if_position_open: bool = True
+    # 2026-12-09：用户改口径——不满仓就能开新仓。
+    skip_new_if_position_open: bool = False
     # 同币反向信号是否自动反手（先平旧仓再开新仓）。
     # false = 只告警跳过，避免误判导致双向亏损
     allow_reverse: bool = False

@@ -456,7 +456,12 @@ def parse(text: str) -> ParsedEvent:
     # 「傲冠VIP内部群今日获利第5单 #BIRB 现价空单 +109% 🚀 恭喜收米」，
     # 同样带 symbol + 方向词，旧版会当成新信号真开仓（历史实测 15 条）。
     # 止盈止损分支早就有 is_noise 判断，这里之前漏了。
-    if symbol and _dir and not is_noise(t) and not any(k in t for k in CLOSE_KEYS):
+    # 2026-12-09：战绩播报常写「#币 现价空单 +308.59%🚀」，不含
+    # NOISE_KEYS 任何词，被当成开仓信号误开仓（历史实测16条）。
+    # 特征是「+数字%」或火箭+涨幅语气；真实开仓信号只写杠杆倍数(20x)，
+    # 不会写正收益百分比。
+    _brag_gain = bool(re.search(r"[+]\s*\d+(?:\.\d+)?\s*%", t))         or bool(re.search(r"(?:涨幅|漲幅|收益|盈利|獲利|拿下)[^\d]{0,8}\d+(?:\.\d+)?\s*%", t))
+    if symbol and _dir and not is_noise(t) and not _brag_gain             and not any(k in t for k in CLOSE_KEYS):
         norm = normalize_symbol(symbol)
         if not norm:
             # 非 USDT 本位（BTCUSDC/BTCBUSD 之类），不接
@@ -505,6 +510,11 @@ def parse(text: str) -> ParsedEvent:
         # 不拦的话止损价会被解析成 4.0，等于把止损设在 4 美元（形同裸奔）
         if re.search(r"[\d.,]+\s*单", t):
             return ParsedEvent(IGNORE, raw=raw, note="战绩统计消息，不是价格")
+        # 2026-12-09：挂单计划（埋伏/分批）是「还没成交的限价单计划」，
+        # 不是持仓更新。若恰好持有同币，拿计划价 amend 会改掉真实仓的
+        # 止盈止损 → 真金白银损失。ch1 原来完全没有这个检查。
+        if re.search(r"埋伏|分批", t):
+            return ParsedEvent(IGNORE, raw=raw, note="挂单计划(埋伏/分批)，非持仓更新")
         # 少数消息会带币种名（#BTCUSDT 止盈：...），有的话就带上，匹配更准
         ev = ParsedEvent(TPSL, raw=raw)
         if symbol:
@@ -599,7 +609,26 @@ def parse(text: str) -> ParsedEvent:
             and any(k in t for k in CLOSE_KEYS)):
         return ParsedEvent(IGNORE, raw=raw,
                            note="含离场词但同时含保留/条件语气，按不立即离场处理")
-    if symbol and (any(k in t for k in CLOSE_KEYS) or _done_exit):
+    # 2026-12-09：频道真实播报「#RAVE 多单（20x） 止损」= 这单止损出局，
+    # 旧版因 CLOSE_KEYS 不含裸「止损」、且 symbol 未提取而整条 IGNORE →
+    # bot 不主动平仓，只能等交易所兜底止损单成交（用户实测亏损）。
+    # 精确限定格式，避免误伤开仓信号「#BTC 现价多 止损：68000」：
+    #   ① 有币名  ② 有「多单/空单」方向词  ③ 有裸「止损/止損」
+    #   ④ 没有「止损：数字」价位  ⑤ 没有「现价/市价」开仓词
+    _stop_loss_exit = bool(
+        symbol
+        and ("多单" in t or "空单" in t or "做多" in t or "做空" in t)
+        and re.search(r"止[损損]", t)
+        and not re.search(r"止[损損]\s*[：:]\s*\d", t)
+        and not re.search(r"(现价|現價|市价|市價)\s*(多|空)", t)
+        # 「遗憾止损/可惜/不用道歉」是频道复盘过去那一单，不是当前平仓指令。
+        # 若恰好持有同币新仓，误判 CLOSE 会平掉好仓。
+        and not re.search(r"遗憾|遺憾|可惜|不用道歉|九单损一单", t)
+        # 「移動/調整/修改/上移止損」是 TP1 到达后的移损动作，不是止损出局
+        # （用例：#SOL 多單 TP1 已到，移動止損 → 必须走 TP_HIT）
+        and not re.search(r"(移动|移動|调整|調整|修改|上移|下移|重新设|重新設)止[损損]", t))
+    if symbol and (any(k in t for k in CLOSE_KEYS) or _done_exit
+                   or _stop_loss_exit):
         norm = normalize_symbol(symbol)
         if norm:
             # 2026-12-01：和 tg2 对齐——消息明写方向时带上，
@@ -732,9 +761,17 @@ class TPSLBuffer:
         """返回超时但只有一半的数据，供告警"""
         out = []
         for sym, b in list(self._buf.items()):
-            if now - b["ts"] > self.ttl:
-                out.append((sym, dict(b)))
-                self._buf.pop(sym, None)
+            if now - b["ts"] <= self.ttl:
+                continue
+            # 2026-12-08：tp/sl 齐全的是【改单失败后正在退避重试】的项，
+            # 不是「频道只发了一半」的半截数据。退避第3次是120秒、第4次
+            # 240秒，都超过 ttl=90秒 —— 旧版在这里把它们当成半截数据
+            # pop 掉并误告警，导致退避中的重试永远执行不到。
+            # 只清理真正缺一边的数据；完整项交给 ready() 按退避时间处理。
+            if b.get("tp") is not None and b.get("sl") is not None:
+                continue
+            out.append((sym, dict(b)))
+            self._buf.pop(sym, None)
         return out
 
     def restore(self, symbol: str, tp=None, sl=None, tp_all=None,

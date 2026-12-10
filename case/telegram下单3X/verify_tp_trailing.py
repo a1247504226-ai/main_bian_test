@@ -1387,6 +1387,123 @@ async def main():
           "_permanent_amend_err" in open(os.path.join(BOT,
                         "trader.py"), encoding="utf-8").read())
 
+    # ---- 2026-12-08：权重风暴补充修复 ----
+    check("flush_expired跳过退避项",
+          "完整项交给 ready()" in open(os.path.join(BOT,
+                            "signal_parser.py"), encoding="utf-8").read())
+    check("coid毫秒随机防同秒碰撞",
+          "int(time.time() * 1000)" in open(os.path.join(BOT,
+                            "trader.py"), encoding="utf-8").read())
+    check("TP回退链限预算", "_chain_budget" in open(os.path.join(BOT,
+                        "trader.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-09：埋伏/分批挂单计划不误判TPSL ----
+    check("埋伏单不误判TPSL",
+          sp.parse("#ETH 埋伏多单 入场 2115 止盈 2165 止损 2065").kind == sp.IGNORE)
+    check("分批进场不误判TPSL",
+          sp.parse("#BTC 分批進場 62000 止盈 63000 止損 61500").kind == sp.IGNORE)
+    check("真实信号仍识别",
+          sp.parse("#BTC 市價空 0.10089").kind == sp.OPEN)
+
+    # ---- 2026-12-09：战绩涨幅不误开仓 + 429不重试 ----
+    check("战绩涨幅不误开仓",
+          sp.parse("#PUMPUSDT 现价空单 +308.59%🚀").kind == sp.IGNORE)
+    check("真实开仓不被战绩规则误伤",
+          sp.parse("#ETH 现价多单 20x 轻仓").kind == sp.OPEN)
+    check("429不重试", "触发限频 429，冷却" in open(os.path.join(BOT,
+                       "binance_futures.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-09：不满仓可开 + 满仓邮件提醒 ----
+    from config import Config as _Cfg10
+    check("不平不开新仓已关闭",
+          _Cfg10().skip_new_if_position_open is False)
+    check("资金不足发邮件提醒",
+          "开仓被跳过（资金/仓位已满）" in open(os.path.join(BOT,
+                            "trader.py"), encoding="utf-8").read())
+    check("满仓走critical邮件",
+          "已满仓" in open(os.path.join(BOT, "executor.py"),
+                    encoding="utf-8").read()
+          and "max_positions_reached" in open(os.path.join(BOT,
+                    "executor.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-09：记账key持久化 + 告警去重修复 ----
+    check("记账key持久化",
+          '"accounted"' in open(os.path.join(BOT, "risk.py"),
+                       encoding="utf-8").read())
+    check("跨进程同步记账key",
+          "_accounted.update" in open(os.path.join(BOT,
+                       "risk.py"), encoding="utf-8").read())
+    check("平仓清撤单告警标记",
+          "self._cancel_unconfirmed_warned.discard(sym)" in open(
+              os.path.join(BOT, "executor.py"), encoding="utf-8").read())
+    check("权重阈值动态化",
+          "srv >= WEIGHT_LIMIT_1M * 0.8" in open(
+              os.path.join(BOT, "binance_futures.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-09：锁内快照 + 心跳单一来源 + env一致 ----
+    check("改单快照在锁内取",
+          "_ready = list(self.buf.ready().items())" in open(
+              os.path.join(BOT, "trader.py"), encoding="utf-8").read())
+    check("心跳不由辅助循环刷新",
+          "health.set_extra(api_ok=ok)" in open(
+              os.path.join(BOT, "main.py"), encoding="utf-8").read())
+    check("env示例巡检间隔3小时",
+          "POS_CHECK_INTERVAL=10800" in open(
+              os.path.join(BOT, ".env.bot.example"), encoding="utf-8").read())
+
+    # ---- 2026-12-09：对账标志改计数器防丢失更新 ----
+    check("对账标志用计数器",
+          "self._force_reconcile: int = 0" in open(
+              os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+          and "self._force_reconcile -= _force_rc" in open(
+              os.path.join(BOT, "trader.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-09：裸止损平仓播报识别 ----
+    check("多单止损播报识别平仓",
+          sp.parse("#RAVE 多单（20x） 止损").kind == sp.CLOSE)
+    check("空单止损播报识别平仓",
+          sp.parse("#BILL 空单（20x） 止损").kind == sp.CLOSE)
+    check("开仓信号带止损价不误平",
+          sp.parse("#BTC 现价多 止损：68000").kind == sp.OPEN)
+    check("遗憾止损复盘不误平",
+          sp.parse("#G 遗憾止损，可惜").kind != sp.CLOSE)
+
+    # ---- 2026-12-10：引用消息观测层 ----
+    check("引用提取函数存在",
+          "_extract_reply_ctx" in open(os.path.join(BOT,
+                        "tg_listener.py"), encoding="utf-8").read())
+    check("旧回调兼容(签名探测reply_ctx)",
+          "_accepts_reply" in open(os.path.join(BOT,
+                        "tg_listener.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-10：引用优先归属 + 原逻辑兜底 ----
+    check("引用提取-开仓原文",
+          tradermod.Trader._symbol_from_reply({"ref_text": "#SOL 现价多 20x"}) == "SOLUSDT")
+    check("引用提取-正则兜底",
+          tradermod.Trader._symbol_from_reply(
+              {"quote_text": "#BTC 市價空"}) == "BTCUSDT")
+    check("引用缺失返回空(走原逻辑)",
+          tradermod.Trader._symbol_from_reply(None) == "")
+
+    # ---- 2026-12-10：历史导出带引用 + 回放剥引用行 ----
+    check("回放剥引用标记行",
+          '<!--REF ' in open(os.path.join(BOT, "trader.py"),
+                     encoding="utf-8").read())
+
+    # ---- 2026-12-10：_reply_ctx 必须在使用前定义（实盘NameError事故）----
+    import ast as _ast
+    _src_tg = open(os.path.join(BOT, "tg_listener.py"), encoding="utf-8").read()
+    _tree_tg = _ast.parse(_src_tg)
+    _h = next((n for n in _ast.walk(_tree_tg)
+               if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+               and n.name == "_handler"), None)
+    _stores = [n.lineno for n in _ast.walk(_h) if isinstance(n, _ast.Name)
+               and n.id == "_reply_ctx" and isinstance(n.ctx, _ast.Store)] if _h else []
+    _loads = [n.lineno for n in _ast.walk(_h) if isinstance(n, _ast.Name)
+              and n.id == "_reply_ctx" and isinstance(n.ctx, _ast.Load)] if _h else []
+    check("_reply_ctx定义在使用前(NameError回归)",
+          bool(_stores) and bool(_loads) and min(_loads) >= min(_stores))
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1

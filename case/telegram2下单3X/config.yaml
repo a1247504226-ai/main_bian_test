@@ -81,8 +81,9 @@ light_leverage: 3         # 轻仓也用 3x（和常规一样，只是仓位小�
 # 市价开仓会开在当前价，可能远离区间，所以默认跳过（7.3% 的信号属于这类）
 skip_limit_orders: true
 
-# 有未平仓位就不再开新仓（当天没平不开，隔天没平也不开）
-skip_new_if_position_open: true
+# 2026-12-09：用户改口径——不满仓就能开新仓（原来是有仓就不开）。
+# 关掉本规则后由 max_open_positions: 2 控制最多持仓数。
+skip_new_if_position_open: false
 
 # 同币反向信号是否自动反手（先平旧仓再开新仓）
 # false = 只发告警并跳过。频道偶尔会「空单还在又喊做多」，
