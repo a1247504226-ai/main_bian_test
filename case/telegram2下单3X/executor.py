@@ -252,7 +252,14 @@ class PendingStore:
         self._save()
 
     def remove(self, symbol: str):
-        if self._data.pop(symbol.upper(), None) is not None:
+        _gone = self._data.pop(symbol.upper(), None)
+        if _gone is not None:
+            # 2026-12-11：pending 被删 = 仓位管理结束（平仓/判定已平/放弃），
+            # 属重大仓位变动，必须 INFO 可见（旧版静默，用户排查 TAG 时
+            # 完全看不到记录何时消失）。
+            log.info("🗂️ %s pending 已清理（仓位变动）：方向=%s 状态=%s",
+                     symbol.upper(), _gone.get("direction", "-"),
+                     _gone.get("status", "-"))
             self._save()
 
     def get(self, symbol: str) -> Optional[Dict[str, Any]]:
@@ -456,29 +463,6 @@ class Executor:
             self.mailer.send(f"【开仓】{sym} {direction.upper()}", body)
         except Exception as e:
             log.warning("开仓邮件发送失败: %s", e)
-
-    def _notify_tp_hit(self, sym, level, target, new_sl, new_tp,
-                       fallback_label=""):
-        """2026-12-11：TP 到达、止损上移后推邮件（用户要「止盈邮件」）。
-
-        这是移损通知，不是平仓——止盈仍在挂单继续博下一档。
-        fallback_label 非空表示目标止损被币安拒、回退到某档后才挂上。
-        """
-        if not self.mailer:
-            return
-        body = (
-            f"币种：{sym}\n"
-            f"触发档位：TP{level}\n"
-            f"触发目标价：{target:.8g}\n"
-            f"新止损：{new_sl:.8g}\n"
-            f"止盈仍挂：{new_tp:.8g}（继续博下一档）\n"
-            + (f"备注：目标止损被拒，已回退到 {fallback_label}\n" if fallback_label else "")
-            + f"\n—— TP 到达自动移损，仓位仍在，未平仓"
-        )
-        try:
-            self.mailer.send(f"【TP{level}止盈移损】{sym}", body)
-        except Exception as e:
-            log.warning("TP移损邮件入队失败: %s", e)
 
     def _notify_closed_by_exchange(self, sym, direction, pnl, entry,
                                    sl, tp, equity,
@@ -945,6 +929,10 @@ class Executor:
 
             if provisional:
                 self.pending.add(sym, {
+                    # 2026-12-11：开仓必须显式新时间戳——同币旧仓 pending
+                    # 残留时，protected 开仓会被 add() 误判成改单、继承旧
+                    # created_at → record_trade_once 用旧key把新仓盈亏吞掉。
+                    "created_at": datetime.now().isoformat(timespec="microseconds"),
                     "status": "provisional",
                     "direction": direction, "entry": avg, "qty": filled,
                     "provisional_sl": prov_sl, "provisional_tp": prov_tp,
@@ -963,6 +951,9 @@ class Executor:
                 # 后续 TPSL 改单 / TP1 到达移动止损 / 巡检清理全部失效
                 # （频道偶尔会把方向和价位写在一条消息里）
                 self.pending.add(sym, {
+                    # 2026-12-11：同上——protected 开仓显式新时间戳，
+                    # 防继承旧仓 created_at 导致盈亏漏记。
+                    "created_at": datetime.now().isoformat(timespec="microseconds"),
                     "status": "protected",
                     "direction": direction, "entry": avg, "qty": filled,
                     "tp": prov_tp, "sl": prov_sl,
@@ -1061,6 +1052,9 @@ class Executor:
             if not positions:
                 try:
                     positions = self.c.get_positions(sym, fresh=True)
+                    if positions:
+                        log.info("ℹ️ %s 首次查无持仓但 fresh 重查有仓 "
+                                 "（缓存滞后），继续改单，未撤任何保护单", sym)
                 except TypeError:
                     pass   # 老客户端不支持 fresh，用原结果
             # dry-run 下真实持仓为空，回退到虚拟持仓
@@ -1068,6 +1062,8 @@ class Executor:
                 positions = [p for p in self.dry.all() if p.get("symbol") == sym]
             if not positions:
                 # fresh 重查仍无仓 = 真被条件单平掉了，残留挂单才清掉
+                log.warning("🗑️ %s 改单时查无持仓（含 fresh 重查）→ 判定已平仓："
+                            "撤残留保护单并清理 pending（仓位变动）", sym)
                 try:
                     self.c.cancel_all(sym)
                 except Exception:
