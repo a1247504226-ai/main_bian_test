@@ -1458,6 +1458,11 @@ class BinanceFutures:
                             sym, aid, type(e).__name__, e)
         out["algo_cancelled"] = n
         self._invalidate()
+        # 2026-12-11：撤保护单是重大仓位变动，必须 INFO 可见——
+        # 旧版只在 debug 打，用户完全看不到止损止盈单被撤（TAG 事故）。
+        if algos or n:
+            log.info("🧹 %s 已撤保护单：algo %d 张%s",
+                     sym, n, ("（撤单失败请查 warning）" if len(algos) != n else ""))
         return out
 
     def cancel_algo(self, symbol: str, algo_id: str) -> bool:

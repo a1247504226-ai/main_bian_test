@@ -1540,19 +1540,30 @@ async def main():
           "entry * 1.003 if direction" in open(
               os.path.join(BOT, "trader.py"), encoding="utf-8").read())
 
-    # ---- 2026-12-11：TP移损邮件 + 缓存滞后不误删pending ----
-    check("TP移损邮件函数存在",
-          "_notify_tp_hit" in open(os.path.join(BOT, "executor.py"),
-                      encoding="utf-8").read())
-    check("TP移损邮件在成功点调用",
-          open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
-          .count("_notify_tp_hit(") >= 2)
+    # ---- 2026-12-11：仓位变动详细日志（邮件只要开/平仓）----
     check("查无持仓时fresh重查",
           "get_positions(sym, fresh=True)" in open(
               os.path.join(BOT, "executor.py"), encoding="utf-8").read())
     check("日志不谎报移损成功",
           "尝试移损到" in open(os.path.join(BOT, "trader.py"),
                     encoding="utf-8").read())
+    check("撤保护单有INFO日志",
+          "已撤保护单" in open(os.path.join(BOT, "binance_futures.py"),
+                      encoding="utf-8").read())
+    check("pending清理有INFO日志",
+          "pending 已清理" in open(os.path.join(BOT, "executor.py"),
+                      encoding="utf-8").read())
+    check("TP移损成功有确认日志",
+          "移损成功确认" in open(os.path.join(BOT, "trader.py"),
+                      encoding="utf-8").read())
+    check("只开平仓发邮件(无TP移损邮件)",
+          "_notify_tp_hit" not in open(os.path.join(BOT, "executor.py"),
+                      encoding="utf-8").read())
+
+    # ---- 2026-12-11：开仓显式新时间戳（防旧仓污染）----
+    _src_ex = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()
+    check("开仓显式新created_at(2处)",
+          _src_ex.count('"created_at": datetime.now().isoformat') >= 2)
 
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")

@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-11.2"
+BUILD = "2026-12-11.4"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -1206,11 +1206,8 @@ class Trader:
             return
         if r.ok:
             self.stats["trail"] += 1
-            # 2026-12-11：TP到达移损成功发邮件（用户要「止盈邮件」）
-            try:
-                self.ex._notify_tp_hit(sym, level, target, new_sl, new_tp)
-            except Exception as _e:
-                log.debug("TP移损邮件失败: %s", _e)
+            log.info("✅ %s TP%d 移损成功确认：止损 %.8g，止盈 %.8g（仓位继续）",
+                     sym, level, new_sl, new_tp)
         else:
             # 2026-11-30：-2021（立即触发）时按回退链逐级重试：
             # TP3→TP2→TP1→成本，取第一个能挂上的。预检已拦大部分，
@@ -1244,12 +1241,6 @@ class Trader:
                             self.ex._alert(
                                 f"🛡️ {sym} TP{level} 目标止损被币安拒绝，"
                                 f"已回退到 {label} 止损 {price:.8g}（宁可少赚不亏）")
-                            # 2026-12-11：回退链成功也发邮件（标注入回退档）
-                            try:
-                                self.ex._notify_tp_hit(sym, level, target,
-                                                       price, new_tp, label)
-                            except Exception as _e:
-                                log.debug("TP回退邮件失败: %s", _e)
                             return
                         _err = str(getattr(r2, "error", "") or "")
                     except Exception as e2:
