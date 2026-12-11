@@ -178,7 +178,15 @@ class RiskManager:
             log.debug("重读风控状态失败（继续用内存值）: %s", e)
 
     # ---------------- 记录 ----------------
-    def record_trade(self, pnl: float, equity_after: float):
+    def record_trade(self, pnl: float, equity_after: float,
+                     count_as_loss: bool = True):
+        """记录一笔平仓盈亏。
+
+        2026-12-11：count_as_loss=False 用于「频道发过成本损信号」的仓位——
+        用户口径：成本损（保本离场）不算亏损，不进连亏计数。
+        注意 realized_pnl / trades 仍然照记，只是不动连亏计数，
+        避免日亏统计失真；也不清零已有连亏（平局不改变连亏状态）。
+        """
         self._reload_from_disk()
         self._ensure_today()
         # 当日首笔如果是「亏损平仓」（如隔夜仓被止盈止损单平掉），
@@ -188,7 +196,9 @@ class RiskManager:
             self.stats.start_equity = max(0.0, equity_after - pnl)
         self.stats.trades += 1
         self.stats.realized_pnl += pnl
-        if pnl > 0:
+        if not count_as_loss:
+            log.info("成本损平仓 %+.2fU：记入盈亏但不计入连亏/胜场", pnl)
+        elif pnl > 0:
             self.stats.wins += 1
             self.stats.consecutive_losses = 0
         elif pnl < 0:
@@ -202,7 +212,8 @@ class RiskManager:
         self._check_halt(equity_after)
         self._save()
 
-    def record_trade_once(self, key: str, pnl: float, equity_after: float) -> bool:
+    def record_trade_once(self, key: str, pnl: float, equity_after: float,
+                          count_as_loss: bool = True) -> bool:
         """按仓位唯一标识记账，同一笔仓位无论从 close 还是巡检触发只记一次。
 
         2026-11-29：巡检和 close 并发时，两边都看到 pending 存在、都调用
@@ -218,7 +229,8 @@ class RiskManager:
             # 2026-12-01：必须先记账成功再登记 key。以前先 add(key) 再
             # record_trade，若 record_trade 抛异常（磁盘满），key 已登记 →
             # 之后重试直接返回 False，盈亏永久丢失。
-            self.record_trade(pnl, equity_after)
+            self.record_trade(pnl, equity_after,
+                              count_as_loss=count_as_loss)
             self._accounted.add(key)
             # 2026-12-09：key 登记后必须落盘，否则重启丢失 → 重复记账。
             # record_trade 内部已 _save 过一次（含统计），这里再存一次把 key 带上。

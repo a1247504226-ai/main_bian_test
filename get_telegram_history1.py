@@ -113,8 +113,15 @@ async def get_history():
         if not text:
             continue
 
+        # 2026-12-10：提取 Telegram 引用/回复消息上下文。
+        # reply_to 是 MessageReplyHeader：reply_to_msg_id / quote_text。
+        # 被引用消息的原文稍后从「本批消息的 id→text 映射」里查，
+        # 绝大多数引用都指向本批内的消息，零额外网络请求。
+        _rt = getattr(message, "reply_to", None)
+        _reply_id = getattr(_rt, "reply_to_msg_id", None) if _rt else None
+        _quote = (getattr(_rt, "quote_text", None) or "").strip() if _rt else ""
         records.append(
-            (message.id, message.date, text)
+            (message.id, message.date, text, _reply_id, _quote)
         )
 
         if len(records) % 100 == 0:
@@ -130,13 +137,17 @@ async def get_history():
     # 第三步：写入，每行前面带时间戳
     # --------------------------------------------------------
 
+    # 先建立本批消息的 id → 正文映射，用于还原引用原文（零额外请求）
+    id_to_text = {rid: rtext for rid, _date, rtext, _rq, _qt in records}
+    missing_refs = set()
+
     with open(
         OUTPUT_FILE,
         "w",
         encoding="utf-8"
     ) as f:
 
-        for message_id, date, text in records:
+        for message_id, date, text, reply_id, quote in records:
 
             stamp = to_shanghai(date)
 
@@ -146,7 +157,25 @@ async def get_history():
 
                 f.write(f"[{stamp}] {line}\n")
 
+            # 2026-12-10：引用信息单独一行，放在正文之后。
+            # 格式：<!--REF reply_id|quote_text|ref_text -->
+            # 回放会先剥掉这一行再解析正文，避免引用里的币名/方向污染信号。
+            if reply_id:
+                ref_text = id_to_text.get(reply_id, "")
+                if not ref_text:
+                    missing_refs.add(reply_id)
+                # 转义：原文里的换行/竖线会被当成字段分隔，先替换掉
+                _q = quote.replace("|", "｜").replace("\n", " ")
+                _r = ref_text.replace("|", "｜").replace("\n", " ")
+                f.write(
+                    f"<!--REF {reply_id}|{_q}|{_r} -->\n"
+                )
+
             f.write("\n")
+
+    if missing_refs:
+        print(f"提示：{len(missing_refs)} 条引用指向本批以外的消息，原文留空"
+              f"（quote_text 仍保留）")
 
     print()
     print("=" * 70)

@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-10.5"
+BUILD = "2026-12-11.2"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -269,17 +269,43 @@ class Trader:
             _t = (reply_ctx.get(_field) or "").strip()
             if not _t:
                 continue
+            # 2026-12-10：多币名战绩汇总不能猜归属。
+            # 例「#CTR 市價空 Tp2拿下 #PRL 市價多 Tp1拿下 #JCT...」是
+            # 多个币的战绩播报，sp.parse 只返回第一个 CTR，若恰好持有 CTR
+            # 且价位碰巧匹配 → 把别的币的 TP_HIT 移损到 CTR 上。
+            _coins = _re.findall(r"#\s*([A-Za-z][A-Za-z0-9]{1,14})", _t)
+            _brag = bool(_re.search(
+                r"今日止盈|止盈第|Tp\d|TP\d|拿下|上电视|上电视|会员", _t))
+            if len(set(_coins)) >= 2 and _brag:
+                continue   # 多币战绩，整条跳过，不提供归属
             try:
                 _ev = _sp.parse(_t)
                 if _ev.symbol:
                     return _ev.symbol
             except Exception:
                 pass
-            # 正则兜底：#SOL / #SOLUSDT / 裸 SOL
+            # 正则兜底：#SOL / #SOLUSDT
             _m = _re.search(r"#\s*([A-Za-z][A-Za-z0-9]{1,14})", _t)
             if _m:
                 try:
                     _sym = _sp.normalize_symbol(_m.group(1))
+                    if _sym:
+                        return _sym
+                except Exception:
+                    pass
+            # 2026-12-10：裸币名（频道常写「MEW上線up，現價直接空」不带#）。
+            # 只认「币名 + 紧跟方向词」的强模式，避免把普通英文单词当币。
+            # 不在白名单里就交给 sp.normalize_symbol 判定（非USDT本位返回空）。
+            # 不用 \b：中文紧邻币名时（MEW上線）没有单词边界，会漏。
+            # 只认大写开头（真币名强特征）——小写会被 normalize 成
+            # THEUSDT/ANDUSDT 这类假币，宁可提不到也不提错。
+            _bare = _re.search(
+                r"([A-Z][A-Z0-9]{2,14})[^。！\n]{0,20}?"
+                r"(?:现价|現價|市价|市價)[^。！\n]{0,6}?(多|空)",
+                _t)
+            if _bare:
+                try:
+                    _sym = _sp.normalize_symbol(_bare.group(1))
                     if _sym:
                         return _sym
                 except Exception:
@@ -492,6 +518,15 @@ class Trader:
         # 所以必须先判轻仓，否则会被 skip_keywords 里的「补仓」误跳。
         light_words = self.cfg.light_keywords or []
         is_light = any(k in ev.raw for k in light_words)
+        # 2026-12-10：频道大量写「1%的仓位去尝试」「仓位：3%」而不写
+        # 「轻仓」两字。旧版只认 light_keywords（仅「轻仓」）→ 这些票
+        # 按默认 49% 保证金开，频道说1%却开49%（大49倍），资金风险。
+        # 补正则：只要消息里出现「N%仓位/仓位：N%」就算轻仓。
+        if not is_light:
+            import re as _re_l
+            is_light = bool(_re_l.search(
+                r"\d+\s*%[^。！\n]{0,8}仓位|仓位[^。！\n]{0,8}\d+\s*%",
+                ev.raw))
 
         # 含「补仓」等非轻仓排除词的票跳过：需要人工判断补仓时机，自动化跟不了
         if not is_light and self.cfg.skip_keywords:
@@ -895,8 +930,8 @@ class Trader:
                            direction: str, mark_now: float = 0.0):
         """止损回退价链（2026-12-01 用户明确规则，★别改顺序）：
 
-        到达 TP{N} → 止损挂该目标价外侧 0.5%；挂不上(-2021)
-        → 同档放宽 1% → 1.5% → 退到 TP{N-1} 各试 0.5%/1%/1.5%
+        到达 TP{N} → 止损挂该目标价外侧 0.3%；挂不上(-2021)
+        → 同档放宽 1% → 1.5% → 退到 TP{N-1} 各试 0.3%/1%/1.5%
         → 继续退 TP1 → 最后才成本保本。
 
         做空：止损挂目标价【上方】（BUY STOP，价格反弹侧），保本=成本下方；
@@ -913,23 +948,23 @@ class Trader:
                     seen.add(key)
                     out.append((label, float(price)))
         lv = min(level, len(tp_all))
-        # 从当前档位逐级退到 TP1，每档都试 0.5% → 1% → 1.5%
+        # 从当前档位逐级退到 TP1，每档都试 0.3% → 1% → 1.5%
         for cur in range(lv, 0, -1):
             t = tp_all[cur - 1]
-            for pct in (0.005, 0.01, 0.015):
+            for pct in (0.003, 0.01, 0.015):
                 add(f"TP{cur}{word}{int(pct*1000)/10:g}%",
                     t * (1 + pct) if short else t * (1 - pct))
-        # 最后保本：空单成本下方0.5%，多单成本上方0.5%
+        # 最后保本：空单成本下方0.3%，多单成本上方0.3%
         if entry and entry > 0:
-            add("成本", entry * (0.995 if short else 1.005))
+            add("成本", entry * (0.997 if short else 1.003))
         return out
 
     async def _handle_tp_hit(self, ev: sp.ParsedEvent):
         """阶梯移动止损 + 末档追踪止盈（用户 2026-11-22 定稿）
 
-        - 到 TP1 / TP2：止损移到该目标外侧 0.5%，止盈仍挂 TP3，继续持有
+        - 到 TP1 / TP2：止损移到该目标外侧 0.3%，止盈仍挂 TP3，继续持有
         - 到最后一档（TP3；只有 1 档时就是它）：
-            · 止损移到该目标外侧 0.5%
+            · 止损移到该目标外侧 0.3%
             · **止盈价再往趋势方向上移 1%**（多单 ×1.01 / 空单 ×0.99），
               避免大趋势起来后过早下车；tp_all 末档同步更新，
               下次同档到达可继续上移（追踪止盈）
@@ -1047,16 +1082,16 @@ class Trader:
         # 以前把末档也改成新止盈价，导致下次同档到达时止损用新价算，越抬越高。
         new_tp_all = list(tp_all)
 
-        # 止损移到目标价「外侧」0.5%：空单在上方，多单在下方
+        # 止损移到目标价「外侧」0.3%：空单在上方，多单在下方
         if direction == "short":
-            new_sl = target * 1.005
+            new_sl = target * 1.003
             if cur_sl and new_sl >= cur_sl:
                 log.info("%s TP%d 到达，新止损 %.8g 不优于当前 %.8g，保持不动",
                          sym, level, new_sl, cur_sl)
                 self.stats["skip"] += 1
                 return
         else:
-            new_sl = target * 0.995
+            new_sl = target * 0.997
             if cur_sl and new_sl <= cur_sl:
                 log.info("%s TP%d 到达，新止损 %.8g 不优于当前 %.8g，保持不动",
                          sym, level, new_sl, cur_sl)
@@ -1149,7 +1184,11 @@ class Trader:
                 log.warning("%s TP%d 取现价失败（%s），跳过现价预检、继续移损",
                             sym, level, e)
 
-        log.info("🎯 %s 到达 TP%d(%.8g)，止损上移到 %.8g，止盈挂 %.8g%s",
+        # 2026-12-11：改成「尝试移损」——旧文案在 amend 【之前】就说
+        # 「止损上移到 X」，实际 amend 可能失败（无持仓/缓存滞后），
+        # 实盘 TAG 就是看到这条成功日志以为移了，结果保护单被撤。
+        # 是否真的成功看后面的邮件【TPN止盈移损】或失败告警。
+        log.info("🎯 %s 到达 TP%d(%.8g)，尝试移损到 %.8g，止盈挂 %.8g%s",
                  sym, level, target, new_sl, new_tp,
                  "（末档追踪 +1%）" if is_last else f"（继续博 TP{min(n, 3)}）")
         try:
@@ -1167,6 +1206,11 @@ class Trader:
             return
         if r.ok:
             self.stats["trail"] += 1
+            # 2026-12-11：TP到达移损成功发邮件（用户要「止盈邮件」）
+            try:
+                self.ex._notify_tp_hit(sym, level, target, new_sl, new_tp)
+            except Exception as _e:
+                log.debug("TP移损邮件失败: %s", _e)
         else:
             # 2026-11-30：-2021（立即触发）时按回退链逐级重试：
             # TP3→TP2→TP1→成本，取第一个能挂上的。预检已拦大部分，
@@ -1200,6 +1244,12 @@ class Trader:
                             self.ex._alert(
                                 f"🛡️ {sym} TP{level} 目标止损被币安拒绝，"
                                 f"已回退到 {label} 止损 {price:.8g}（宁可少赚不亏）")
+                            # 2026-12-11：回退链成功也发邮件（标注入回退档）
+                            try:
+                                self.ex._notify_tp_hit(sym, level, target,
+                                                       price, new_tp, label)
+                            except Exception as _e:
+                                log.debug("TP回退邮件失败: %s", _e)
                             return
                         _err = str(getattr(r2, "error", "") or "")
                     except Exception as e2:
@@ -1238,8 +1288,8 @@ class Trader:
             return
         """带币种 + 盈利语境但没写 TP 档位/价位 → 查合约现价移损。
 
-        用户 2026-12-02 规则：做多止损挂现价【下方】0.5%，挂不上退 1%、1.5%；
-        做空挂现价【上方】0.5%/1%/1.5%。止盈保持原样不动。
+        用户 2026-12-02 规则：做多止损挂现价【下方】0.3%，挂不上退 1%、1.5%；
+        做空挂现价【上方】0.3%/1%/1.5%。止盈保持原样不动。
         传出价位后由 amend_protection 处理（它内部有 -2021 及撤单/挂单兜底）。
         """
         sym = ev.symbol
@@ -1278,10 +1328,10 @@ class Trader:
             log.warning("盈利移损 %s：现价无效(%s)，跳过", sym, px)
             self.stats["skip"] += 1
             return
-        # 2026-12-03：用户明确规则「0.5% 挂不上就 1%，再 1.5%」——
+        # 2026-12-03：用户明确规则「0.3% 挂不上就 1%，再 1.5%」——
         # 必须【当场逐档重试】，不是只挑第一档失败后等下轮（下轮还是同一价）。
         cands = []
-        for pct in (0.005, 0.01, 0.015):
+        for pct in (0.003, 0.01, 0.015):
             price = px * (1 + pct) if direction == "short" else px * (1 - pct)
             label = f"现价{'上' if direction == 'short' else '下'}{int(pct*1000)/10:g}%"
             better = (price < cur_sl) if direction == "short" else (price > cur_sl)
@@ -1325,7 +1375,7 @@ class Trader:
         log.warning("%s 盈利移损所有档位失败（%s），止损保持 %.8g",
                     sym, _last_err, cur_sl)
         self.ex._critical(
-            f"⚠️ {sym} 盈利移损失败（0.5/1/1.5% 都挂不上）：{_last_err}" + chr(10)
+            f"⚠️ {sym} 盈利移损失败（0.3/1/1.5% 都挂不上）：{_last_err}" + chr(10)
             + f"   已放入重试队列，当前止损仍在 {cur_sl:.8g}", key=f"pm_fail_{sym}")
         _pmr = getattr(self, "_be_retry", {})
         _pmr[sym] = {"sl": cands[0][1], "retry": 0}
@@ -1339,7 +1389,7 @@ class Trader:
                         ev.symbol or "-", self._msg_age, _ma)
             self.stats["ignore"] += 1
             return
-        """成本损/保本损：把止损移到成本上方 0.5%，止盈不变。
+        """成本损/保本损：把止损移到成本上方 0.3%，止盈不变。
 
         频道写法如「#INX 獲利中 穩健帶成本損」。
         无币种时：仅当账户只有 1 个仓位时才归属；若消息还带了价位，
@@ -1394,10 +1444,10 @@ class Trader:
             self.stats["skip"] += 1
             return
         direction = (info.get("direction") or "").lower()
-        # 成本上方 0.5%：多单在成本之上，空单在成本之下
-        new_sl = entry * 1.005 if direction == "long" else entry * 0.995
+        # 成本上方 0.3%：多单在成本之上，空单在成本之下
+        new_sl = entry * 1.003 if direction == "long" else entry * 0.997
         # 2026-12-07：必须校验新止损是否已经在现价的「错误一侧」。
-        # 多单成本损价在成本上方，若当前只涨了 0.3%（mark < entry*1.005），
+        # 多单成本损价在成本上方，若当前只涨了 0.2%（mark < entry*1.003），
         # 新止损高于现价 → 挂出即触发（-2021），回滚后 _be_retry 再失败 3 次，
         # 白烧权重且保本永远不生效。现价还没到成本损位就跳过，等涨到再挂。
         try:
@@ -1430,7 +1480,7 @@ class Trader:
         # 止盈不变：完全保留现有 tp / tp_all；relaxed=True 允许止损进盈利区
         cur_tp = info.get("tp")
         tp_all = list(info.get("tp_all") or [])
-        log.info("🔒 %s 成本损：止损 %.8g → %.8g（成本 %.8g 上方0.5%%），止盈保持 %s",
+        log.info("🔒 %s 成本损：止损 %.8g → %.8g（成本 %.8g 上方0.3%%），止盈保持 %s",
                  sym, cur_sl, new_sl, entry, cur_tp)
         try:
             r = await asyncio.to_thread(
@@ -1442,6 +1492,7 @@ class Trader:
             return
         if r.ok:
             self.stats["trail"] += 1
+            self._mark_cost_exit(sym)
             self.ex._alert(f"🔒 {sym} 已上成本损：止损 {new_sl:.8g}，止盈不变")
         else:
             # 2026-11-29：不能用 TPSLBuffer.restore —— 它要求 tp+sl 都有才 ready，
@@ -1452,6 +1503,19 @@ class Trader:
                 self._be_retry = {}
             self._be_retry[sym] = {"sl": new_sl, "retry": 0}
             self.stats["fail"] += 1
+
+    def _mark_cost_exit(self, sym: str):
+        """2026-12-11：标记该仓「已上成本损」，平仓时不计入连亏。
+
+        pending.add 会在 amend 时覆盖 info，标记靠 add 内的保留逻辑存活；
+        这里在 amend 成功后写一次，确保重试成功路径也能打上。
+        """
+        try:
+            info = self.ex.pending.get(sym)
+            if info is not None:
+                info["cost_exit"] = True
+        except Exception as e:
+            log.debug("标记成本损 %s 失败: %s", sym, e)
 
     def _actual_positions(self):
         """账户当前所有实际持仓（用于无币种离场归属）"""
@@ -1646,6 +1710,7 @@ class Trader:
                     if r.ok:
                         _be_retry.pop(sym, None)
                         self.stats["trail"] += 1
+                        self._mark_cost_exit(sym)   # 成本损不计连亏
                         self.ex._alert(f"🔒 {sym} 保本移损重试成功")
                     elif self._permanent_amend_err(r.error):
                         _be_retry.pop(sym, None)
@@ -1781,7 +1846,9 @@ class Trader:
                             if pnl != 0.0:
                                 _key = str(info.get("created_at") or sym)
                                 if self.ex.risk.record_trade_once(
-                                        _key, pnl, bal["total"]):
+                                        _key, pnl, bal["total"],
+                                        count_as_loss=not bool(
+                                            info.get("cost_exit"))):
                                     _recorded = True
                                     self.ex._alert(
                                     f"📊 {sym} 被交易所止盈/止损平掉，已补记盈亏 "

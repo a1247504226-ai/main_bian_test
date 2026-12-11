@@ -235,12 +235,19 @@ class PendingStore:
         # created_at 做 key 会把两笔当一笔、仓位年龄判断也把新仓当老仓。
         # amend 改单传的是 protected，仍保留首次创建时间（告警计时不重置）。
         _new_open = (info.get("status") != "protected")
+        # 2026-12-11：成本损标记必须跨改单保留——频道发过「成本损」信号后，
+        # amend_protection 会再次 add() 覆盖 info，若不保留，平仓时
+        # 就不知道这笔是成本损、会被误计入连亏（用户明确不算）。
+        # 只有真开新仓（_new_open）才清空标记。
+        _cost_exit = (False if _new_open
+                      else bool(prev.get("cost_exit")) or bool(info.get("cost_exit")))
         self._data[key] = {
             **info,
             "created_at": (info.get("created_at")
                            or (datetime.now().isoformat(timespec="microseconds")
                                if _new_open else prev.get("created_at"))
                            or datetime.now().isoformat(timespec="microseconds")),
+            "cost_exit": _cost_exit,
         }
         self._save()
 
@@ -449,6 +456,29 @@ class Executor:
             self.mailer.send(f"【开仓】{sym} {direction.upper()}", body)
         except Exception as e:
             log.warning("开仓邮件发送失败: %s", e)
+
+    def _notify_tp_hit(self, sym, level, target, new_sl, new_tp,
+                       fallback_label=""):
+        """2026-12-11：TP 到达、止损上移后推邮件（用户要「止盈邮件」）。
+
+        这是移损通知，不是平仓——止盈仍在挂单继续博下一档。
+        fallback_label 非空表示目标止损被币安拒、回退到某档后才挂上。
+        """
+        if not self.mailer:
+            return
+        body = (
+            f"币种：{sym}\n"
+            f"触发档位：TP{level}\n"
+            f"触发目标价：{target:.8g}\n"
+            f"新止损：{new_sl:.8g}\n"
+            f"止盈仍挂：{new_tp:.8g}（继续博下一档）\n"
+            + (f"备注：目标止损被拒，已回退到 {fallback_label}\n" if fallback_label else "")
+            + f"\n—— TP 到达自动移损，仓位仍在，未平仓"
+        )
+        try:
+            self.mailer.send(f"【TP{level}止盈移损】{sym}", body)
+        except Exception as e:
+            log.warning("TP移损邮件入队失败: %s", e)
 
     def _notify_closed_by_exchange(self, sym, direction, pnl, entry,
                                    sl, tp, equity,
@@ -1024,6 +1054,15 @@ class Executor:
         sym = symbol.upper()
         try:
             positions = self.c.get_positions(sym)
+            # 2026-12-11：查不到持仓时【必须 fresh 重查一次】再决定清理。
+            # get_positions(sym) 会命中 1.5 秒前的全量缓存，刚开的仓可能
+            # 还没进缓存 → 误判无仓 → cancel_all 撤掉止损止盈单 + 删 pending
+            # → 仓位裸奔、后续 TP 通知全被忽略（实盘 TAG 事故）。
+            if not positions:
+                try:
+                    positions = self.c.get_positions(sym, fresh=True)
+                except TypeError:
+                    pass   # 老客户端不支持 fresh，用原结果
             # dry-run 下真实持仓为空，回退到虚拟持仓
             if not positions and self.dry_run:
                 positions = [p for p in self.dry.all() if p.get("symbol") == sym]
@@ -1477,7 +1516,11 @@ class Executor:
             # 同一币第二次开仓的盈亏会被误判重复而漏记（连亏/日亏熔断失效）。
             _pinfo = self.pending.get(sym) or {}
             _key = str(_pinfo.get("created_at") or sym)
-            self.risk.record_trade_once(_key, pnl, bal["total"])
+            # 2026-12-11：频道发过成本损信号的仓位，平仓盈亏照记，
+            # 但不计入连亏（用户口径：成本损不算亏损）
+            self.risk.record_trade_once(
+                _key, pnl, bal["total"],
+                count_as_loss=not bool(_pinfo.get("cost_exit")))
             self.pending.remove(sym)
             # 2026-12-09：仓位结束，清除「撤单未确认」告警去重标记，
             # 下次同币开仓再遇撤单失败能正常告警（否则永久沉默）。

@@ -23,7 +23,7 @@ OPEN = "OPEN"        # 开仓
 TPSL = "TPSL"        # 止盈止损（可能只有一半）
 CLOSE = "CLOSE"      # 明确要求离场
 TP_HIT = "TP_HIT"    # 到达某个止盈目标（TP1/TP2/TP3）
-BREAKEVEN = "BREAKEVEN"  # 移动止损到成本（上方0.5%），止盈不变（2026-11-26）
+BREAKEVEN = "BREAKEVEN"  # 移动止损到成本（上方0.3%），止盈不变（2026-11-26；2026-12-11调）
 # 2026-12-02：带币种 + 盈利语境但消息里没写 TP 档位/价位 → 查合约现价移损
 # （做多现价下方0.5/1/1.5%，做空上方），止盈不变。
 PROFIT_MOVE = "PROFIT_MOVE"
@@ -343,7 +343,7 @@ def parse(text: str) -> ParsedEvent:
     direction = detect_direction(t)
     symbol = extract_symbol_near_direction(t) or extract_symbol(t)
 
-    # 2026-11-26：成本损/保本损 = 把止损移到成本上方0.5%，止盈不变。
+    # 2026-11-26：成本损/保本损 = 把止损移到成本上方0.3%，止盈不变。
     # 频道写法极多（「穩健帶成本損」「成本損帶上」「減倉帶好成本損」「移到保本損」）。
     # 必须带 #币种才执行（无币种无法可靠归属，成本损移错仓很危险）。
     # 排除「扫成本损了/打掉保本了」这类「已经发生」的描述。
@@ -391,7 +391,7 @@ def parse(text: str) -> ParsedEvent:
                 except ValueError:
                     pass
         return ParsedEvent(BREAKEVEN, symbol=norm, raw=raw, be_price=be_price,
-                           note="成本损/保本损→移止损到成本上方0.5%")
+                           note="成本损/保本损→移止损到成本上方0.3%")
 
     # 消息里顺带提到别的币是常态，只记一笔，不跳过（避免误伤正常信号）
     all_syms = [s.upper() for s in SYMBOL_RE.findall(t)
@@ -507,7 +507,7 @@ def parse(text: str) -> ParsedEvent:
     # ---------- 2. 止盈止损：有冒号+数字，且不是结果通知 ----------
     # 2026-12-02：明确「止损移至/提到 X」带价位时，即使消息含「浮盈/获利中」
     # 这类 NOISE_KEYS 也要放行——否则被 is_noise 挡掉后，会被 PROFIT_MOVE
-    # 兜底捞走并改用现价±0.5%，把频道明确给的价位吞掉（用户实测 #SPCX 167.5）。
+    # 兜底捞走并改用现价±0.3%，把频道明确给的价位吞掉（用户实测 #SPCX 167.5）。
     _explicit_sl_move = sl_move is not None and bool(SL_MOVE_RE.search(t))
     # 2026-12-02：带明确价位 + 修改动词（改一下/修改/调整）也是真改单，
     # 即使含「离场/减仓」这类 NOISE 词也放行——用户实测 CT 那条消息
