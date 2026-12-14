@@ -265,6 +265,24 @@ class PendingStore:
     def get(self, symbol: str) -> Optional[Dict[str, Any]]:
         return self._data.get(symbol.upper())
 
+    def mark_cost_exit(self, symbol: str) -> bool:
+        """2026-12-14：打「成本损」标记并【立即落盘】。
+
+        旧版在 trader 里直接改内存 dict（pending.get 返回引用），从不 _save：
+        进程重启后标记丢失 → 保本平仓被当成亏损计入连亏 → 连亏 3 笔熔断
+        误触发（主网会毫无预兆地停止跟单，只能人工 resume）。
+
+        故意不走 add()：add() 里 status != "protected" 会强制把 cost_exit
+        清成 False，provisional 仓（兜底阶段就上成本损）标记会被抹掉。
+        """
+        key = symbol.upper()
+        info = self._data.get(key)
+        if info is None:
+            return False
+        info["cost_exit"] = True
+        self._save()
+        return True
+
     def all(self) -> Dict[str, Dict[str, Any]]:
         return dict(self._data)
 
@@ -919,6 +937,15 @@ class Executor:
                                    error=f"保护单失败: {e}")
 
             # ---------- 8. 记录 ----------
+            # 2026-12-14：先把同币遗留的旧 pending 结掉再覆盖。
+            # 旧仓被交易所止盈/止损单平掉后，巡检要等 pos_check_interval
+            # （默认 3 小时）才会补记盈亏；这期间同币又来开仓信号，
+            # 下面的 pending.add 会用新的 created_at 覆盖旧记录 →
+            # 旧那笔的盈亏永远补记不上 → 连亏/日亏统计少一笔，
+            # 熔断该触发时不触发。走到这里说明 check_open 已确认该币
+            # 无实际持仓，所以旧记录必然是「已了结但未对账」。
+            self._settle_stale_pending(sym, equity)
+
             # 结构化单行日志：一行一笔，方便 grep 和事后对账
             log.info(
                 "开仓成交 | %s %s | 数量 %s | 成交价 %.6g | 名义 %.2fU | 保证金 %.2fU | "
@@ -1002,6 +1029,40 @@ class Executor:
             return OrderResult(False, sym, direction, error=str(e))
 
     # ------------------------------------------------------------------
+    def _settle_stale_pending(self, sym: str, equity: float):
+        """开新仓前，把同币遗留的旧 pending 结掉（补记盈亏）。
+
+        只有「旧仓已被交易所条件单平掉、巡检还没轮到、同币又来了新信号」
+        这一种情况会命中；此时 pending 里还躺着旧记录，如果直接 add 覆盖，
+        旧那笔盈亏就永远进不了连亏/日亏统计。
+        没有旧记录时立刻返回，零 API 开销。
+        """
+        prev = self.pending.get(sym) or {}
+        old_ca = prev.get("created_at")
+        if not old_ca:
+            return
+        try:
+            created_ms = int(datetime.fromisoformat(old_ca).timestamp() * 1000) - 5000
+        except Exception:
+            return
+        try:
+            pnl = self.c.get_realized_pnl(sym, created_ms)
+        except Exception as e:
+            log.warning("%s 旧仓盈亏补记失败（不影响新仓）: %s", sym, e)
+            return
+        if pnl == 0.0:
+            return
+        try:
+            if self.risk.record_trade_once(
+                    str(old_ca), pnl, equity,
+                    count_as_loss=not bool(prev.get("cost_exit"))):
+                log.info("🧾 %s 旧仓（开仓 %s）已了结但未对账，"
+                         "开新仓前补记盈亏 %+.2fU", sym, old_ca, pnl)
+                self._alert(f"📊 {sym} 旧仓已了结，开新仓前补记盈亏 {pnl:+.2f}U"
+                            f"（风控统计已更新）")
+        except Exception as e:
+            log.warning("%s 旧仓盈亏入账失败: %s", sym, e)
+
     def _emergency_close(self, sym: str, pos_side: str, qty: float,
                          prefix: str = "EM") -> bool:
         """保护单挂不上时的紧急市价平仓。返回是否成功。"""
@@ -1134,13 +1195,29 @@ class Executor:
             # 只给一边时，从现有挂单里取另一边的价位
             if tp_price is None or sl_price is None:
                 try:
-                    for o in self.c.get_open_orders(sym):
+                    # 2026-12-14：必须 strict=True。非 strict 时 algo 查询失败会被
+                    # 吞掉、只返回普通单 → tp_price 仍是 None → 下面 cancel_all
+                    # 把真实止盈撤掉，`if tp_price:` 为假又不补挂，日志还写「成交」
+                    # → 仓位永久只剩止损，用户完全无感。
+                    # 查不清就中止改单，什么都不撤，保持现状。
+                    for o in self.c.get_open_orders(sym, strict=True):
                         if o.get("type") == "TAKE_PROFIT_MARKET" and tp_price is None:
                             tp_price = float(o["stopPrice"])
                         elif o.get("type") == "STOP_MARKET" and sl_price is None:
                             sl_price = float(o["stopPrice"])
                 except Exception as e:
-                    log.warning("读取现有挂单失败: %s", e)
+                    log.error("%s 读取现有挂单失败，中止改单（不撤任何保护单）: %s",
+                              sym, e)
+                    return OrderResult(False, sym, direction,
+                                       error=f"读取现有挂单失败，已中止改单: {e}")
+
+            # 2026-12-14：交易所查不到止盈价时，用本地记录的 tp 兜底。
+            # 撤单后如果不重挂，仓位就只剩止损了。
+            if tp_price is None:
+                _ptp = (self.pending.get(sym) or {}).get("tp")
+                if _ptp:
+                    tp_price = float(_ptp)
+                    log.info("%s 交易所查不到止盈单，按本地记录补挂 %.8g", sym, tp_price)
 
             if tp_price and sl_price and self.strict_price_check:
                 if relaxed:
@@ -1177,6 +1254,27 @@ class Executor:
                     if direction == "short" and not (tp_price < entry < sl_price):
                         return OrderResult(False, sym, direction,
                                            error=f"空单价位不合理 entry={entry} sl={sl_price} tp={tp_price}")
+                    # 2026-12-14：非 relaxed 分支也必须校验【现价侧】。
+                    # 只比 entry 会放过「相对入场是正确一侧、但已被现价穿过」
+                    # 的价位（多单 entry 100 / 现价 96 / 新止损 96.5）：
+                    # 校验通过 → cancel_all 撤掉旧止损 → 新单 -2021 立即触发被拒
+                    # → 回滚再挂旧止损（白烧 240+ 权重）。行情快时这段来回
+                    # 还可能撞上价格继续走，最终只能紧急市价平仓。
+                    try:
+                        _mk3 = self.c.get_mark_price(sym)
+                    except Exception:
+                        _mk3 = 0.0
+                    if _mk3 > 0:
+                        if direction == "long" and sl_price >= _mk3 * 0.9995:
+                            return OrderResult(
+                                False, sym, direction,
+                                error=f"多单止损 {sl_price:.6g} 已在现价 "
+                                      f"{_mk3:.6g} 上方，会立即触发，拒绝改单")
+                        if direction == "short" and sl_price <= _mk3 * 1.0005:
+                            return OrderResult(
+                                False, sym, direction,
+                                error=f"空单止损 {sl_price:.6g} 已在现价 "
+                                      f"{_mk3:.6g} 下方，会立即触发，拒绝改单")
                     # 距离校验：频道笔误（止损多打一个 0）会挂出永远不触发的止损，
                     # 等于完全没有保护，必须在挂单前拦掉
                     for label, price, hi in (("止损", sl_price, 0.25),

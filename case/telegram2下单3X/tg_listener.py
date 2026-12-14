@@ -167,6 +167,12 @@ class TgListener:
         # 记录每个消息最后处理过的文本，用来识别「假编辑」：
         # 点赞、表情回应、回复计数变化都会触发 MessageEdited，但正文没变
         self._last_text: Dict[int, str] = {}
+        # 2026-12-14：告警出口。旧版代码里直接写 self.ex._critical(...) /
+        # getattr(self, "notifier")，但两个属性从来没被赋值 →
+        # FloodWait 告警和「频道撤回消息」提醒全部静默丢失（只剩日志）。
+        # 由 run_live 构造后注入。
+        self.ex = None
+        self.notifier = None
 
     # ---------------- 去重 ----------------
     def _load_seen(self, path):
@@ -175,8 +181,17 @@ class TgListener:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     return set(json.load(f))
-            except Exception:
-                pass
+            except Exception as e:
+                # 2026-12-14：损坏必须留痕。旧版静默吞掉 → 去重集合清零，
+                # 而 TG 断线重连会补发停机期间的消息；10 分钟内的开仓信号
+                # 会被当成新的再执行一次（同币已有仓会被 open() 拦住，
+                # 但 TPSL/离场仍会重复处理）。至少让人知道去重失效了。
+                log.error("❌ 去重记录损坏（%s），本次去重集合为空，"
+                          "可能重复处理最近 10 分钟内的补发消息: %s", path, e)
+                try:
+                    os.replace(path, path + ".corrupt")
+                except Exception:
+                    pass
         return set()
 
     def _save_seen(self):
@@ -389,12 +404,20 @@ class TgListener:
                     log.warning("频道撤回了消息 #%d（原为 %s %s），"
                                 "如已按此信号下单请人工核对仓位",
                                 _id, _ev.kind, _ev.symbol or "-")
+                    # 2026-12-14：撤回的是开仓/离场信号，属重大变动，
+                    # 必须走 _critical 发邮件（TG 可能没配）。旧版只找
+                    # self.notifier（从未赋值）→ 这条提醒从来没发出去过。
                     try:
-                        import notifier as _n
-                        _nt = getattr(self, "notifier", None)
-                        if _nt:
-                            _nt.send(f"⚠️ 频道撤回消息 #{_id}（原 {_ev.kind} "
-                                     f"{_ev.symbol or '-'}），请核对是否有对应仓位")
+                        if getattr(self, "ex", None) is not None:
+                            self.ex._critical(
+                                f"⚠️ 频道撤回了消息 #{_id}"
+                                f"（原为 {_ev.kind} {_ev.symbol or '-'}）\n"
+                                f"   如已按这条信号下过单，请人工核对仓位",
+                                key=f"msg_deleted_{_id}")
+                        elif getattr(self, "notifier", None):
+                            self.notifier.send(
+                                f"⚠️ 频道撤回消息 #{_id}（原 {_ev.kind} "
+                                f"{_ev.symbol or '-'}），请核对是否有对应仓位")
                     except Exception:
                         pass
                 self._last_text.pop(_id, None)
@@ -407,16 +430,30 @@ class TgListener:
             # 直接把 auth key 作废。旧 session 永久失效，只能重新登录。
             if is_dead_session(e):
                 raise SessionInvalidError(session_invalid_hint(self.session_path)) from e
-            # 2026-12-14：FloodWait（TG 限频）单独打明确日志——否则
-            # systemd 5 秒重启循环、日志里只有异常栈，很难一眼看出原因。
+            # 2026-12-14：FloodWait（TG 限频）单独处理。
+            # 旧版只打日志然后 raise → SystemExit(3) → systemd 每 5 秒重启一次，
+            # 而限频期间每次重连都会再撞一次 FloodWait，50 次后 StartLimitBurst
+            # 打满、服务直接 failed，bot 彻底停摆，还看不出是限频。
+            # 现在先在进程内睡够限频时长再退出，让下一次启动就能连上。
             _cname = type(e).__name__
             if "Flood" in _cname:
-                _secs = getattr(e, "seconds", "?")
-                log.error("⏳ Telegram FloodWait %s 秒（限频）：%s", _secs, e)
-                self.ex._critical(
-                    f"⏳ TG 频道限频 FloodWait {_secs} 秒，bot 短暂收不到信号；"
-                    f"服务将自动重启重连", key="tg_flood") if getattr(
-                        self, "ex", None) else None
+                try:
+                    _secs = int(getattr(e, "seconds", 60) or 60)
+                except Exception:
+                    _secs = 60
+                _wait = max(5, min(_secs + 5, 900))
+                log.error("⏳ Telegram FloodWait %d 秒（限频）：先等 %d 秒再退出重连，"
+                          "避免 5 秒重启循环反复撞限频", _secs, _wait)
+                if getattr(self, "ex", None) is not None:
+                    try:
+                        self.ex._critical(
+                            f"⏳ TG 频道限频 FloodWait {_secs} 秒\n"
+                            f"   bot 会先等待 {_wait} 秒再自动重连，这段时间收不到信号\n"
+                            f"   若频繁出现：检查是否同一 session 在多处登录",
+                            key="tg_flood")
+                    except Exception:
+                        pass
+                await asyncio.sleep(_wait)
             raise
         finally:
             self._save_seen()

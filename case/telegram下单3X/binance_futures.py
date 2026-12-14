@@ -827,6 +827,13 @@ class BinanceFutures:
                     f["tick"] = Decimal(flt["tickSize"])
                 elif t == "MIN_NOTIONAL":
                     f["minNotional"] = Decimal(flt.get("notional", "5"))
+                # 2026-12-14：部分交易对改用 NOTIONAL 过滤器（字段名 minNotional，
+                # 与 MIN_NOTIONAL 的 notional 不同）。旧版不认 → 退回默认 5U，
+                # 名义不足时被币安 -4164 拒单（20U/100U 门槛的币全中）。
+                elif t == "NOTIONAL":
+                    _mn = flt.get("minNotional")
+                    if _mn and Decimal(_mn) > 0:
+                        f["minNotional"] = Decimal(_mn)
             self._filters[sym] = f
         self._info_loaded = True
         log.info("已加载 %d 个交易对的精度规则", len(self._filters))

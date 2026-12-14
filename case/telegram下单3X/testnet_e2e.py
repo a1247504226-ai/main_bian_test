@@ -184,6 +184,18 @@ async def run_split(args, client, executor, trader, mark):
 
 async def run(args):
     cfg = load_config("config.yaml")
+    # 2026-12-14：主网硬拦截。旧版只把 dry_run 改 False，testnet 跟随
+    # config.yaml —— 部署完切了 testnet:false 之后再跑本脚本，就是拿真钱
+    # 开仓、改单、移损、平仓。脚本名骗人，必须拦住。
+    if not cfg.testnet and not getattr(args, "allow_mainnet", False):
+        log("=" * 60)
+        log("❌ 拒绝执行：当前 config.yaml 是【主网】(testnet: false)")
+        log("   本脚本会真实下单（开仓 → 改单 → 移损 → 平仓），")
+        log("   在主网运行会动用真实资金。")
+        log("   ")
+        log("   想验证主网链路请先停服务，确认后加 --allow-mainnet")
+        log("=" * 60)
+        return 2
     cfg.dry_run = False          # 真实测试网下单（虚拟资金）
     sym = args.symbol.upper()
     log(f"环境: testnet={cfg.testnet}  {cfg.leverage}x  每仓 {cfg.margin_pct*100:.0f}%  "
@@ -212,6 +224,10 @@ def main():
     ap.add_argument("--sl-pct", type=float, default=6.0, help="开仓止损幅度%%")
     ap.add_argument("--light", action="store_true",
                     help="开仓消息带「轻仓」，验证小仓位(2x/10%%)链路")
+    # 2026-12-14：主网护栏。脚本名带 testnet，但 testnet 开关是读 config.yaml 的，
+    # 主网配置下跑它 = 用真实资金开仓/改单/平仓。必须显式加参数才允许。
+    ap.add_argument("--allow-mainnet", action="store_true",
+                    help="允许在主网运行（会动用真实资金，慎用）")
     args = ap.parse_args()
     try:
         return asyncio.run(run(args))

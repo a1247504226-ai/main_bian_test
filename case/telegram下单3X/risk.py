@@ -97,13 +97,22 @@ class RiskManager:
             except Exception as e:
                 # 2026-12-01：状态文件损坏 → 熔断状态丢失 → 重启后可绕过风控
                 # 继续开仓。备份坏文件（便于人工核对），并升级为 error 告警。
-                log.error("❌ 风控状态文件损坏（%s），熔断状态已丢失！"
-                          "已备份为 .corrupt，重启后请确认是否需要手动 resume",
-                          e)
+                log.error("❌ 风控状态文件损坏（%s）。已备份为 .corrupt，"
+                          "并按【熔断】处理（不再从零统计），"
+                          "核对后执行 main.py resume --yes 解除", e)
                 try:
                     os.replace(self.state_file, self.state_file + ".corrupt")
                 except Exception:
                     pass
+                # 2026-12-14：损坏时【默认熔断】而不是从零开始。
+                # 文件损坏说明我们不知道之前连亏几笔、当天亏了多少，
+                # 拿一个干净的统计继续开仓 = 在未知风险下用真钱下注。
+                # 主网必须 fail-closed：停下等人确认，再 resume 解除。
+                return DailyStats(
+                    day=today, halted=True,
+                    halt_reason="风控状态文件损坏，无法确认连亏/日亏，"
+                                "请核对后执行 main.py resume --yes")
+        # 首次运行（文件不存在）：干净的当日统计，不是熔断
         return DailyStats(day=today)
 
     def _save(self):

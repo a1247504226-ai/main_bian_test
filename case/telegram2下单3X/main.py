@@ -85,7 +85,8 @@ def build(cfg: Config):
 
 
 # ----------------------------------------------------------------------
-def cmd_check(cfg: Config, client: BinanceFutures, notifier):
+def cmd_check(cfg: Config, client: BinanceFutures, notifier, mailer=None,
+              test_mail: bool = False):
     print("=" * 60)
     print("配置检查")
     print("=" * 60)
@@ -94,6 +95,33 @@ def cmd_check(cfg: Config, client: BinanceFutures, notifier):
     print(f"  模式:        {'DRY-RUN 只打印' if cfg.dry_run else 'LIVE 真实下单'}")
     print(f"  API Key:     {'已配置 ' + cfg.active_api_key[:8] + '...' if cfg.active_api_key else '未配置'}")
     print(f"  Telegram:    {'已配置' if notifier.enabled else '未配置'}")
+    # 2026-12-14：上面那行只是「发告警的 bot」，真正收信号的是 Telethon 监听。
+    # 旧版 check 完全不看信号源：TG_CHANNEL 漏填、session 没登录，check 照样
+    # 一片绿，systemd 起来后 sys.exit(1) 无限重启，人还以为是行情没信号。
+    try:
+        from tg_listener import check_ready as _tg_ready
+        _tg_problem = _tg_ready(cfg.tg_api_id, cfg.tg_api_hash, cfg.tg_channel)
+    except Exception as _e:
+        _tg_problem = f"无法校验（{_e}）"
+    if _tg_problem:
+        print(f"  信号源:      ❌ {_tg_problem}")
+    else:
+        print(f"  信号源:      ✅ 监听 {cfg.tg_channel}")
+    _sess = (cfg.tg_session if str(cfg.tg_session).endswith(".session")
+             else str(cfg.tg_session) + ".session")
+    import os as _os
+    if _os.path.exists(_sess):
+        print(f"  session:     ✅ {_sess}")
+    else:
+        print(f"  session:     ❌ 找不到 {_sess} → 先跑 python tg_login.py")
+    # 2026-12-14：邮件是主网【唯一】的开仓/平仓通知渠道（TG 只是辅助）。
+    # 国外 VPS 上 SMTP 465 被机房封掉很常见，旧版 check 完全不提邮件 →
+    # 配错了也能一路绿灯上线，之后开平仓全程静默。
+    if mailer is not None and mailer.enabled:
+        print(f"  邮件:        已配置 {mailer.server}:{mailer.port} → {mailer.to}")
+    else:
+        print("  邮件:        ⚠️ 未配置（开仓/平仓将没有任何通知）")
+        print("               在 .env.bot 填 SMTP_SERVER/SMTP_USER/SMTP_PASSWORD/SMTP_TO")
     print(f"  杠杆:        {cfg.leverage}x (上限 {cfg.max_leverage}x)")
     print(f"  保证金模式:  逐仓 ISOLATED（每次开仓前强制设置，单仓爆仓不牵连其他仓）")
     print(f"  单笔保证金:  {cfg.margin_pct*100:.0f}% 权益 → 名义 {cfg.margin_pct*cfg.leverage*100:.0f}%")
@@ -128,6 +156,28 @@ def cmd_check(cfg: Config, client: BinanceFutures, notifier):
         print(f"  账户查询失败: {e}")
         if e.code in (-2015, -1022):
             print("  → 大概率是 IP 不在白名单，或 API Key 权限/签名有问题")
+
+    # 2026-12-14：--mail 真发一封同步邮件，验证 VPS 到 SMTP 的出海链路。
+    # 只检查"配置齐了"是不够的：机房封 465、授权码过期、收件人被拦，
+    # 都只有真发一次才知道。主网开平仓全靠它，值得单独验证。
+    if test_mail:
+        if mailer is None or not mailer.enabled:
+            print("\n邮件测试: 跳过（未配置 SMTP）")
+        else:
+            print(f"\n邮件测试: 正在通过 {mailer.server}:{mailer.port} 发送...")
+            ok = mailer.send_sync(
+                "【自检】部署连通性测试",
+                f"这是一封部署自检邮件。\n\n"
+                f"服务: {getattr(cfg, 'service_name', '-')}\n"
+                f"环境: {cfg.env_name}\n"
+                f"时间: {__import__('datetime').datetime.now():%Y-%m-%d %H:%M:%S}\n\n"
+                f"收到这封说明 VPS 能正常发信，开仓/平仓通知链路是通的。")
+            if ok:
+                print(f"  ✅ 发送成功，请检查收件箱 {mailer.to}（可能进垃圾箱）")
+            else:
+                print("  ❌ 发送失败，看上面日志里的 SMTP 错误")
+                print("     常见原因：机房封 465 端口 / 授权码不是登录密码 /")
+                print("     发件服务器写错（163 是 smtp.163.com，QQ 是 smtp.qq.com）")
     print()
 
 
@@ -168,7 +218,14 @@ def cmd_open(cfg: Config, executor: Executor, args):
 
 
 def cmd_amend(cfg: Config, executor: Executor, args):
-    r = executor.amend_protection(args.symbol, tp_price=args.tp, sl_price=args.sl)
+    # 2026-12-14：必须把该仓的 tp_all 一起传下去。旧版只传 tp/sl，
+    # executor 里 `tp_all or [tp_price]` 会把阶梯目标塌成单档 →
+    # 之后频道喊 TP1/TP2 时算不出该把止损移到哪，阶梯移损整条失效。
+    _info = executor.pending.get(args.symbol) or {}
+    _tp_all = list(_info.get("tp_all") or [])
+    r = executor.amend_protection(
+        args.symbol, tp_price=args.tp, sl_price=args.sl,
+        tp_all=_tp_all, relaxed=bool(getattr(args, "relaxed", False)))
     print(json.dumps(r.__dict__, ensure_ascii=False, indent=2))
     return 0 if r.ok else 1
 
@@ -312,7 +369,9 @@ def main():
     p = argparse.ArgumentParser(description="币安合约下单程序（两阶段保护 + 滚仓）")
     p.add_argument("-c", "--config", default="config.yaml")
     p.add_argument("--live", action="store_true",
-                   help="真实下单（不加此参数为 dry-run）")
+                   help="强制真实下单（默认跟随 config.yaml 的 dry_run）")
+    p.add_argument("--dry-run", action="store_true",
+                   help="强制只打印不下单（即使 config.yaml 是 dry_run: false）")
     p.add_argument("--testnet", action="store_true",
                    help="用币安测试网（默认，虚拟资金）")
     p.add_argument("--mainnet", action="store_true",
@@ -320,12 +379,14 @@ def main():
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check", help="检查配置与连通性")
+    pchk = sub.add_parser("check", help="检查配置与连通性")
+    pchk.add_argument("--mail", action="store_true",
+                      help="顺便真发一封测试邮件（验证 VPS 到 SMTP 的链路）")
 
     sub.add_parser("balance", help="查余额")
     sub.add_parser("positions", help="查持仓")
 
-    po = sub.add_parser("open", help="开仓（先挂 7% 兜底止盈止损，之后 amend）")
+    po = sub.add_parser("open", help="开仓（先挂 7%% 兜底止盈止损，之后 amend）")
     po.add_argument("--symbol", required=True)
     po.add_argument("--side", required=True, choices=["long", "short"])
     po.add_argument("--entry", type=float, default=None)
@@ -349,6 +410,9 @@ def main():
     pa.add_argument("--symbol", required=True)
     pa.add_argument("--tp", type=float, default=None, help="止盈价")
     pa.add_argument("--sl", type=float, default=None, help="止损价")
+    pa.add_argument("--relaxed", action="store_true",
+                    help="止损已进盈利区（移动止损）时加此参数，否则会因"
+                         "「止损必须在入场价外侧」被拒")
 
     pp = sub.add_parser("pending", help="查看还在等真实止盈止损的仓位")
     pp.add_argument("--stale-minutes", type=int, default=10)
@@ -371,14 +435,22 @@ def main():
     if args.testnet and args.mainnet:
         print("❌ --testnet 和 --mainnet 不能同时指定")
         sys.exit(1)
+    if args.live and args.dry_run:
+        print("❌ --live 和 --dry-run 不能同时指定")
+        sys.exit(1)
 
     cfg = load_config(args.config)
     if args.mainnet:
         cfg.testnet = False
     elif args.testnet:
         cfg.testnet = True
+    # 2026-12-14：两个开关必须对称。旧版只有 --live（强制真单），没有反向开关，
+    # 而帮助文字写的是「不加此参数为 dry-run」——主网 config 是 dry_run:false 时
+    # 不加参数也真下单。运维想「先空跑看看命令对不对」会直接开出真仓。
     if args.live:
         cfg.dry_run = False
+    elif args.dry_run:
+        cfg.dry_run = True
     setup_logging(cfg, args.verbose)
 
     if not cfg.testnet:
@@ -390,7 +462,8 @@ def main():
     client, risk, executor, notifier = build(cfg)
 
     if args.cmd == "check":
-        cmd_check(cfg, client, notifier)
+        cmd_check(cfg, client, notifier, mailer=executor.mailer,
+                  test_mail=bool(getattr(args, "mail", False)))
     elif args.cmd == "balance":
         cmd_balance(cfg, client)
     elif args.cmd == "positions":

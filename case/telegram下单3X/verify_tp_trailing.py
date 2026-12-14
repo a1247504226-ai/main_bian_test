@@ -1609,7 +1609,7 @@ async def main():
           open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
           .find("启动即主动同步"):][:400])
     check("巡检age按UTC比较",
-          "datetime.now(_tz.utc) - _ca" in open(
+          "_ca.astimezone(_tz.utc)).total_seconds()" in open(
               os.path.join(BOT, "trader.py"), encoding="utf-8").read())
     check("FloodWait明确日志",
           "FloodWait" in open(os.path.join(BOT, "tg_listener.py"),
@@ -1628,6 +1628,116 @@ async def main():
     check("TG消息不刷主循环心跳",
           "_h.set_extra(tg_last_seen" in open(
               os.path.join(BOT, "tg_listener.py"), encoding="utf-8").read())
+
+    # ---- 2026-12-14：主网前最后一轮（时区回退/成本损落盘/主网护栏/过滤器）----
+    _tr = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    _ex = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()
+    _bf = open(os.path.join(BOT, "binance_futures.py"), encoding="utf-8").read()
+    # naive created_at 必须按【本机时区】解释；当成 UTC 会让 age 恒为 -28800，
+    # pending 永不清理、盈亏永不补记、熔断失效（VPS 时区是 Asia/Shanghai）
+    check("巡检age按本机时区解释naive",
+          "_ca = _ca.astimezone()" in _tr
+          and "_ca.replace(tzinfo=_tz.utc)" not in _tr)
+    # 成本损标记必须落盘，否则重启后保本平仓被计入连亏 → 熔断误触发
+    check("成本损标记落盘方法存在",
+          "def mark_cost_exit" in _ex and "self._save()" in
+          _ex[_ex.find("def mark_cost_exit"):][:900])
+    check("trader走落盘接口打成本损",
+          "self.ex.pending.mark_cost_exit(sym)" in _tr)
+    # 主网护栏：testnet_e2e.py 在 testnet:false 下会真金下单
+    _e2e = open(os.path.join(BOT, "testnet_e2e.py"), encoding="utf-8").read()
+    check("e2e拒绝在主网运行",
+          "--allow-mainnet" in _e2e and "拒绝执行" in _e2e
+          and "if not cfg.testnet and not" in _e2e)
+    # NOTIONAL 过滤器（部分币种用 minNotional 字段，不认会退回 5U 被 -4164 拒）
+    check("NOTIONAL过滤器已解析",
+          'elif t == "NOTIONAL"' in _bf)
+
+    # ---- 2026-12-14.5：运维链路（邮件自检/信号源自检/通知队列/风控fail-closed）----
+    _mn = open(os.path.join(BOT, "main.py"), encoding="utf-8").read()
+    _nt = open(os.path.join(BOT, "notify.py"), encoding="utf-8").read()
+    _rk = open(os.path.join(BOT, "risk.py"), encoding="utf-8").read()
+    _st = open(os.path.join(BOT, "deploy", "setup.sh"), encoding="utf-8").read()
+    # setup.sh 曾是独立精简版，不装 curl/git/unzip → 自动更新静默失效
+    check("setup.sh转发到setup_full",
+          'exec bash "$HERE/setup_full.sh"' in _st)
+    # 邮件是主网唯一的开平仓通知，check 必须能看出配没配、并能真发一封
+    check("check显示邮件配置状态", "邮件:" in _mn)
+    check("check支持--mail真发测试", '"--mail"' in _mn and "send_sync" in _mn)
+    # 收信号靠 Telethon，不是 TG bot；漏填 TG_CHANNEL 旧版 check 看不出来
+    check("check校验信号源与session",
+          "信号源" in _mn and "check_ready" in _mn and "session:" in _mn)
+    # TG 通知队列必须有上限，否则长期不可达时内存只涨不降
+    check("TG通知队列有上限", "deque(maxlen=200)" in _nt)
+    # 风控状态损坏必须 fail-closed，不能拿干净统计继续用真钱开仓
+    check("风控状态损坏默认熔断",
+          "风控状态文件损坏" in _rk and "halted=True" in _rk)
+
+    # ---- 2026-12-14.6：监听器告警出口/FloodWait/去重损坏/CLI开关对称 ----
+    _tg = open(os.path.join(BOT, "tg_listener.py"), encoding="utf-8").read()
+    # 监听器里的 self.ex 以前从未赋值 → FloodWait / 撤回消息告警全空转
+    check("监听器注入告警出口",
+          "listener.ex = trader.ex" in _tr
+          and "self.ex = None" in _tg)
+    # FloodWait 直接退出会让 systemd 5 秒一重启、反复撞限频直到服务 failed
+    check("FloodWait先等再退出",
+          "await asyncio.sleep(_wait)" in _tg and "min(_secs + 5, 900)" in _tg)
+    # 去重文件损坏静默清空 → 补发消息被当新信号
+    check("去重文件损坏有告警",
+          "去重记录损坏" in _tg and "_load_seen" in _tg)
+    # 频道撤回开仓/离场消息必须发邮件，不能只写日志
+    check("撤回信号走critical告警", "msg_deleted_" in _tg)
+    # --live 只有单向开关，主网 config 下「不加参数」也会真下单
+    check("CLI dry-run反向开关存在",
+          'elif args.dry_run:' in _mn and "--dry-run" in _mn)
+    # argparse 会对 help 文本做 % 格式化，裸 % 会让 --help 直接崩
+    check("帮助文本百分号已转义", "7%% 兜底" in _mn)
+
+    # ---- 2026-12-14.7：信号误判 / 改单止盈丢失 / 旧仓漏账 ----
+    import signal_parser as _sp
+    # 「接近/即将/快到 TPn」是还没到，不能当成 TP 到达去移损
+    _not_yet_ok = True
+    for _c in ("#LYN 两倍获利，接近TP1，求稳可先行手动减仓",
+               "#X 即将抵达第一止盈", "#Y 快到TP2了，注意减仓"):
+        if _sp.parse(_c).kind == "TP_HIT":
+            _not_yet_ok = False
+            break
+    check("接近TPn不判为到达", _not_yet_ok)
+    # 但也不能「什么都不做」：用户要求按现价锁利（0.3%→1%→1.5%），
+    # 所以必须转成 PROFIT_MOVE 并带 near_tp 标记
+    check("接近TPn转为现价移损",
+          _sp.parse("#LYN 两倍获利，接近TP1，求稳可先行手动减仓").kind
+          == "PROFIT_MOVE"
+          and getattr(_sp.parse("#LYN 接近TP1，可手动减仓"), "note", "")
+          == "near_tp")
+    # 亏损侧不收紧：只在盈利侧才按现价移损，否则正常回调会被扫出局
+    check("接近TPn亏损侧不动",
+          'getattr(ev, "note", "") == "near_tp"' in _tr
+          and "_in_profit" in _tr)
+    # 真实到达通知不能被误伤（这是主网移损的输入）
+    _arrive_ok = True
+    for _c, _lv in (("#TAG 第二止盈拿下", 2), ("#BTC TP1已觸發", 1),
+                    ("#SOL TP2 已抵达", 2), ("#AIO 第二止盈觸發", 2)):
+        _e = _sp.parse(_c)
+        if _e.kind != "TP_HIT" or getattr(_e, "level", 0) != _lv:
+            _arrive_ok = False
+            break
+    check("真实TP到达仍正常解析", _arrive_ok)
+    # 改单前查现有挂单必须 strict，否则 algo 查失败会静默撤掉止盈且不补挂
+    check("改单查挂单用strict",
+          "get_open_orders(sym, strict=True)" in _ex)
+    check("止盈查不到用本地兜底", "按本地记录补挂" in _ex)
+    # 非 relaxed 分支也要拦「已被现价穿过」的止损，否则撤旧单后新单 -2021
+    check("非relaxed也校验现价侧", "_mk3" in _ex)
+    # 同币旧仓被条件单平掉、巡检还没轮到时，开新仓前必须先补记旧仓盈亏
+    check("开新仓前结清旧pending",
+          "def _settle_stale_pending" in _ex
+          and "self._settle_stale_pending(sym, equity)" in _ex)
+    # no_signal_alert_min 以前只在日志里打印，从未真正发提醒
+    check("无信号提醒已实现",
+          'key="no_signal"' in _tr and "_ns_min" in _tr)
+    # CLI amend 不传 tp_all 会把阶梯目标塌成单档
+    check("CLI amend传tp_all", "tp_all=_tp_all" in _mn)
 
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")

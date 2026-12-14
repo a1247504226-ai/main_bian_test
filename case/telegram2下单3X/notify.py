@@ -16,7 +16,10 @@ class TelegramNotifier:
         self.timeout = timeout
         self.enabled = bool(token and chat_id)
         # 简单的发送队列，避免阻塞主流程
-        self._q = deque()
+        # 2026-12-14：必须有上限。旧版是无界 deque，TG API 不可达时
+        # （token 失效 / 机房封 api.telegram.org）每条告警都要重试 3 次
+        # ≈24 秒，队列只进不出 → 长期运行内存持续增长。
+        self._q = deque(maxlen=200)
         self._lock = threading.Lock()
         self._thread = None
         if self.enabled:
@@ -31,6 +34,8 @@ class TelegramNotifier:
             log.info("[无TG] %s", text)
             return
         with self._lock:
+            if len(self._q) >= self._q.maxlen:
+                log.warning("TG 通知队列已满(%d)，丢弃最早一条", self._q.maxlen)
             self._q.append(text)
 
     def _worker(self):

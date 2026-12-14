@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-14.3"
+BUILD = "2026-12-14.8"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -1329,6 +1329,21 @@ class Trader:
             log.warning("盈利移损 %s：现价无效(%s)，跳过", sym, px)
             self.stats["skip"] += 1
             return
+        # 2026-12-14：来自「接近TPn / 即将到TPn」的移损（还没真到目标），
+        # 只在【盈利侧】才收紧。用户口径是「至少不会亏」：
+        #   · 价格已过入场价 → 按现价 0.3%/1%/1.5% 锁利，稳赚不赔
+        #   · 价格还在入场价另一侧 → 说明只是「接近」，硬收紧会把一次
+        #     正常回调扫出局，保留原止损更合理
+        if getattr(ev, "note", "") == "near_tp":
+            _entry = float(info.get("entry") or 0)
+            if _entry > 0:
+                _in_profit = (px > _entry) if direction == "long" else (px < _entry)
+                if not _in_profit:
+                    log.info("盈利移损 %s：现价 %.8g 仍在入场 %.8g 的亏损侧"
+                             "（只是接近 TP，还没到），保留原止损不动",
+                             sym, px, _entry)
+                    self.stats["skip"] += 1
+                    return
         # 2026-12-03：用户明确规则「0.3% 挂不上就 1%，再 1.5%」——
         # 必须【当场逐档重试】，不是只挑第一档失败后等下轮（下轮还是同一价）。
         cands = []
@@ -1511,11 +1526,11 @@ class Trader:
 
         pending.add 会在 amend 时覆盖 info，标记靠 add 内的保留逻辑存活；
         这里在 amend 成功后写一次，确保重试成功路径也能打上。
+        2026-12-14：必须走 pending.mark_cost_exit()（落盘）。旧版只改内存
+        引用，进程重启后标记丢失 → 保本平仓被计入连亏 → 熔断误触发。
         """
         try:
-            info = self.ex.pending.get(sym)
-            if info is not None:
-                info["cost_exit"] = True
+            self.ex.pending.mark_cost_exit(sym)
         except Exception as e:
             log.debug("标记成本损 %s 失败: %s", sym, e)
 
@@ -1606,6 +1621,26 @@ class Trader:
             try:
                 now = time.time()
                 api_calls = 0
+                # 2026-12-14：把 no_signal_alert_min 真正实现掉。
+                # 这个配置项以前只在空闲日志里被打印，从来没有任何代码读它
+                # 去发提醒（注释写的「见下方 _no_signal 块」并不存在）——
+                # 用户设了 180 以为会有兜底，实际 TG 被踢了也毫无感知。
+                # 主网无人值守时这是最后一道「bot 还活着吗」的保险。
+                _ns_min = getattr(self.cfg, "no_signal_alert_min", 0) or 0
+                if _ns_min > 0 and not self._no_signal_alerted:
+                    _last_seen = (self._last_any_signal_ts
+                                  or getattr(self, "_start_ts", now))
+                    if now - _last_seen >= _ns_min * 60:
+                        self._no_signal_alerted = True
+                        self.ex._critical(
+                            f"⏰ 已经 {int((now - _last_seen) // 60)} 分钟没收到"
+                            f"任何频道消息（阈值 {_ns_min} 分钟）\n"
+                            f"   可能原因：TG session 被踢 / 账号被移出频道 /"
+                            f"频道真的安静\n"
+                            f"   排查：cd <bot目录> && ./venv/bin/python "
+                            f"main.py check\n"
+                            f"   收到任意一条消息后本提醒自动恢复",
+                            key="no_signal")
                 # 缓存超时的止盈止损
                 # 2026-11-25：两类告警以前共用 self._warned → 交叉污染。
                 # 一个币先触发「半条TPSL」进集合后，即使更危险的「10分钟只有兜底」
@@ -1816,16 +1851,21 @@ class Trader:
                             # 刚开的仓可能因 API 延迟查不到，等 2 分钟再判断，
                             # 否则会把还在的仓误判成「已了结」
                             info = self.ex.pending.get(sym) or {}
-                            # 2026-12-14：统一按 UTC 比较。旧版 datetime.now()
-                            # 是本机时区 naive，created_at 也是 naive；state 从
-                            # 北京时间机器拷到 UTC VPS 时 age=-28800 →
-                            # 「age<120」永远成立 → pending 永不清理、不补记盈亏。
+                            # 2026-12-14：age 必须跨时区算对。
+                            # created_at 是 datetime.now() 写的【本机时区】naive
+                            # （部署脚本把 VPS 设成 Asia/Shanghai）。若把 naive
+                            # 当成 UTC，北京时间机器上 age 恒为 -28800 →
+                            # 「age<120」永远成立 → pending 永不清理、盈亏永不
+                            # 补记、连亏/日亏熔断全部失效。
+                            # 正确做法：naive 按本机时区解释（astimezone()），
+                            # 再统一换到 UTC 相减；带 tzinfo 的直接用。
                             try:
                                 from datetime import timezone as _tz
                                 _ca = datetime.fromisoformat(info.get("created_at", ""))
                                 if _ca.tzinfo is None:
-                                    _ca = _ca.replace(tzinfo=_tz.utc)
-                                age = (datetime.now(_tz.utc) - _ca).total_seconds()
+                                    _ca = _ca.astimezone()      # 视为本机本地时间
+                                age = (datetime.now(_tz.utc)
+                                       - _ca.astimezone(_tz.utc)).total_seconds()
                             except Exception:
                                 age = 999
                             if age < 120:
@@ -2018,6 +2058,11 @@ async def run_live(cfg: Config, trader: Trader):
         dedup_file=os.path.join(cfg.state_dir, "seen_msgs.json"),
         proxy_url=cfg.tg_proxy,
     )
+    # 2026-12-14：把告警出口注入监听器。TgListener 内部的 FloodWait 告警、
+    # 「频道撤回开仓消息」提醒都要靠它发邮件；不注入的话这些 _critical 全是空转
+    # （getattr(self, "ex", None) 恒为 None，只剩日志，用户看不到）。
+    listener.ex = trader.ex
+    listener.notifier = getattr(trader.ex, "notify", None)
     # 启动时打印现有持仓（可选，默认关闭以保持启动零请求）
     if cfg.print_positions_on_start:
         try:

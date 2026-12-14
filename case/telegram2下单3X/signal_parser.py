@@ -692,6 +692,19 @@ def parse(text: str) -> ParsedEvent:
     # ② 的数字后面必须紧跟 单/️⃣/拿下/到/了，否则「止盈1.62-1.55」会被误判成 TP1
     # ③ 要排除「接近第一止盈」（还没到）和「第一止盈修改為0.625」（那是价位）
     level = 0
+    # 2026-12-14：「接近/临近/即将/马上 TP1」是【还没到】，不是到达。
+    # 旧版只在「第N次止盈」分支排除了「接近」，TP1 / 止盈1單 两种写法漏掉 →
+    # 实测「#LYN 两倍获利，接近TP1，求稳可先行手动减仓」被判成 TP1 已到达，
+    # 止损被提前移到 TP1 外侧（现价预检挡住立即触发后会退到成本保本），
+    # 一次正常回调就被扫出局，后面的行情完全吃不到。
+    _not_yet_any = re.search(
+        r"(接近|臨近|临近|即將|即将|马上|馬上|快要|快到|逼近|将要|將要|"
+        r"准备|準備|预计|預計)"
+        r"[^。！\n]{0,4}"
+        r"(?:TP\s*[123]|[123]\s*[单單]|[一二三]\s*次?\s*止盈)",
+        t, re.IGNORECASE)
+    # 只放弃「到达」判定，不直接 return：同一条消息若还带了真实止盈止损
+    # 价位，后面的 TPSL 分支仍要能解析到。
     m = re.search(r"TP\s*([123])", t, re.IGNORECASE)
     if m:
         level = int(m.group(1))
@@ -713,6 +726,20 @@ def parse(text: str) -> ParsedEvent:
                            ("接近", "臨近", "临近", "修改", "改為", "改为"))
             if not _is_price and not _not_yet:
                 level = {"一": 1, "二": 2, "三": 3}.get(m.group(1)) or int(m.group(1))
+    if _not_yet_any:
+        # 三种写法统一在这里归零（上面各自的正则只挡了「第N次止盈」那一种）
+        level = 0
+        # 2026-12-14（用户确认口径）：这类消息不是「到达」，但也不该什么都不做。
+        # 频道喊「接近TP1」时价格通常已经在盈利侧，用户要求按【现价】锁利
+        # （现价下方 0.3% → 挂不上退 1% → 1.5%），至少不会亏。
+        # 复用 PROFIT_MOVE 那套成熟逻辑（含「不优于当前止损就不动」的保护），
+        # 是否真的在盈利侧由 trader 再判一次，亏损侧保持原止损不动。
+        # 但若这条消息还带了止损价位，说明是改单消息，交给下面 TPSL 分支处理。
+        if symbol and "止损" not in t and "停損" not in t:
+            _nn = normalize_symbol(symbol)
+            if _nn:
+                return ParsedEvent(PROFIT_MOVE, symbol=_nn, raw=raw,
+                                   note="near_tp")
     if level:
         if symbol:
             norm = normalize_symbol(symbol)
