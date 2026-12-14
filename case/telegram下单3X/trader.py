@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-11.4"
+BUILD = "2026-12-14.3"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -1805,9 +1805,16 @@ class Trader:
                             # 刚开的仓可能因 API 延迟查不到，等 2 分钟再判断，
                             # 否则会把还在的仓误判成「已了结」
                             info = self.ex.pending.get(sym) or {}
+                            # 2026-12-14：统一按 UTC 比较。旧版 datetime.now()
+                            # 是本机时区 naive，created_at 也是 naive；state 从
+                            # 北京时间机器拷到 UTC VPS 时 age=-28800 →
+                            # 「age<120」永远成立 → pending 永不清理、不补记盈亏。
                             try:
-                                age = (datetime.now() - datetime.fromisoformat(
-                                    info.get("created_at", ""))).total_seconds()
+                                from datetime import timezone as _tz
+                                _ca = datetime.fromisoformat(info.get("created_at", ""))
+                                if _ca.tzinfo is None:
+                                    _ca = _ca.replace(tzinfo=_tz.utc)
+                                age = (datetime.now(_tz.utc) - _ca).total_seconds()
                             except Exception:
                                 age = 999
                             if age < 120:
@@ -1897,7 +1904,10 @@ class Trader:
                     if not idle_logged:
                         idle_logged = True
                         log.info("空闲巡检：无待管理仓位/改单，本轮零币安请求"
-                                 "（只在有信号时才连币安；无信号超时会本地提醒）")
+                                 "（只在有信号时才连币安；无信号提醒由 "
+                                 "config.yaml 的 no_signal_alert_min 控制，"
+                                 "当前 %s）" % getattr(self.cfg,
+                                             "no_signal_alert_min", 0))
                 else:
                     idle_logged = False
                     log.debug("巡检本轮发出 %d 次币安请求", api_calls)
@@ -1911,7 +1921,9 @@ class Trader:
                 # 都正常，造成误报死亡、触发外部重启。
                 try:
                     health.beat(stats=str(self.stats),
-                                pending=len(self.ex.pending.all()))
+                                pending=len(self.ex.pending.all()),
+                                tg_last_seen=int(
+                                    getattr(self, "_last_any_signal_ts", 0) or 0))
                 except Exception as e:
                     log.debug("health.beat 异常: %s", e)
 
@@ -1927,6 +1939,17 @@ async def run_live(cfg: Config, trader: Trader):
     # （裸仓对账 / 盈亏补记 / 失败改单重试全部跳过）。
     # 在事件循环已运行的这里重建锁，让 on_message 和 housekeeping 用同一个 loop 的锁。
     trader._lock = asyncio.Lock()
+
+    # 2026-12-14：启动即主动同步币安服务器时间（异步、失败不阻断）。
+    # 旧版 _time_offset 只在第一次签名请求时初始化，而 TG 监听更早启动；
+    # VPS 时钟偏 >600s 时，启动最初几条正常信号会被误判过期直接丢弃
+    # （国外新机器ntp没同步时极常见）。
+    try:
+        await asyncio.to_thread(
+            getattr(trader.ex, "c", None)._sync_time)
+    except Exception as _e:
+        log.warning("启动时币安时间同步失败（继续启动，靠后续 -1021 兜底）: %s",
+                    _e)
 
     # 2026-12-07：重启后从本地 pending 恢复「最近开仓」上下文。
     # _last_open_sym/_last_open_ts 是内存变量，进程一停就丢；而频道常在

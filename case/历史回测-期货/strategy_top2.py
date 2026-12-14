@@ -1406,8 +1406,17 @@ def backtest(verbose=True):
         print("无可用数据（或全部品种都超过杠杆上限）")
         return None
 
-    base = min(S, key=lambda s: len(S[s]["bars"]))
-    dates = [b["date"] for b in S[base]["bars"]]
+    # 日期轴固定用【FG + HC 的共同区间】（2014-03 起）：
+    # 这是策略的原始起点，所有资金档次必须用同一区间，回测收益才可横向比较。
+    # 以前用 min(S,key=len) → 加入晚上市的 PF/CF 后起点被推到 2020，
+    # 恰好避开 2018 熊市，高本金档收益虚高；用 max 又会让不同档区间各异。
+    # 晚上市品种在该日期之前 idx 查不到 → 下方 `i is None: continue` 自动跳过。
+    _axis = [load(s)[0] for s in ("FG", "HC") if load(s)[0] is not None]
+    if _axis:
+        _fgset = {b["date"] for b in _axis[0]}
+        dates = sorted(_fgset & {b["date"] for b in _axis[1]})
+    else:
+        dates = [b["date"] for b in S[base]["bars"]]
     idx = {s: {b["date"]: i for i, b in enumerate(v["bars"])} for s, v in S.items()}
 
     eq = EQUITY

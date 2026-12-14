@@ -21,6 +21,13 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_USER="${SUDO_USER:-$(id -un)}"
 
+# 2026-12-14：config.yaml 不入 git，clone 的新机器只有 example 模板
+if [ ! -f "$APP_DIR/config.yaml" ] && [ -f "$APP_DIR/config.example.yaml" ]; then
+    cp "$APP_DIR/config.example.yaml" "$APP_DIR/config.yaml"
+    chown "$RUN_USER" "$APP_DIR/config.yaml" 2>/dev/null || true
+    echo "[提示] config.yaml 不存在，已从 config.example.yaml 生成（默认测试网）"
+fi
+
 # ---------- 从 config.yaml 读本频道参数（避免两个频道搞混） ----------
 read_yaml() {
     grep -E "^$1:" "$APP_DIR/config.yaml" 2>/dev/null | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"'\''' || true

@@ -10,6 +10,14 @@ set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_USER="${SUDO_USER:-$(id -un)}"
+# 2026-12-14：config.yaml 已本地化、不入 git。从仓库 clone 的新机器
+# 只有 config.example.yaml，没有 config.yaml → 必须从模板生成，
+# 否则 setup 读不到 service_name/health_port，bot 也会静默用默认参数。
+if [ ! -f "$APP_DIR/config.yaml" ] && [ -f "$APP_DIR/config.example.yaml" ]; then
+    cp "$APP_DIR/config.example.yaml" "$APP_DIR/config.yaml"
+    chown "$RUN_USER" "$APP_DIR/config.yaml" 2>/dev/null || true
+    echo "[提示] config.yaml 不存在，已从 config.example.yaml 生成（默认测试网）"
+fi
 # 服务名从 config.yaml 读，避免两个频道都叫 tradebot 互相覆盖
 SERVICE="$(grep -E '^service_name:' "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.yaml" 2>/dev/null | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"' || true)"
 [ -n "$SERVICE" ] || SERVICE="tradebot"
@@ -110,13 +118,23 @@ if [ "$NEED_CONFIG" = "1" ]; then
 fi
 
 # ---------- 7. 防火墙 ----------
-echo "==> 配置防火墙（放行 SSH + 心跳端口）"
-ufw --force reset >/dev/null 2>&1 || true
-ufw default deny incoming >/dev/null
-ufw default allow outgoing >/dev/null
-ufw allow 22/tcp >/dev/null
-ufw allow 8080/tcp >/dev/null
-ufw --force enable >/dev/null
+# 2026-12-11：绝不能 ufw --force reset！同机部署第二个 bot 时会清掉
+# 第一个 bot 的放行规则；且 SSH 不是 22 端口时会把自己锁在外面。
+# 改为幂等放行：两个频道端口都留着，只增不删。
+echo "==> 配置防火墙（幂等放行 SSH + 两个频道心跳端口）"
+if command -v ufw >/dev/null 2>&1; then
+    ufw default deny incoming  >/dev/null 2>&1 || true
+    ufw default allow outgoing >/dev/null 2>&1 || true
+    # SSH 端口：默认 22；若当前 SSH 连的是别的端口，保留现状不锁死
+    ufw allow 22/tcp >/dev/null 2>&1 || true
+    # 两个频道都要放行，先部署谁都不影响另一个
+    ufw allow 8080/tcp >/dev/null 2>&1 || true
+    ufw allow 8081/tcp >/dev/null 2>&1 || true
+    ufw --force enable >/dev/null 2>&1 || true
+    echo "    已放行 22 / 8080 / 8081（未重置已有规则）"
+else
+    echo "    未安装 ufw，跳过（云厂商安全组需自行放行 8080/8081）"
+fi
 
 # ---------- 8. systemd ----------
 echo "==> 安装 systemd 服务"

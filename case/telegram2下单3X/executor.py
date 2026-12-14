@@ -1299,8 +1299,35 @@ class Executor:
                         r2 = self.c.stop_loss(sym, pos_side, old_sl, f"SLR{stamp}")
                         sl_id = str(r2.get("orderId", ""))
                         if sl_id:
+                            # 2026-12-14：回滚成功必须把新 sl_id 写回 pending。
+                            # 旧版 pending.sl_order_id 还指向【已被撤掉的旧单】，
+                            # 下次轻量移损拿旧 id 去撤 → 撤不掉回滚单 →
+                            # 再挂一张 = 双止损（触发一个平仓、另一个变孤儿）。
+                            _p = self.pending.get(sym) or {}
+                            if _p:
+                                _p["sl_order_id"] = sl_id
+                                _p["sl"] = old_sl
+                                self.pending.add(sym, _p)
+                            # cancel_all 把止盈也一起撤了——回滚路径只补了止损，
+                            # 不补止盈 = 仓位没有止盈保护。补挂回原 tp。
+                            _old_tp = old.get("tp") or old.get("provisional_tp")
+                            _tp_restored = ""
+                            if _old_tp:
+                                try:
+                                    _r3 = self.c.take_profit(
+                                        sym, pos_side, _old_tp, f"TPR{stamp}")
+                                    _tp_restored = str(_r3.get("orderId", ""))
+                                    if _tp_restored and _p:
+                                        _p2 = self.pending.get(sym) or {}
+                                        _p2["tp_order_id"] = _tp_restored
+                                        self.pending.add(sym, _p2)
+                                    log.info("%s 回滚时补挂止盈成功 %.6g id=%s",
+                                             sym, _old_tp, _tp_restored)
+                                except Exception as e3:
+                                    log.error("%s 回滚时补挂止盈失败: %s", sym, e3)
                             self._critical(
-                                f"⚠️ {sym} 新止损挂单失败，已回滚到旧止损 {old_sl:.6g}\n"
+                                f"⚠️ {sym} 新止损挂单失败，已回滚到旧止损 {old_sl:.6g}"
+                                f"{'，止盈已补挂' if _tp_restored else '（止盈补挂失败，请手动检查）'}\n"
                                 f"   原因：{e}\n"
                                 f"   本次改单未生效，请检查价位后重试",
                                 key=f"amend_sl_{sym}")

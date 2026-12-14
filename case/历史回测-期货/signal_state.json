@@ -1,20 +1,18 @@
 {
- "data_date": "2026-12-01",
+ "data_date": "2026-12-11",
  "positions": {
   "FG": {
    "dir": -1,
    "lots": 1,
-   "entry_px": 1211.0,
-   "entry_date": "2025-08-15"
+   "entry_px": 864.0,
+   "entry_date": "2026-12-11"
   }
  },
  "realized": 0.0,
  "start_equity": 20000.0,
- "start_date": "2026-10-12",
- "notified": {
-  "pm": "2026-12-01",
-  "am": "2026-10-14"
- },
+ "start_date": "2026-12-11",
+ "notified": {},
  "baseline_done": true,
- "updated": "2026-12-01 20:20:26"
+ "updated": "2026-12-11 20:49:24",
+ "note": "2026-12-11 修正：FG这轮空头(2026-03-20起)标记已在场，避免重复开仓。notified已清，确保明天信号翻转能推送。entry=864为跟踪起点非真实成交价。"
 }

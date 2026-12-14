@@ -70,6 +70,17 @@ else
     exit 0
 fi
 
+# ---------- 1.5 config.yaml 被 git 追踪检测（2026-12-14 P0）----------
+# 若远端历史仍追踪 config.yaml：用户改 false 后工作区 dirty → 更新静默跳过；
+# reset 还会把主网配置覆盖回 true → bot 在测试网空转、永远不下单。
+# 不自动改 git 状态（风险大），直接告警并跳过，让用户按手册 P0 步骤修。
+if [ -n "$(git_c ls-files config.yaml)" ]; then
+    log "❌ P0：config.yaml 仍被 git 追踪！更新暂停以免覆盖主网配置。"
+    log "   修复：按手册 12.3 —— reset 后 vi config.yaml 改 false，"
+    log "   再执行 git rm --cached config.yaml && git commit，两端都要做。"
+    exit 0
+fi
+
 # ---------- 2. 工作区必须干净 ----------
 DIRTY="$(git_c status --porcelain)"
 if [ -n "$DIRTY" ]; then
@@ -112,7 +123,19 @@ if ! git_c merge --ff-only "origin/$BRANCH" >>"$LOG" 2>&1; then
 fi
 
 # ---------- 5. 编译校验 ----------
-if ! "$APP_DIR/venv/bin/python" -m compileall -q "$APP_DIR" >/dev/null 2>>"$LOG"; then
+# 2026-12-13：只编译 bot 自己的 .py（顶层），不扫 venv/（几千个第三方
+# 文件，慢且可能因无关包语法误判导致回滚）。用 git 只看本次变更的 py。
+_CHANGED_PY="$(git_c diff --name-only "$OLD" "$NEW" | grep -E '^[^/]+\.py$' || true)"
+if [ -n "$_CHANGED_PY" ]; then
+  _compile_ok=1
+  while IFS= read -r _f; do
+    [ -f "$APP_DIR/$_f" ] || continue
+    "$APP_DIR/venv/bin/python" -m py_compile "$APP_DIR/$_f" 2>>"$LOG" || _compile_ok=0
+  done <<< "$_CHANGED_PY"
+else
+  _compile_ok=1
+fi
+if [ "$_compile_ok" -ne 1 ]; then
     log "❌ 新代码编译失败，回滚到 ${OLD:0:8}"
     git_c reset --hard "$OLD" >>"$LOG" 2>&1
     exit 1

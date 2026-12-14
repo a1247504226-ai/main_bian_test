@@ -7,10 +7,25 @@
 .env.bot
 .env.bot.local
 
+# 2026-12-14：策略配置本地化（仓库只留 config.example.yaml 模板）
+# 改 testnet/dry_run/调参不会让工作区 dirty → 自动更新永不卡
+# ⚠️ 已在跑的机器：git rm --cached config.yaml 一次即可，不影响运行
+config.yaml
+
 # 运行状态：持仓跟踪、熔断计数、日报统计
 # 这些是「实盘正在用」的数据，被覆盖会导致重复开仓 / 熔断失效
 state/
 state/*.json
+# 2026-12-13：回放残留(dry持仓/统计)，不入仓库
+state_replay/
+
+# 2026-12-13：币安请求权重账本 + 文件锁（运行时生成，每台机器独立）
+.binance_weight_book.json
+.binance_weight_book.json.d/
+*.lock
+
+# 2026-12-13：历史消息文件（从频道拉的，1~2MB，不入仓库）
+telegram_history*.txt
 
 # 日志与虚拟环境
 logs/

@@ -2,19 +2,35 @@
 
 > 适用：Ubuntu 20.04 / 22.04 / 24.04、Debian 11 / 12
 > 场景：一台 VPS 同时跑两个 TG 频道（傲冠社区 + 砸鍋賣鐵），互不冲突
-> 版本：2026-11-20
+> 版本：2026-12-11
 
 ---
 
-## 0. 上线前必改的 3 个开关 ★★★
+## 0. 上线前 Checklist（照着勾）★★★
 
-**这是最容易翻车的地方。** 交付包里的 `config.yaml` 默认是测试状态，不改就永远不下单。
+**周日部署按顺序做，每项勾完再进下一项。** 交付包里 `config.yaml`
+默认是测试状态，不改就永远不下单。
+
+- [ ] **① 查 VPS 公网 IP**：`curl -s https://ifconfig.me; echo`（国外机器直连）
+- [ ] **② 币安 IP 白名单**：两个子账户的 API key 都填这个 IP（见 4.2.1）
+- [ ] **③ 填 `.env.bot`**：从 `.env.bot.example` 复制；两个频道用不同
+      币安子账户 + 不同 `TG_SESSION`（`telegram_monitor` / `telegram_monitor2`）；
+      国外直连 `TG_PROXY` **留空**（模板已默认空）
+- [ ] **④ 改实盘开关**：两个 `config.yaml` 都把 `testnet: true` → `false`、
+      `dry_run: true` → `false`（systemd 不带参数，只认配置文件）。
+      `config.yaml` 是机器本地文件、**不用 git commit**，改完直接有效
+- [ ] **⑤ 验证连通**：`./venv/bin/python main.py check` 能读到余额
+- [ ] **⑥ TG 登录**：两个目录各跑一次 `tg_login.py`（两个 session 各自登录，
+      同一个 auth key 在两处用会 `AuthKeyDuplicated`、两个 bot 一起掉线）
+- [ ] **⑦ 启动**：`sudo systemctl start tradebot tradebot2`
+- [ ] **⑧ 看日志**：`sudo journalctl -u tradebot -f`，确认不是 TESTNET/DRY-RUN
+
+### 0.1 两个开关的四种组合
 
 | 配置项 | 交付包默认 | 实盘必须改成 | 不改的后果 |
 |---|---|---|---|
 | `testnet` | `true` | **`false`** | 一直连测试网，主网账户没动静 |
 | `dry_run` | `true` | **`false`** | 只打印日志，一单都不下 |
-| `.env.bot` 的 `TG_PROXY` | `http://127.0.0.1:7897` | **清空**（海外 VPS） | 连本地不存在的代理，TG 一直连不上 |
 
 四种组合的含义：
 
@@ -77,7 +93,7 @@ sudo journalctl -u tradebot -f
 | systemd 服务 | `tradebot` | `tradebot2` |
 | 健康端口 | 8080 | 8081 |
 | TG session | `telegram_monitor` | `telegram_monitor2` |
-| 保证金 / 仓数 | 50% × 2 仓 | 49% × 2 仓 |
+| 保证金 / 仓数 | 49% × 2 仓 | 49% × 2 仓（两频道一致） |
 | 特殊规则 | — | 有仓未平不开新仓 |
 | 杠杆 | 3x | 3x |
 
@@ -132,6 +148,38 @@ curl -s -o /dev/null -w "%{http_code}\n" https://api.telegram.org               
 | IP 白名单 | ✅ 填 VPS 公网 IP（强烈建议） |
 
 拿到 `API Key` + `Secret Key`（Secret 只显示一次，立刻保存）。
+
+### 4.2.1 固定 IP 白名单（国外 VPS 强烈建议，2026-12-11 补充）
+
+国外机器直连币安、有固定公网 IP，**一定要开 IP 白名单**——即使
+API Key/Secret 泄露，别人从别的 IP 也用不了，这是最重要的一道锁。
+
+操作步骤：
+
+```bash
+# ① 在 VPS 上查本机出口公网 IP（两个 bot 同一台机器 → 同一个 IP）
+curl -s https://ifconfig.me ; echo
+# 或：curl -s https://api.ipify.org ; echo
+```
+
+```text
+② 币安 → API Management → 该子账户的 API Key → 编辑 → IP 白名单
+   填入上一步查到的公网 IP（单个 IP 直接填，如 1.2.3.4）
+   两个子账户各自的那把 key，都填【同一个 VPS 公网 IP】
+③ 保存。验证：跑 ./venv/bin/python main.py check，能读到余额就通了
+```
+
+注意事项：
+
+- **必须先查 IP 再建 key**：如果建 key 时没填白名单，事后补填也行，
+  但补填前这段空窗期 key 是"任意 IP 可用"的，尽快补上。
+- **不要用代理**：机器走代理时，币安看到的是代理出口 IP，白名单要填
+  代理的 IP 而不是 VPS 自己的——本项目国外直连，`TG_PROXY` 留空即可
+  （模板已默认留空）。
+- **IP 变了要同步改**：VPS 换机房/重新分配 IP 后，务必先改币安白名单，
+  否则 bot 会报 `-2015 Invalid API-key, IP, or permissions` 连不上。
+- **两个频道同一 IP 不冲突**：白名单是按 key 配的，两把 key 填同一个 IP
+  完全没问题。
 
 ### 4.3 填进 .env.bot
 
@@ -245,27 +293,27 @@ SMTP_TO=xxx@qq.com
 POS_CHECK_INTERVAL=10800              # 巡检持仓间隔（秒，3小时）
 ```
 
-### 7.2 config.yaml（策略参数，进 git）
+### 7.2 config.yaml（策略参数，机器本地文件，不进 git）
 
 | 参数 | ch1 | ch2 | 含义 |
 |---|---|---|---|
 | `testnet` | false | false | 主网 |
 | `dry_run` | false | false | 真实下单 |
 | `leverage` | 3 | 3 | 杠杆 |
-| `margin_pct` | 0.50 | 0.49 | 单仓保证金占权益比例 |
+| `margin_pct` | 0.49 | 0.49 | 单仓保证金占权益比例（2026-12-11 两频道统一） |
 | `max_open_positions` | 2 | 2 | 最多同时持仓数 |
-| `max_total_margin_pct` | 1.00 | 0.98 | 总保证金上限 |
+| `max_total_margin_pct` | 0.98 | 0.98 | 总保证金上限（2026-12-11 两频道统一） |
 | `provisional_sl_pct` | 5.0 | 5.0 | 开仓先挂的兜底止损 % |
 | `provisional_tp_pct` | 7.0 | 7.0 | 开仓先挂的兜底止盈 % |
 | `skip_limit_orders` | true | true | 挂单信号不下单 |
-| `skip_new_if_position_open` | false | **true** | 有仓未平不开新仓（ch2 专属） |
+| `skip_new_if_position_open` | false | false | 有仓未平不开新仓（2026-12-11 两频道都关，靠资金不足提醒） |
 | `daily_loss_limit_pct` | 0.20 | 0.20 | 当日亏 20% 停开新仓 |
 | `max_consecutive_losses` | 3 | 3 | 连亏 3 笔熔断 |
 | `max_signal_age_sec` | 600 | 600 | 信号超过 10 分钟不追 |
 | `service_name` | tradebot | tradebot2 | systemd 服务名 |
 | `health_port` | 8080 | 8081 | 健康检查端口 |
 
-> **ch2 为什么是 49% 不是 50%**：executor 有 1% 安全垫 `avail=(equity-used)×0.99`。
+> **为什么是 49% 不是 50%**：executor 有 1% 安全垫 `avail=(equity-used)×0.99`。
 > 50% 时第一仓占 500U，第二仓可用只剩 495U < 目标 500U → 会被下调；
 > 49% 时第二仓可用 504.9U > 490U → 两仓都足额。实测过。
 
@@ -274,28 +322,28 @@ POS_CHECK_INTERVAL=10800              # 巡检持仓间隔（秒，3小时）
 频道喊单带 TP1/TP2/TP3 时：
 
 1. **开仓默认挂 TP3**（最远那档），同时记住全部档位；
-2. **到 TP1**：止损移到 TP1 下方 0.5%（多单 ×0.995，空单 ×1.005），止盈仍挂 TP3；
-3. **到 TP2（倒数第二档）**：止损移到 TP2 下方 0.5%，
+2. **到 TP1**：止损移到 TP1 下方 0.3%（多单 ×0.997，空单 ×1.003），止盈仍挂 TP3；
+3. **到 TP2（倒数第二档）**：止损移到 TP2 下方 0.3%，
    **止盈抬到 TP3 上方 1%**（多单 TP3×1.01，空单 TP3×0.99）。
    这一步是关键：如果 TP2 时止盈还挂 TP3，价格走到 TP3 时止盈单就直接成交平仓，
    后面「末档再上移」根本执行不到；
-4. **到 TP3（末档）**：止损移到 TP3 下方 0.5%，
+4. **到 TP3（末档）**：止损移到 TP3 下方 0.3%，
    **止盈在当前挂单价基础上再上移 1%**，可重复触发持续追踪，避免大行情过早下车。
 
 > 止损始终用频道给的**原始档位价**计算，`tp_all` 从不被改写——
 > 否则末档上移后下次止损也会跟着抬高，越抬越高。
 
-只有 **1 个 TP** 时按 TP3 处理：到点后止损下移 0.5% + 止盈上移 1%。
+只有 **1 个 TP** 时按 TP3 处理：到点后止损下移 0.3% + 止盈上移 1%。
 
 开仓瞬间若频道还没给价位，先挂 **7% 止盈 / 5% 止损**兜底，收到价位后 amend 替换。
 
 回归验证：
 
 ```bash
-./venv/bin/python verify_tp_trailing.py     # 11/11 通过
+./venv/bin/python verify_tp_trailing.py     # 288/288 通过
 ```
 
-改完 config.yaml 记得 `git commit`，否则自动更新会一直跳过（见第 12 节）。
+config.yaml 已排除出 git（2026-12-14 起），改完直接重启服务即可，无需 commit。仓库里只有 config.example.yaml 模板。见第 12 节。
 
 ---
 
@@ -451,10 +499,26 @@ sudo journalctl -u tradebot -u tradebot2 --since "24 hours ago" | grep -iE "erro
 |---|---|
 | `*.session` | Telegram 登录态 |
 | `.env.bot` | 币安 key / SMTP |
+| `config.yaml` | 策略参数/实盘开关（2026-12-14 起本地化，仓库只留 `config.example.yaml` 模板） |
 | `state/` | 持仓跟踪、熔断计数（覆盖会重复开仓） |
+| `state_replay/` | 回放残留的 dry 持仓 / 统计（2026-12-13 补） |
+| `.binance_weight_book.json` + `.d/` + `*.lock` | 权重账本 / 文件锁，每台机器独立（2026-12-13 补） |
+| `telegram_history*.txt` | 从频道拉的历史消息（1~2MB，不入仓库）（2026-12-13 补） |
 | `logs/` `venv/` | 日志 / 虚拟环境 |
 
 已用真实 git 仓库实测：pull 后代码更新，session 与 state 原封不动。
+
+> **一句话记住**：密钥（`.env.bot`）、登录态（`*.session`）、运行数据
+> （`state/` `state_replay/`、权重账本、锁）、日志（`logs/`）、策略配置
+> （`config.yaml`）**全部不进仓库，git pull 永远不碰**。每天凌晨只更新
+> `.py` / `requirements.txt` / `deploy/` 这些代码文件。
+
+> **P0 警告 · 已追踪文件例外**：`.gitignore` **不会 untrack 已跟踪文件**。
+> 如果仓库历史上 commit 过 `config.yaml`（旧手册说"进 git"），仅加
+> gitignore 无效——Linux 改 false 后 git 仍判 dirty（更新静默跳过），
+> `reset --hard` 还会把配置覆盖回 true（测试网空转且不报错）。
+> **必须在 Windows 端 `git rm --cached config.yaml` 并 commit/push**，
+> 在 Linux 端也执行一次，两端都确认 `git ls-files config.yaml` 为空。
 
 ### 12.2 Windows 端：建仓库并推送
 
@@ -466,7 +530,15 @@ copy deploy\gitattributes.template .gitattributes
 
 git init
 git add -A
-git status --short | findstr /I "session .env.bot state venv"
+
+REM ★★★ 必须做：把已跟踪的 config.yaml 从索引移除（2026-12-14 P0）
+REM .gitignore 不会 untrack 已跟踪文件！不执行这步 → config.yaml
+REM 仍在仓库里 → Linux 改 false 后 git dirty → 更新静默跳过 +
+REM reset --hard 会把主网配置覆盖回 true → bot 在测试网空转还不报错。
+git rm --cached config.yaml
+REM 若提示 pathspec 不存在（本来就未追踪），忽略即可
+
+git status --short | findstr /I "session .env.bot state venv config.yaml"
 REM ↑ 应该为空。有输出就先 git rm --cached 再继续
 
 git commit -m "init ch1"
@@ -481,16 +553,46 @@ ch2 推到另一个仓库 `bot-ch2`。
 
 ```bash
 cd /home/botuser/bot_ch1
-cp config.yaml config.yaml.local.bak          # 先备份调参
 
+# ⚠️ 先确认没有误追踪的运行态文件（2026-12-13 补）
+# 若输出了 .env.bot / *.session / state/ / 权重账本 → 逐个 git rm --cached
 git init
+git add -A
+git status --short | grep -Ei 'env.bot|session|state|weight_book|\.lock|telegram_history|config.yaml'
+# ↑ 应该为空。有输出就先：git rm --cached <文件> 再继续
+
 git remote add origin git@github.com:你的账号/bot-ch1.git
 git fetch origin main
 git reset --hard origin/main
 git branch --set-upstream-to=origin/main main
 
-diff config.yaml.local.bak config.yaml         # 把改过的参数合回来
+# ★★★ P0 修复（2026-12-14）：远端【历史】里 config.yaml 仍被追踪，
+# reset --hard 会把它覆盖回仓库版本（testnet:true）！必须在这里重建。
+# 先把你改好的实盘参数存下来（如果 reset 已经覆盖，就照第 0 节重改）
+cp config.example.yaml config.yaml
+vi config.yaml                                # 改 testnet:false / dry_run:false
+sudo -u botuser git -c safe.directory="$PWD" -C "$PWD" rm --cached config.yaml
+sudo -u botuser git -c safe.directory="$PWD" -C "$PWD" commit -m "untrack local config"
+# 验证：下面两条都必须为空/false
+git ls-files config.yaml                      # 必须【无输出】
+grep -E '^(testnet|dry_run):' config.yaml     # 必须都是 false
+sudo systemctl restart tradebot
 ```
+
+> **P0 血泪提醒**：`git reset --hard` 会把**远端历史里被追踪的 config.yaml**
+> 覆盖回来，即使你加了 gitignore！实测确认。只改 gitignore 不改历史 =
+> bot 静默在测试网空转、永远不下单。auto_update.sh 现在会检测到这种情况
+> 并在日志里写 `❌ P0：config.yaml 仍被 git 追踪`，然后暂停更新（安全侧）。
+>
+> **根治办法（推荐，主网部署前做一次）**：Windows 端**重建仓库**——
+> 新建空目录，只放代码 + `config.example.yaml` + `.gitignore`，
+> `git init && git add -A && git commit`，push 到新仓库 `bot-ch1-clean`
+> （ch2 同理）。Linux 端 remote 改指向新仓库，重新 `fetch + reset`。
+> 这样历史里从未有 config.yaml，一劳永逸。
+>
+> **临时办法**（不想重建）：Windows 和 Linux 两端都执行
+> `git rm --cached config.yaml && git commit`，Windows 端 push。
+> 注意两端 commit 不同步可能造成后续 merge 分叉，需手动处理一次。
 
 ### 12.4 SSH deploy key
 
@@ -515,6 +617,25 @@ systemctl list-timers tradebot-autoupdate.timer
 sudo systemctl start tradebot-autoupdate.service       # 手动跑一次
 tail -f /home/botuser/bot_ch1/logs/autoupdate.log
 ```
+
+#### config.yaml 不进 git（2026-12-14 定稿）
+
+仓库里只有 `config.example.yaml`（安全默认值 true/true）作模板；
+每台机器自己的 `config.yaml` 是本地文件，**改它不会让工作区 dirty**，
+自动更新永不卡。代价：以后策略参数变了（比如 0.49→0.3）要手动同步到
+两台机器——参数改动很少，且本来就该人工确认。
+
+**已在跑的机器只需做一次**（不影响运行、不用重启）：
+
+```bash
+cd /home/botuser/bot_ch1
+sudo -u botuser git -c safe.directory="$PWD" -C "$PWD" rm --cached config.yaml
+sudo -u botuser git -c safe.directory="$PWD" -C "$PWD" commit -m "config.yaml local"
+sudo -u botuser git -c safe.directory="$PWD" -C "$PWD" status --short
+# ↑ 必须为空
+```
+
+ch2 同样做一遍。做完后你可以随便改 config.yaml，git 完全无感。
 
 ### 12.6 四道保险
 
@@ -682,7 +803,35 @@ sudo systemctl start tradebot
 | TG session | telegram_monitor | telegram_monitor2 | **两个 bot 一起掉线** |
 | 币安账户 | 子账户 A | 子账户 B | **抢仓位槽、互相平仓** |
 | 频道 ID | -1001976446916 | -1001766481463 | 收错信号 |
+| 币安 IP 白名单 | VPS 公网 IP | **同一个** VPS 公网 IP | 不冲突（按 key 配） |
+| systemd 服务 | tradebot | tradebot2 | 覆盖 |
+
+### 16.4 本版（2026-12-11）相对旧手册的变化
+
+上线前必知，别按老记忆操作：
+
+1. **两频道参数已统一**：都是 `margin_pct=0.49`、`max_total_margin_pct=0.98`、
+   `max_open_positions=2`、`skip_new_if_position_open=false`。
+   旧表里"ch1 50% / ch2 49%"和"ch2 有仓不开新仓"已作废。
+2. **移损档位 0.5% → 0.3%**：TP 到达、盈利移损、成本损保本的首档
+   都改成 0.3%（退档仍 1% / 1.5%）。开仓兜底仍是 7% 止盈 / 5% 止损。
+3. **成本损不计连亏**：频道发过「成本损/保本损」信号的仓位平仓时，
+   盈亏照记但不增加连亏计数（避免误触发 3 笔连亏熔断）。
+4. **引用消息优先归属**：频道回复引用开仓消息发的止盈止损，bot 会
+   优先用引用确定币种；没有引用或引用对不上才回退原有的价位猜测。
+5. **邮件只有开仓 / 平仓**：移损不发邮件，但所有仓位变动都有详细日志
+   （`🎯 尝试移损` → `✅ 移损成功确认` / `🧹 撤保护单` / `🗂️ pending清理`）。
+   判断移损是否真的成功看 `✅` 行，不要只看 `🎯`（那是尝试）。
+6. **必须设币安 IP 白名单**：见 4.2.1，国外 VPS 固定公网 IP 填进
+   两个子账户的 API key，这是 key 泄露时的最后一道锁。
 
 ---
 
-_本手册对应交付包：`bot_update.zip`（ch1）、`bot_update_telegram2.zip`（ch2），各 34 文件。_
+_本手册对应交付包：`bot_update.zip`（ch1）、`bot_update_telegram2.zip`（ch2），各 36 文件（含 deploy 目录，不含 .env.bot / session / state / 历史消息）。_
+
+---
+
+_2026-12-11 部署前修订记录：新增上线 Checklist + 4.2.1 IP 白名单；
+修正配置表(ch1/ch2 参数统一)、0.3% 移损、288/288、ufw 幂等放行
+(不再 reset)、TG_PROXY 模板默认空、start_linux.sh 注释脚本名、
+tradebot2.service 注释、36 文件清单。_

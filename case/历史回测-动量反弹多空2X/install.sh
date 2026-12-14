@@ -165,9 +165,51 @@ crontab -l 2>/dev/null | grep "$CRON_TAG" | sed 's/^/   /'
 # ---------------------------------------------------------------- 5. 自检
 say ""
 say "[5/5] 自检（只读，不发邮件）"
+
+# 先亮明「当前连的是测试网还是主网」——避免以为在练手、实际连了真金白银主网
+ENV_LABEL="$("$PY" - "$CFG" <<'PYEOF'
+import json, sys
+try:
+    b = (json.load(open(sys.argv[1], encoding="utf-8")).get("binance") or {})
+    t = b.get("use_testnet", True)
+    if isinstance(t, str):
+        t = t.strip().lower() not in ("false", "0", "no", "off", "")
+    print("测试网 TESTNET（虚拟资金）" if t else "★ 实盘主网 MAINNET（真金白银）★")
+except Exception:
+    print("未知（配置读不到）")
+PYEOF
+)"
+say " 当前环境：$ENV_LABEL"
+say " 首次运行要下载约 3400 根日线，可能几十秒，请稍候 ..."
+
 if ( cd "$DIR" && "$PY" btc_monitor.py --no-mail >/tmp/btc_selfcheck.log 2>&1 ); then
     say " ✔ 自检通过"
     grep -E "最新已收盘|配置：|账户现值|信号" /tmp/btc_selfcheck.log 2>/dev/null | head -6 | sed 's/^/   /'
+    # ⚠ 自检用 --no-mail，根本不会验证邮箱配置。不单独查一次的话，
+    #   「装完以为好了、结果每天发不出邮件」是最常见的坑。
+    MAILCHK="$("$PY" - "$CFG" <<'PYEOF'
+import json, sys
+try:
+    em = (json.load(open(sys.argv[1], encoding="utf-8")).get("email") or {})
+    miss = [k for k in ("sender", "password", "to") if not em.get(k)]
+    if miss:
+        print("MISS:" + ", ".join(miss)); sys.exit(0)
+    to = em.get("to"); n = len(to) if isinstance(to, list) else (1 if to else 0)
+    print("OK:%s|%d" % (em.get("sender"), n))
+except Exception as e:
+    print("ERR:%s" % e)
+PYEOF
+)"
+    case "$MAILCHK" in
+        OK:*)
+            say " ✔ 邮件配置已填（${MAILCHK#OK:}）"
+            say "   ⚠ 自检没真发信。装完请手动跑一次确认能收到：bash daily_check.sh" ;;
+        MISS:*)
+            say " ✘ 邮件配置缺字段：${MAILCHK#MISS:} —— 定时任务将发不出邮件！"
+            say "   请填好 monitor_config.json 的 email.sender / password / to" ;;
+        *)
+            say " ⚠ 邮件配置检查失败：${MAILCHK#ERR:}" ;;
+    esac
 else
     RC=$?
     say " ✘ 自检失败（退出码 $RC），最后 20 行："

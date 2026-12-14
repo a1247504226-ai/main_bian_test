@@ -148,8 +148,9 @@ for sym, mult, mrate in st.active_instruments():
         continue
     S[sym] = {"bars": bb, "sig": st.signal(bb), "atr": st.atr(bb),
               "mult": mult, "mrate": mrate}
-base = min(S, key=lambda x: len(S[x]["bars"]))
-dates = [x["date"] for x in S[base]["bars"]]
+# 与主脚本 backtest 一致：固定用 FG+HC 共同日期轴，所有档次可比
+_axis = [st.load(s)[0] for s in ("FG", "HC") if st.load(s)[0] is not None]
+dates = sorted({x["date"] for x in _axis[0]} & {x["date"] for x in _axis[1]})
 idx = {k: {x["date"]: i for i, x in enumerate(v["bars"])} for k, v in S.items()}
 eq, curve = st.EQUITY, []
 pos = {}

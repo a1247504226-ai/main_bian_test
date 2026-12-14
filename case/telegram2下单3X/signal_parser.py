@@ -664,8 +664,26 @@ def parse(text: str) -> ParsedEvent:
     _brag_marks = ("今日止盈", "今日止賺", "加入會員", "加入会员",
                    "聯繫助理", "联系助理", "免費永久", "免费永久",
                    "上电视", "上電視", "感謝信任", "感谢信任")
-    if any(k in t for k in _brag_marks):
-        return ParsedEvent(IGNORE, raw=raw, note="战绩播报/广告，非真实止盈信号")
+    # 2026-12-11：补战绩语气词（历史 81 条战绩被误判成 TP_HIT/BE/PM，
+    # 带币名的会误移止损/误保本，如「#KAITO TP2止盈，四倍拿下，
+    # 恭喜跟上的小夥伴們穩穩收米啦」→ TP_HIT KAITO L2）。
+    # 只在这些【事后战绩语气】出现时拦，不碰「#TAG 第二止盈拿下」
+    # 「#TAG TP2止盈抵达，成功摸顶拿下」这类真实到达通知。
+    _brag_tone = ("收米", "恭喜", "昨日", "昨天", "吃肉",
+                  "跟上的", "跟上吃肉", "四倍", "翻倍拿下",
+                  "收益拿下", "回報", "回报", "跟单", "跟單")
+    if any(k in t for k in _brag_marks) or any(k in t for k in _brag_tone):
+        # 2026-12-11 修订：频道习惯在【真实到达通知】里顺带恭喜/收米，
+        # 如「#ICP TP2止盈已觸發，恭喜跟上的小夥伴們」「#ENA TP3️⃣已觸發，
+        # 恭喜…吃肉啦」。一刀切会漏掉20条真实移损（主网前实测）。
+        # 放行条件：带 #币名 + 明确到达动词（已触发/已抵达/触发/抵达）。
+        # 纯战绩「#KAITO TP2止盈，四倍拿下，恭喜…收米啦」没有到达动词，
+        # 仍被拦。
+        _has_coin = bool(re.search(r"#\s*[A-Za-z][A-Za-z0-9]{1,14}", t))
+        _arrived = bool(re.search(r"(已觸發|已触发|已抵達|已抵达|觸發|触发|抵達|抵达)", t))
+        if not (_has_coin and _arrived):
+            return ParsedEvent(IGNORE, raw=raw,
+                               note="战绩播报/广告，非真实止盈信号")
     # 频道三种写法都要认（2026-11-23 用户反馈「推送了到达TP1但日志没动静」）：
     #   ① 「#SOL TP1」「TP2 已抵达」
     #   ② 「止盈1單」「止盈2️⃣單」「止盈3拿下」= 第几档止盈成交

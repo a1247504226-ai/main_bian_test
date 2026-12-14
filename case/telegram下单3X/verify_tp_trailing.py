@@ -1565,6 +1565,70 @@ async def main():
     check("开仓显式新created_at(2处)",
           _src_ex.count('"created_at": datetime.now().isoformat') >= 2)
 
+    # ---- 2026-12-11：第二止盈拿下 + 战绩语气过滤 ----
+    _e2 = sp.parse("#TAG 第二止盈拿下")
+    check("第二止盈拿下=TP_HIT L2",
+          _e2.kind == sp.TP_HIT and _e2.level == 2 and _e2.symbol == "TAGUSDT")
+    check("真实TP2抵达不被战绩词误拦",
+          sp.parse("#TAG TP2止盈抵达，成功摸顶拿下📉").kind == sp.TP_HIT)
+    check("战绩收米恭喜被拦",
+          sp.parse("#KAITO TP2止盈，四倍拿下，恭喜跟上的小夥伴們穩穩收米啦").kind
+          == sp.IGNORE)
+
+    # ---- 2026-12-13：真实到达通知带恭喜/收米不能被战绩过滤误伤 ----
+    check("带币名+已触发+恭喜 放行",
+          sp.parse("#ICP TP2止盈已觸發，恭喜跟上的小夥伴們，起飛起飛😘").kind
+          == sp.TP_HIT)
+    check("带币名+已触发+吃肉 放行",
+          sp.parse("#ENA 起飛咯家人們，TP3️⃣已觸發，恭喜跟上的小夥伴們吃肉啦").kind
+          == sp.TP_HIT)
+    check("纯战绩四倍收米仍拦",
+          sp.parse("#KAITO TP2止盈，四倍拿下，恭喜跟上的小夥伴們穩穩收米啦").kind
+          == sp.IGNORE)
+
+    # ---- 2026-12-14：改单回滚同步 + config本地化P0检测 ----
+    check("改单回滚写回sl_order_id",
+          "sl_order_id" in open(os.path.join(BOT, "executor.py"),
+                     encoding="utf-8").read()[
+          open(os.path.join(BOT, "executor.py"),
+               encoding="utf-8").read().find("回滚到旧止损"):][:1200])
+    check("回滚时补挂止盈",
+          "回滚时补挂止盈" in open(os.path.join(BOT, "executor.py"),
+                      encoding="utf-8").read())
+    check("auto_update检测config被追踪",
+          "config.yaml 仍被 git 追踪" in open(
+              os.path.join(BOT, "deploy", "auto_update.sh"),
+              encoding="utf-8").read())
+    check("config.example模板存在",
+          os.path.exists(os.path.join(BOT, "config.example.yaml")))
+
+    # ---- 2026-12-14：国外VPS环境（时区/时间同步/FloodWait）----
+    check("启动主动同步币安时间",
+          "await asyncio.to_thread(" in open(os.path.join(BOT, "trader.py"),
+                                encoding="utf-8").read()[
+          open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+          .find("启动即主动同步"):][:400])
+    check("巡检age按UTC比较",
+          "datetime.now(_tz.utc) - _ca" in open(
+              os.path.join(BOT, "trader.py"), encoding="utf-8").read())
+    check("FloodWait明确日志",
+          "FloodWait" in open(os.path.join(BOT, "tg_listener.py"),
+                     encoding="utf-8").read())
+    check("setup时区Asia/Shanghai",
+          "Asia/Shanghai" in open(os.path.join(BOT, "deploy", "setup_full.sh"),
+                       encoding="utf-8").read())
+
+    # ---- 2026-12-14：熔断可见性 + health不假活 ----
+    check("熔断日志带resume指引",
+          "main.py resume --yes" in open(os.path.join(BOT, "risk.py"),
+                              encoding="utf-8").read())
+    check("resume重置日志标志",
+          "_halt_logged = False" in open(os.path.join(BOT, "risk.py"),
+                              encoding="utf-8").read())
+    check("TG消息不刷主循环心跳",
+          "_h.set_extra(tg_last_seen" in open(
+              os.path.join(BOT, "tg_listener.py"), encoding="utf-8").read())
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1

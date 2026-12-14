@@ -253,13 +253,25 @@ class RiskManager:
                 self.stats.halted = True
                 self.stats.halt_reason = f"当日回撤 {dd*100:.1f}% 触及上限"
         if self.stats.halted:
-            log.error("风控熔断：%s", self.stats.halt_reason)
+            # 2026-12-14：熔断后 bot 会静默拒掉所有开仓信号——用户日志里
+            # 只看到「风控拒单」，不知道要手动 resume，以为 bot 坏了。
+            # 触发时打一次带明确操作指引的日志（只在新触发时打，避免刷屏）。
+            if not getattr(self, "_halt_logged", False):
+                log.error("=" * 64)
+                log.error("⛔ 风控熔断：%s —— 所有新开仓将被拒绝",
+                          self.stats.halt_reason)
+                log.error("   恢复方法（确认行情与仓位后）：")
+                log.error("   cd <bot目录> && ./venv/bin/python main.py resume --yes")
+                log.error("   熔断不会自动解除（跨日也不会），必须人工执行")
+                log.error("=" * 64)
+                self._halt_logged = True
 
     def resume(self):
         """人工解除熔断"""
         self.stats.halted = False
         self.stats.halt_reason = ""
         self.stats.consecutive_losses = 0
+        self._halt_logged = False   # 下次再熔断时重新打操作指引
         self._save()
 
     # ---------------- 校验 ----------------

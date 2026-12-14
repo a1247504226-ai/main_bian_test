@@ -12,6 +12,20 @@
 
 ---
 
+## 部署时间线（照这个节奏走，别急着开自动下单）
+
+| 时间 | 做什么 | 完成标志 |
+|---|---|---|
+| **部署当天** | 第 1 节环境 → 第 2 节放文件/填配置 → 第 3 节 `bash install.sh` | 自检通过 + **真的收到一封邮件** |
+| **第 1~3 天** | 保持 `auto_live=false`，每天看邮件对不对 | 信号/仓位/止损价都和预期一致 |
+| **确认无误后** | 第 5 节验收清单 1~9 步（用小资金） | 9 步全 ✔ |
+| **最后一步** | 把 `auto_live` 改成 `true` | 定时任务开始自动下单 |
+
+> 急着开 `auto_live` 是最大的风险来源。**先让它只发邮件跑几天**，
+> 你确认「邮件里的信号 = 你理解的信号」之后，再放它自己下单。
+
+---
+
 ## 0. 先记住四件事（最重要）
 
 1. **下载行情 ≠ 下单**。行情用 `data-api.binance.vision`（一般直连可用）；交易用 `fapi.binance.com`（国内机器常需代理）。
@@ -51,7 +65,22 @@ sudo systemctl enable --now cron
 python3 --version
 ```
 
-> 代码没有第三方依赖，也没用到 3.8+ 的新语法，3.6 即可；建议 3.8+ 更稳。
+> 代码没有第三方依赖，也没用到 3.8+ 的新语法，3.6 即可；**建议 3.8+ 更稳**。
+> （Python 3.6 没有 `sys.stdout.reconfigure`，中文日志会降级成问号，不崩但难看；
+> 3.7+ 才有。）
+
+**确认系统 locale 是 UTF-8**（最小化安装的服务器常见 `LANG=C`，中文会乱码）：
+
+```bash
+locale
+# 期望看到 LANG=xx_XX.UTF-8 或 LC_ALL=...UTF-8
+# 如果是 LANG=C / POSIX，临时设置（cron 也会继承这个环境）：
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
+```
+
+> 代码已在入口强制 UTF-8 输出（`reconfigure` + `UnicodeEncodeError` 兜底），
+> 即使 `LANG=C` 也不会崩；但日志/邮件里的中文可能变问号。要彻底解决就设成 UTF-8。
+> 若想让 cron 也用 UTF-8，可在 crontab 顶部加一行 `LANG=C.UTF-8`。
 
 ---
 
@@ -65,7 +94,8 @@ python3 --version
 
 ```bash
 cd /opt/btc_strategy
-ls btc_monitor.py btc_strategy.py btc_trade.py daily_check.sh install.sh place_order.sh
+ls btc_monitor.py btc_strategy.py btc_trade.py \
+   daily_check.sh install.sh place_order.sh monitor_config.json
 ```
 
 ### 2.2 保护配置文件不被 git 覆盖
@@ -100,6 +130,12 @@ git rm --cached monitor_config.json
 > 如果拉取任务用的是 `git checkout -f` 或 `git reset --hard`，仍需确认它不会重建被忽略文件；
 > 最稳妥是拉取后由该任务跳过 config（这属于拉取脚本的职责，本手册不管）。
 
+> 🚨 **绝对禁止在拉取任务里用 `git clean -fdx`（或任何带 `-x` 的 clean）**。
+> 它会把**所有未跟踪文件**（包括 `monitor_config.json` 的密钥、`data/` 里几千根行情、
+> `trade_state.json` 的持仓状态）全部删掉。一跑就等于「配置清零 + 行情重下 + 丢失
+> last_live_bar 导致重复下单」。如果拉取脚本里真有这一句，**先删掉再部署**。
+> 只允许 `git pull` / `git fetch + reset --hard origin/<分支>`（后者也只在确认真无本地改动时用）。
+
 ### 2.3 设置权限
 
 配置文件含 API Key 和邮箱授权码，必须只有运行用户可读：
@@ -109,6 +145,13 @@ chmod 700 /opt/btc_strategy
 chmod 600 /opt/btc_strategy/monitor_config.json
 chmod +x /opt/btc_strategy/*.sh
 ```
+
+> ⚠ **目录 700 意味着「只有属主能进」**。如果 git 拉取任务用的是另一个用户
+> （比如 root 拉取、普通用户运行），700 会让拉取方进不去、直接失败。
+> 部署前先确认：`ls -ld /opt/btc_strategy` 看属主，`crontab -l` 的用户，
+> 两者必须是同一个；不是的话改成 `chmod 750` 并 `chgrp` 到同一组。
+> 同理，`crontab` 要注册在**运行策略的那个用户**下（`sudo crontab -e` 是 root 的，
+> 普通用户的 cron 里看不到）。
 
 ### 2.4 填好配置
 
@@ -148,6 +191,21 @@ bash install.sh
 > **为什么是 UTC 00:02？** 币安日线按 UTC 00:00 收盘，留 2 分钟等交易所落库。
 > 脚本会按本机时区自动换算：机器是北京时间 → 写 8:02；机器是 UTC → 写 0:02。
 > **千万不要手动写死 8:02**，否则 UTC 时区的机器会晚 8 小时，成交价就不是开盘价了。
+
+**验证 cron 真的按点跑过**（装完第二天早上查一次）：
+
+```bash
+# 看 cron 自己的执行记录（有 CRON 字样和触发时间）
+grep CRON /var/log/syslog | grep btc_monitor     # Debian/Ubuntu
+sudo journalctl -u crond --since today | grep btc  # CentOS/RHEL（或 /var/log/cron）
+
+# 看策略日志最后几行有没有当天的时间戳
+tail -20 cron.log
+tail -5 monitor_log.txt
+```
+
+> 如果 `crontab -l` 有那一行、但日志没更新，多半是：cron 服务没起（`systemctl status cron`）、
+> 路径写错、或 python 路径不对。见第 6 节。
 
 卸载定时任务：
 
@@ -227,6 +285,16 @@ crontab -l
 bash install.sh --uninstall
 ```
 
+**日志会一直增长**（`monitor_log.txt` 每天追加几十 KB，一年约十几 MB）。不影响运行，
+但建议偶尔清理，或加一条 logrotate。最简单的每月清一次（在 crontab 加一行）：
+
+```cron
+0 3 1 * * cd /opt/btc_strategy && tail -n 2000 monitor_log.txt > monitor_log.tmp && mv monitor_log.tmp monitor_log.txt
+```
+
+> `cron.log` 同理。`trade_log.csv` 是交易流水，**别删**（要留档核对）。
+> 清日志前先确认最近没有要查的报错。
+
 ---
 
 ## 5. 主网上线前验收清单（务必逐条过）
@@ -236,13 +304,22 @@ bash install.sh --uninstall
 | # | 动作 | 期望 |
 |---|---|---|
 | 1 | `python3 btc_trade.py --status` | 能读到账户；连接目标显示**主网**；无持仓无挂单时 CROSSED |
-| 2 | `bash daily_check.sh --no-mail` | 自检通过，信号/收盘价正常，配置闸没报警（退出码 0） |
-| 3 | `bash place_order.sh`（演练后输入 Y） | 开仓成功，日志显示「已设置 CROSSED 全仓 2×」 |
-| 4 | `python3 btc_trade.py --status` | 有持仓、**已挂止损单 1 张**，触发价 = 成本 ×1.05 |
-| 5 | 再跑一次 `bash place_order.sh` | 「已对齐，无需操作」，**不重复开仓** |
-| 6 | 币安 App 手动平掉一半 | 再跑 → 「持仓期间不调仓」，不动 |
-| 7 | 币安 App 手动全平 | 再跑 → 补回仓位，**止损单仍只剩 1 张** |
-| 8 | 币安 App 手动改错止损价 | 再跑 → 撤旧挂新，`--status` 显示新价 |
+| 2 | **`bash daily_check.sh`（不带 --no-mail）** | **真的收到一封邮件**；信号/收盘价正常，配置闸没报警 |
+| 3 | `bash daily_check.sh --no-mail` | 自检通过（退出码 0），邮件没重复发 |
+| 4 | `bash place_order.sh`（演练后输入 Y） | 开仓成功，日志显示「已设置 CROSSED 全仓 2×」 |
+| 5 | `python3 btc_trade.py --status` | 有持仓、**已挂止损单 1 张**，触发价 = 成本 ×1.05 |
+| 6 | 再跑一次 `bash place_order.sh` | 「已对齐，无需操作」，**不重复开仓** |
+| 7 | 币安 App 手动平掉一半 | 再跑 → 「持仓期间不调仓」，不动 |
+| 8 | 币安 App 手动全平 | 再跑 → 补回仓位，**止损单仍只剩 1 张** |
+| 9 | 币安 App 手动改错止损价 | 再跑 → 撤旧挂新，`--status` 显示新价 |
+
+> ⚠ **第 2 步别省**：`install.sh` 的自检和 `--no-mail` 都**不会真的发信**，
+> 只检查字段填没填。邮箱密码错、被当垃圾邮件、SMTP 端口被墙——这些只有真发一次才知道。
+> 收不到邮件就去第 6 节排错，**不要往下走**。
+
+> ⚠ **第 4 步是真金白银**：输入 Y 后会按策略目标在**主网真实开仓**，
+> 需要账户里有足够 USDT（至少能覆盖「权益 × 敞口 ÷ 杠杆」的保证金 + 手续费）。
+> 资金不够会报 -2019，日志里会写，不会半途乱下。
 
 **任何一步报 ✘ 或收到告警邮件，都不要开 `auto_live`**，先把 `trade_run.log` 发出来查。
 
@@ -263,6 +340,32 @@ sudo systemctl status cron       # cron 服务是否活着
 **Q：`--status` 读不到账户 / 报网络错？**
 交易域名连不上。确认 `binance.proxy` 配了可用的本地代理；或该机器出口 IP 被币安限制。
 如果 API 开了 IP 白名单，确认本机公网 IP 在白名单里。
+
+先分别测两个域名（**行情能通不代表交易能通**）：
+
+```bash
+# 行情源（data-api，一般直连可用）
+curl -s -m 8 "https://data-api.binance.vision/api/v3/ping" && echo " 行情 OK"
+
+# 交易接口（fapi，国内机器常需代理）
+curl -s -m 8 "https://fapi.binance.com/fapi/v1/ping" && echo " 交易 OK"
+
+# 如果配了本地代理，测代理能否出去：
+curl -s -m 8 -x http://127.0.0.1:7890 "https://fapi.binance.com/fapi/v1/ping" && echo " 经代理 OK"
+```
+
+> 两个 ping 都返回 `{}` 才算通。只有行情通、交易不通 → 必须配 `binance.proxy`。
+> 配了代理还不行 → 查出口 IP 白名单 / 币安区域限制。
+
+**Q：邮件收不到？**（第 5 节第 2 步失败时看这里）
+```bash
+# 单独测一次发信，看具体报错
+bash daily_check.sh 2>&1 | grep -iE "邮件|smtp|发送"
+```
+常见原因：`email.password` 填的是**登录密码**而不是**SMTP 授权码**（163/QQ 邮箱必须用授权码）；
+端口 465 被公司网络封；收件人写错；进了垃圾箱。
+> 163 邮箱：设置 → POP3/SMTP/IMAP → 开启服务 → 拿「授权码」当 password。
+> QQ 邮箱同理，`server` 改成 `smtp.qq.com`。
 
 **Q：邮件里信号日期比今天早一天？**
 多半是行情没拉到新日线。手动 `bash daily_check.sh --refresh` 重拉。

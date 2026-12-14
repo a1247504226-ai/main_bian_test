@@ -301,7 +301,10 @@ class TgListener:
             # 照样 ok，外部监控发现不了「进程活着但收不到信号」。
             try:
                 import health as _h
-                _h.beat(tg_last_seen=int(time.time()))
+                # 2026-12-14：必须用 set_extra（不刷新心跳）——旧版用 beat()，
+                # 主循环已卡死时来一条 TG 消息就把 last_beat 刷新，
+                # /health 假活返回 200，外部监控发现不了 bot 卡死。
+                _h.set_extra(tg_last_seen=int(time.time()))
             except Exception:
                 pass
             if msg_id in self._seen:
@@ -404,6 +407,16 @@ class TgListener:
             # 直接把 auth key 作废。旧 session 永久失效，只能重新登录。
             if is_dead_session(e):
                 raise SessionInvalidError(session_invalid_hint(self.session_path)) from e
+            # 2026-12-14：FloodWait（TG 限频）单独打明确日志——否则
+            # systemd 5 秒重启循环、日志里只有异常栈，很难一眼看出原因。
+            _cname = type(e).__name__
+            if "Flood" in _cname:
+                _secs = getattr(e, "seconds", "?")
+                log.error("⏳ Telegram FloodWait %s 秒（限频）：%s", _secs, e)
+                self.ex._critical(
+                    f"⏳ TG 频道限频 FloodWait {_secs} 秒，bot 短暂收不到信号；"
+                    f"服务将自动重启重连", key="tg_flood") if getattr(
+                        self, "ex", None) else None
             raise
         finally:
             self._save_seen()

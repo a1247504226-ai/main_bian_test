@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 一键启动（Linux / macOS / VPS）
-# 用法：./start.sh          交互菜单
-#       ./start.sh 1        直接跑测试网 dry-run
-#       ./start.sh 2        测试网真实下单
-#       ./start.sh 4        检查配置
+# 用法：./start_linux.sh          交互菜单
+#       ./start_linux.sh 1        直接跑测试网 dry-run
+#       ./start_linux.sh 2        测试网真实下单
+#       ./start_linux.sh 4        检查配置
 
 set -u
 cd "$(dirname "$0")"
