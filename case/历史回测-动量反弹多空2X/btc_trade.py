@@ -2273,9 +2273,23 @@ def main():
         M.log("")
         M.log("=" * 100)
         return 7
-    fast, slow = st["primary_set"]
+    # ⚠ 必须显式转 int：config_problems 在本函数后面才执行；若 primary_set 写成
+    #   ["10","30"]（JSON 手滑带引号），旧写法直接解包会把 str 传进 ema() →
+    #   len(vals) < "10" 抛 TypeError，连「配置不合法」提示都看不到（静默崩溃）。
+    #   btc_monitor 主流程已修同类问题，这里手动下单入口之前漏了，必须同步修。
+    try:
+        fast, slow = int(st["primary_set"][0]), int(st["primary_set"][1])
+    except (KeyError, IndexError, TypeError, ValueError) as _e:
+        M.log("")
+        M.log("  ✘ 配置 strategy.primary_set 非法（%r）：%s → 拒绝下单。"
+              % (st.get("primary_set"), _e))
+        M.log("    应为两个整数，例如 [10, 30]。")
+        M.log("=" * 100)
+        return 10
+    # 缺省字段跟随回测 E.REGIME_MA（50），不能默认 0（=关闭过滤）——
+    # 否则配置缺 regime_ma 时实盘无过滤、回测仍 SMA50 过滤，信号静默分叉。
     sig = M.regime_long(bars, E.sig_ema_cross(bars, fast, slow),
-                        st.get("regime_ma", 0))
+                        st.get("regime_ma", E.REGIME_MA))
     bar_date = M.fdate(bars[-1]["t"])
     price = bars[-1]["close"]
     # 价格必须是个正数：下面 target_notional / price 会除零，NaN/Inf 会算出垃圾数量。

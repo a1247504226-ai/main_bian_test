@@ -451,7 +451,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     st = cfg["strategy"]
     base = float(st.get("base_capital_usdt", 1000.0))
     lev = float(cfg["binance"]["leverage"])
-    sig = regime_long(bars, sig, st.get("regime_ma", 0))   # 幂等：调用方已过滤也无妨
+    sig = regime_long(bars, sig, st.get("regime_ma", E.REGIME_MA))   # 幂等：调用方已过滤也无妨
     res = E.backtest_hybrid(bars, sig, E.CAPITAL, L=lev,
                             exposure_cap=st["exposure_cap"], vt=st["vt"],
                             atr_n=st["atr_n"], warmup=st["warmup"],
@@ -756,7 +756,7 @@ def short_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     81213.64 当成「期间最高」，而 10-25 实际高点只有 80917.26）。
     """
     lev = float(cfg["binance"]["leverage"])
-    sig = regime_long(bars, sig, cfg["strategy"].get("regime_ma", 0))
+    sig = regime_long(bars, sig, cfg["strategy"].get("regime_ma", E.REGIME_MA))
     line = 1.0 / lev
     if sig[-1] >= 0:
         return None
@@ -789,7 +789,7 @@ def long_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
       · 现货多头不调用本函数（没有爆仓概念）
     """
     lev = float(cfg["binance"]["leverage"])
-    sig = regime_long(bars, sig, cfg["strategy"].get("regime_ma", 0))
+    sig = regime_long(bars, sig, cfg["strategy"].get("regime_ma", E.REGIME_MA))
     line = 1.0 / lev
     if sig[-1] <= 0:
         return None
@@ -1010,7 +1010,7 @@ def build_mail_html(res):
     pos = res["position"]            # 唯一方案的当前持仓
     changes = res["changes"]         # 是否发生仓位变化（0 或 1 条）
     pending = bool(pos.get("pending"))   # True = 这笔用户没参与，不计入账户
-    rma = cfg["strategy"].get("regime_ma", 0)
+    rma = cfg["strategy"].get("regime_ma", E.REGIME_MA)
     regime_txt = ("SMA%d 只约束多头（收盘价在均线下方时不开多、空头照做）" % int(rma)
                   if rma else "无长期均线过滤")
     # 均线周期从配置取，别硬编码 10/30 —— 改了 primary_set 后标题/卡片要跟着变
@@ -1837,7 +1837,7 @@ def main():
     pending = want_pending and not participating
 
     _pset = cfg["strategy"].get("primary_set") or [10, 30]
-    _rma = cfg["strategy"].get("regime_ma", 0)
+    _rma = cfg["strategy"].get("regime_ma", E.REGIME_MA)
     _ma_txt = ("EMA %d/%d" % (int(_pset[0]), int(_pset[1])))
     _reg_txt = ("+ SMA%d 只约束多头" % int(_rma)) if _rma else ""
     log("=" * 100)
@@ -1913,7 +1913,9 @@ def main():
 
     # ---- 信号 ----
     log("[2/6] 计算当前信号")
-    rma = st.get("regime_ma", 0)
+    # 缺省字段也必须跟随回测：E.REGIME_MA 在 import 时已按本配置的 regime_ma 加载；
+    # 若字段整个缺失，回测用默认 50，这里也必须用 50，不能默认 0（=关闭过滤）导致信号分叉。
+    rma = st.get("regime_ma", E.REGIME_MA)
     if rma is None:                 # 显式 null：与回测一致按默认 SMA 处理（regime_long 内部也这么做）
         rma = E.REGIME_MA
     # ⚠ 必须转 int：配置若写成 ["10","30"]（JSON 手滑带引号），config_problems
