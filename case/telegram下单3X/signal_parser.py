@@ -68,6 +68,30 @@ DESCRIBE_WORDS = ('嚇跑', '吓跑', '賣飛', '卖飞', '可惜', '可惜了',
 
 SKIP_KEYS = ("不要跟", "别跟", "勿跟", "不要追", "仅供参考", "已经过了", "已错过")
 
+# 2026-12-15：复盘战绩语气识别。频道常发「#X 可惜了，扫了保本就下来打TP1止盈了」
+# 这类【过去时复盘】，若恰好持有同币会被 TP_HIT/BREAKEVEN 误移当前仓止损（真金损失）。
+# 只在 TP_HIT / BREAKEVEN 分支拦截；CLOSE 不拦（播报已离场时跟着平是对的），
+# OPEN 不拦（「昨天...市价多一手」是真开仓指令）。
+RETRO_TONE = ("可惜", "可惜了", "遗憾", "遺憾", "要不是", "后怕", "後怕")
+# 结算语气：出现这些说明这一单已经结束（战绩复盘），即使带「已触发」也拦
+SETTLE_RE = re.compile(r"(结束|小赚|福利车|收米啦|拿下今日|拿下这波|感谢|謝謝|下一单|下一單)")
+# 明确「当前到达/当前指令」动词：出现则不拦（真到达通知里「可惜」只是附带感慨）
+LIVE_ACTION_RE = re.compile(
+    r"(已触发|已觸發|已抵达|已抵達|已到达|已到達|触发|觸發|抵达|抵達|"
+    r"带好|帶好|带上|帶上|现在|現在|关注|關注|可带|可帶|下一步|继续持有|繼續持有)")
+
+
+def is_retro_recap(text):
+    """复盘战绩语气（过去时、非当前指令）→ True。仅用于 TP_HIT/BREAKEVEN 分支。"""
+    if not any(k in text for k in RETRO_TONE):
+        return False
+    # 结算语气优先：这单已结束，是复盘而非当前指令
+    if SETTLE_RE.search(text):
+        return True
+    if LIVE_ACTION_RE.search(text):
+        return False
+    return True
+
 # 2026-12-02：无 TP 档位的盈利移损触发词。必须带币种才生效（见 parse 末尾）。
 # 只包含「正在盈利」语境，不含「已落袋/已翻倍带保本」（那些走 CLOSE/BREAKEVEN）。
 PROFIT_KEYS = (
@@ -362,6 +386,10 @@ def parse(text: str) -> ParsedEvent:
     _t_lower = t.lower()
     _has_tp_hit = bool(re.search(r"(?i)tp\s*[123]", t)) and any(
         k in _t_lower for k in _be_after_tp)
+    # 2026-12-15：复盘战绩(可惜/遗憾)不当作当前保本指令，避免误移仓。
+    # 守卫：含明确离场词(离场/出局/扫损/平仓...)的交给后面 CLOSE 分支，别在这里拦掉真平仓指令。
+    if is_retro_recap(t) and not any(k in t for k in CLOSE_KEYS):
+        return ParsedEvent(IGNORE, raw=raw, note="复盘战绩语气(可惜/遗憾)，非当前保本指令")
     if ((any(k in t for k in _be_kw) or _be_move_re.search(t))
             and not any(k in t for k in _be_done)
             and not _has_tp_hit):
@@ -675,6 +703,10 @@ def parse(text: str) -> ParsedEvent:
     #      （历史带币种 235 条，是 ch2 真正的主流写法）
     # ② 的数字后面必须紧跟 单/️⃣/拿下/到/了，否则「止盈1.62-1.55」会被误判成 TP1
     # ③ 要排除「接近第一止盈」（还没到）和「第一止盈修改為0.625」（那是价位）
+    # 2026-12-15：复盘战绩(可惜/遗憾)不当作当前 TP 到达，避免误移仓。
+    # 守卫：含明确离场词的交后面 CLOSE 分支。
+    if is_retro_recap(t) and not any(k in t for k in CLOSE_KEYS):
+        return ParsedEvent(IGNORE, raw=raw, note="复盘战绩语气(可惜/遗憾)，非当前TP到达")
     level = 0
     # 2026-12-14：「接近/临近/即将/马上 TP1」是【还没到】，不是到达。
     # 旧版只在「第N次止盈」分支排除了「接近」，TP1 / 止盈1單 两种写法漏掉 →

@@ -1739,6 +1739,20 @@ async def main():
     # CLI amend 不传 tp_all 会把阶梯目标塌成单档
     check("CLI amend传tp_all", "tp_all=_tp_all" in _mn)
 
+    # 2026-12-15：复盘战绩语气(可惜/遗憾)不得误判为 TP_HIT/BREAKEVEN 移当前仓止损
+    _sp = __import__("signal_parser")
+    _retro = "#STORJ 这单可惜了，扫了保本就下来打TP1止盈了"
+    _recap_ok = _sp.parse(_retro).kind == "IGNORE"
+    # 真到达通知带「可惜」仍要放行（不能一刀切）
+    _live = _sp.parse("#SOL TP2止盈已触发，可惜差一点点到TP3，带好保本继续")
+    _live_ok = _live.kind == "TP_HIT"
+    # 含明确离场词的复盘交给 CLOSE，不能被复盘拦截抢先吞掉
+    _exit = _sp.parse("#HOME 多单 遗憾浮亏6%出局")
+    _exit_ok = _exit.kind == "CLOSE"
+    check("复盘战绩不误移止损", _recap_ok)
+    check("真到达带可惜仍放行", _live_ok)
+    check("离场词不被复盘拦截", _exit_ok)
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1
