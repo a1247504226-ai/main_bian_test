@@ -1,1 +1,10 @@
+# 运行产物 / 缓存（不入库）
+*.log
+*.session
+__pycache__/
+.pytest_cache/
+.venv/
+telegram_history*_10000.txt
+
+# 本地安装包（不入库，注意：*.zip 不忽略，需要入库）
 case/python-3.9.7-amd64 (1).exe
