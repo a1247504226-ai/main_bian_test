@@ -1753,6 +1753,15 @@ async def main():
     check("真到达带可惜仍放行", _live_ok)
     check("离场词不被复盘拦截", _exit_ok)
 
+    # 2026-12-16：「差一点TPn」是【没到】，不得判成 TP_HIT；
+    # 同句里真实的「第二止盈拿下」仍要判 L2，不能被「差0.0001 TP3」带偏成 L3
+    _miss1 = _sp.parse("#AT第二止盈拿下  差0.0001 TP3😤")
+    _miss2 = _sp.parse("#SOL 差点TP1")
+    _miss3 = _sp.parse("#AT 提前TP3止盈 十倍拿下")
+    check("差一点TPn不判到达", _miss1.kind == "TP_HIT" and _miss1.level == 2)
+    check("差点TP不判到达", _miss2.kind == "IGNORE")
+    check("提前TP3仍判L3", _miss3.kind == "TP_HIT" and _miss3.level == 3)
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1
