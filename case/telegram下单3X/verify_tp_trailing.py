@@ -647,30 +647,27 @@ async def main():
           str(_wb6.read(_time6.time(), 60)))
     _sh6.rmtree(_wd6, ignore_errors=True)
 
-    # ---- 2026-12-16（用户口径）：保本/成本损 改走「现价移动止损」----
-    # 做多：现价下方0.3% → 挂不上退1% → 1.5%；做空：现价上方0.3%/1%/1.5%
+    # ---- 2026-12-17（用户口径）：保本类回到「成本+0.5%」；浮盈类不动 ----
     t, ex = make_trader()
-    ex.c = SimpleNamespace(get_mark_price=lambda s, force=False: 95.0)
     ex.pending.add("BE_SHORT", {"direction": "short", "entry": 100.0, "sl": 120.0,
                                 "tp": 90.0, "tp_all": [95.0, 90.0], "status": "protected"})
     await t._handle_breakeven(SimpleNamespace(symbol="BE_SHORT"))
-    check("空单保本→现价上方0.3%=95.285",
-          bool(ex.amends) and abs(ex.amends[-1][2] - 95.0 * 1.003) < 1e-6,
+    check("空单保本=成本下方0.5%=99.5",
+          bool(ex.amends) and abs(ex.amends[-1][2] - 99.5) < 1e-6,
           str(ex.amends[-1] if ex.amends else None))
     t, ex = make_trader()
-    ex.c = SimpleNamespace(get_mark_price=lambda s, force=False: 104.0)
     ex.pending.add("BE_LONG", {"direction": "long", "entry": 100.0, "sl": 90.0,
                                "tp": 110.0, "tp_all": [105.0, 110.0], "status": "protected"})
     await t._handle_breakeven(SimpleNamespace(symbol="BE_LONG"))
-    check("多单保本→现价下方0.3%=103.688",
-          bool(ex.amends) and abs(ex.amends[-1][2] - 104.0 * 0.997) < 1e-6,
+    check("多单保本=成本上方0.5%=100.5",
+          bool(ex.amends) and abs(ex.amends[-1][2] - 100.5) < 1e-6,
           str(ex.amends[-1] if ex.amends else None))
     t, ex = make_trader()
     ex.c = SimpleNamespace(get_mark_price=lambda s, force=False: 99.0)
     ex.pending.add("BE_LONG2", {"direction": "long", "entry": 100.0, "sl": 90.0,
                                 "tp": 110.0, "tp_all": [105.0, 110.0], "status": "protected"})
     await t._handle_breakeven(SimpleNamespace(symbol="BE_LONG2"))
-    check("保本：现价在成本下方不动", not ex.amends, str(ex.amends))
+    check("保本：现价还没到成本+0.5%不动", not ex.amends, str(ex.amends))
     _ch = tradermod.Trader._sl_fallback_chain(1, [95.0, 90.0], 100.0, "short")
     check("空单回退链成本项=99.7",
           any(lbl == "成本" and abs(px - 99.7) < 1e-6 for lbl, px in _ch),
@@ -1260,9 +1257,9 @@ async def main():
           _cq9.round_qty("XUSDT", _q9) == 3.0,
           "qty=%s" % _cq9.round_qty("XUSDT", _q9))
     _srcC9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
-    check("保本移损走现价链(不再固定成本价)",
-          "await self._handle_profit_move(_pm_ev)" in _srcC9
-          and "仍在成本 %.8g 的亏损侧" in _srcC9)
+    check("保本=成本+0.5%",
+          "entry * 1.005 if direction" in _srcC9
+          and "价格还没走够" in _srcC9)
     check("LOT_SIZE打底用falsy判断",
           'not f.get("step")' in open(os.path.join(BOT,
                                      "binance_futures.py"), encoding="utf-8").read())
@@ -1546,8 +1543,8 @@ async def main():
     check("移损首档0.3%",
           "for pct in (0.003, 0.01, 0.015):" in open(
               os.path.join(BOT, "trader.py"), encoding="utf-8").read())
-    check("保本移损改走现价(0.3/1/1.5%)",
-          "await self._handle_profit_move(_pm_ev)" in open(
+    check("浮盈类消息不移损(等TP到达)",
+          "浮盈类消息不移损" in open(
               os.path.join(BOT, "trader.py"), encoding="utf-8").read())
 
     # ---- 2026-12-11：仓位变动详细日志（邮件只要开/平仓）----
@@ -1763,16 +1760,16 @@ async def main():
     check("真到达带可惜仍放行", _live_ok)
     check("离场词不被复盘拦截", _exit_ok)
 
-    # 2026-12-16（用户口径）：「差一点TPn」不是到达 → 查现价移动止损（PROFIT_MOVE near_tp）
+    # 2026-12-16/17：差一点TPn / 翻倍獲利 解析为浮盈类(PROFIT_MOVE)，
+    # 但 trader 派发时【不移损】（用户口径：浮盈类不动，只等 TP 到达再阶梯移损）
     _miss1 = _sp.parse("#AT第二止盈拿下  差0.0001 TP3😤")
     _miss2 = _sp.parse("#SOL 差点TP1")
     _miss3 = _sp.parse("#AT 提前TP3止盈 十倍拿下")
-    check("差一点TPn→现价移损", _miss1.kind == "PROFIT_MOVE" and _miss1.note == "near_tp")
-    check("差点TP→现价移损", _miss2.kind == "PROFIT_MOVE" and _miss2.note == "near_tp")
+    check("差一点TPn→浮盈类(PROFIT_MOVE)", _miss1.kind == "PROFIT_MOVE" and _miss1.note == "near_tp")
+    check("差点TP→浮盈类(PROFIT_MOVE)", _miss2.kind == "PROFIT_MOVE" and _miss2.note == "near_tp")
     check("提前TP3仍判L3", _miss3.kind == "TP_HIT" and _miss3.level == 3)
-    # 2026-12-16（用户口径）：翻倍獲利(无TP档位) → 现价移损
     _dbl = _sp.parse("#MEME 進場翻倍獲利")
-    check("翻倍獲利→现价移损", _dbl.kind == "PROFIT_MOVE" and _dbl.symbol == "MEMEUSDT")
+    check("翻倍獲利→浮盈类(PROFIT_MOVE)", _dbl.kind == "PROFIT_MOVE" and _dbl.symbol == "MEMEUSDT")
 
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
