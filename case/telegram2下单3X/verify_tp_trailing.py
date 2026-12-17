@@ -1543,8 +1543,8 @@ async def main():
     check("移损首档0.3%",
           "for pct in (0.003, 0.01, 0.015):" in open(
               os.path.join(BOT, "trader.py"), encoding="utf-8").read())
-    check("浮盈类消息不移损(等TP到达)",
-          "浮盈类消息不移损" in open(
+    check("浮盈类→成本+0.5%(同保本)",
+          "浮盈类消息 → 成本+0.5%" in open(
               os.path.join(BOT, "trader.py"), encoding="utf-8").read())
 
     # ---- 2026-12-11：仓位变动详细日志（邮件只要开/平仓）----

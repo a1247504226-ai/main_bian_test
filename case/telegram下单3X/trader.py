@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-17.2"
+BUILD = "2026-12-17.3"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -403,12 +403,12 @@ class Trader:
             elif ev.kind == sp.BREAKEVEN:
                 await self._handle_breakeven(ev)
             elif ev.kind == sp.PROFIT_MOVE:
-                # 2026-12-17（用户口径）：浮盈类消息（进场浮盈中/翻倍獲利/接近TP/
-                # 差一点TP）不再提前移损——只等频道喊 TP 到达再阶梯移损。
-                # 保本类走 BREAKEVEN → 成本+0.5%。
-                log.info("⏸️ 浮盈类消息不移损（等TP到达再阶梯移损）%s | %s",
+                # 2026-12-17（用户最终口径）：浮盈类消息（进场浮盈中/翻倍獲利/
+                # 接近TP/差一点TP）与保本类一样 → 止损移到 成本+0.5%；
+                # TP 到达仍走原阶梯移损（TP_HIT → 对应位置下方，原策略不变）。
+                log.info("📈 浮盈类消息 → 成本+0.5%%（同保本移损）%s | %s",
                          ev.symbol or "-", _brief)
-                self.stats["ignore"] += 1
+                await self._handle_breakeven(ev)
             else:
                 self.stats["ignore"] += 1
                 log.debug("忽略：%s", text[:50])
@@ -1400,8 +1400,11 @@ class Trader:
                         ev.symbol or "-", self._msg_age, _ma)
             self.stats["ignore"] += 1
             return
-        """成本损/保本损：把止损移到成本上方 0.5%（2026-12-17 用户口径），止盈不变。
+        """成本损/保本损 + 浮盈类：把止损移到成本上方 0.5%，止盈不变。
 
+        2026-12-17 用户口径：保本类（带保本/成本损）与浮盈类（进场浮盈中/
+        翻倍獲利/接近TP/差一点TP）统一走这里 → 止损挂「成本+0.5%」；
+        TP 到达仍由 _handle_tp_hit 走原阶梯移损（移到对应位置下方）。
         频道写法如「#INX 獲利中 穩健帶成本損」「浮盈过半，减仓带上保本再去格局」。
         无币种时：仅当账户只有 1 个仓位时才归属；若消息还带了价位，
         需与该仓成本/现价接近（±20%）才执行，避免把战绩数字误当价位。
