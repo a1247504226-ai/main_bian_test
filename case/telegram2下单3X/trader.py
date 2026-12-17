@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-16.1"
+BUILD = "2026-12-17.1"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -1405,13 +1405,15 @@ class Trader:
                         ev.symbol or "-", self._msg_age, _ma)
             self.stats["ignore"] += 1
             return
-        """成本损/保本损：把止损移到成本上方 0.3%，止盈不变。
+        """成本损/保本损（2026-12-16 用户口径：改走现价移动止损）。
 
-        频道写法如「#INX 獲利中 穩健帶成本損」。
+        频道写法如「#INX 獲利中 穩健帶成本損」「浮盈过半，减仓带上保本再去格局」。
+        这类【没有 TP 档位】的保本/锁利消息不再固定挂成本上方 0.3%，统一按
+        现价移损：做多挂现价下方 0.3% → 挂不上退 1% → 1.5%；做空挂现价上方
+        （与 PROFIT_MOVE 同一条回退链，止盈不动）。现价仍在成本另一侧（亏损侧）
+        时不动，避免把止损挂到成本下方锁亏。
         无币种时：仅当账户只有 1 个仓位时才归属；若消息还带了价位，
         需与该仓成本/现价接近（±20%）才执行，避免把战绩数字误当价位。
-        只在该币有 pending、且是 protected 时动手；无仓/兜底仓不动，
-        否则可能把兜底保护改成一个没有真实止盈配合的价位。
         """
         sym = ev.symbol
         if not sym:
@@ -1451,75 +1453,38 @@ class Trader:
                 return
         info = self.ex.pending.get(sym) or {}
         if not info:
-            log.info("成本损 %s：本地无该仓 pending，忽略", sym)
+            log.info("保本移损 %s：本地无该仓 pending，忽略", sym)
             self.stats["ignore"] += 1
             return
         entry = info.get("entry") or 0.0
         if entry <= 0:
-            log.warning("成本损 %s：无入场价，无法算成本位，忽略", sym)
+            log.warning("保本移损 %s：无入场价，忽略", sym)
             self.stats["skip"] += 1
             return
         direction = (info.get("direction") or "").lower()
-        # 成本上方 0.3%：多单在成本之上，空单在成本之下
-        new_sl = entry * 1.003 if direction == "long" else entry * 0.997
-        # 2026-12-07：必须校验新止损是否已经在现价的「错误一侧」。
-        # 多单成本损价在成本上方，若当前只涨了 0.2%（mark < entry*1.003），
-        # 新止损高于现价 → 挂出即触发（-2021），回滚后 _be_retry 再失败 3 次，
-        # 白烧权重且保本永远不生效。现价还没到成本损位就跳过，等涨到再挂。
+        # 2026-12-16（用户口径）：保本/成本损 → 查现价移动止损。
+        # 做多 现价下方0.3% → 挂不上退 1% → 1.5%；做空 现价上方（同 PROFIT_MOVE）。
+        # 现价还在成本另一侧（亏损侧）不动：避免把止损挂到成本下方锁亏。
         try:
-            _mk = await asyncio.to_thread(self.ex.c.get_mark_price, sym)
+            _mk = float(self.ex.c.get_mark_price(sym) or 0.0)
         except Exception:
             _mk = 0.0
         if _mk > 0:
-            if direction == "long" and new_sl >= _mk * 0.9995:
-                log.info("成本损 %s：新止损 %.8g 已接近/高于现价 %.8g，"
-                         "价格还没走够，跳过（等更高再挂）", sym, new_sl, _mk)
+            _in_profit = (_mk > entry) if direction == "long" else (_mk < entry)
+            if not _in_profit:
+                log.info("保本移损 %s：现价 %.8g 仍在成本 %.8g 的亏损侧，"
+                         "保留原止损不动（等回到盈利侧再挂）", sym, _mk, entry)
                 self.stats["skip"] += 1
                 return
-            if direction == "short" and new_sl <= _mk * 1.0005:
-                log.info("成本损 %s：新止损 %.8g 已接近/低于现价 %.8g，"
-                         "价格还没走够，跳过（等更低再挂）", sym, new_sl, _mk)
-                self.stats["skip"] += 1
-                return
-        cur_sl = info.get("sl") or 0.0
-        # 只在能改善保护时移：新止损必须比现止损更靠近成本/更优
-        if direction == "long" and new_sl <= cur_sl:
-            log.info("成本损 %s：新止损 %.8g 不优于当前 %.8g，跳过",
-                     sym, new_sl, cur_sl)
-            self.stats["skip"] += 1
-            return
-        if direction == "short" and new_sl >= cur_sl > 0:
-            log.info("成本损 %s：新止损 %.8g 不优于当前 %.8g，跳过",
-                     sym, new_sl, cur_sl)
-            self.stats["skip"] += 1
-            return
-        # 止盈不变：完全保留现有 tp / tp_all；relaxed=True 允许止损进盈利区
-        cur_tp = info.get("tp")
-        tp_all = list(info.get("tp_all") or [])
-        log.info("🔒 %s 成本损：止损 %.8g → %.8g（成本 %.8g 上方0.3%%），止盈保持 %s",
-                 sym, cur_sl, new_sl, entry, cur_tp)
-        try:
-            r = await asyncio.to_thread(
-                self.ex.amend_protection, sym, cur_tp, new_sl, tp_all, True)
-        except Exception as e:
-            log.exception("%s 成本损改单异常: %s", sym, e)
-            self.ex._critical(f"⚠️ {sym} 成本损改单异常：{e}", key=f"be_err_{sym}")
-            self.stats["fail"] += 1
-            return
-        if r.ok:
-            self.stats["trail"] += 1
-            # 2026-12-11：标记该仓为「成本损」，平仓时不计入连亏（用户口径）
+        _pm_ev = sp.ParsedEvent(sp.PROFIT_MOVE, symbol=sym,
+                                raw=getattr(ev, "raw", ""), note="near_tp")
+        await self._handle_profit_move(_pm_ev)
+        # 止损已移到成本或更优一侧 → 打成本损标记（平仓不计连亏）
+        _after = self.ex.pending.get(sym) or {}
+        _sl2 = _after.get("sl") or 0.0
+        if _sl2 and ((direction == "long" and _sl2 >= entry)
+                     or (direction == "short" and _sl2 <= entry)):
             self._mark_cost_exit(sym)
-            self.ex._alert(f"🔒 {sym} 已上成本损：止损 {new_sl:.8g}，止盈不变")
-        else:
-            # 2026-11-29：不能用 TPSLBuffer.restore —— 它要求 tp+sl 都有才 ready，
-            # 保本移损 tp=None 时放进去永远不会被重试（静默丢失）。
-            # 改用独立的保本重试集合，由 housekeeping 每轮重试（最多3次）。
-            log.warning("%s 成本损改单失败（%s），放入保本重试队列", sym, r.error)
-            if not hasattr(self, "_be_retry"):
-                self._be_retry = {}
-            self._be_retry[sym] = {"sl": new_sl, "retry": 0}
-            self.stats["fail"] += 1
 
     def _mark_cost_exit(self, sym: str):
         """2026-12-11：标记该仓「已上成本损」，平仓时不计入连亏。

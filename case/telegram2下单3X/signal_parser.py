@@ -94,10 +94,9 @@ def is_retro_recap(text):
 
 # 2026-12-02：无 TP 档位的盈利移损触发词。必须带币种才生效（见 parse 末尾）。
 # 只包含「正在盈利」语境，不含「已落袋/已翻倍带保本」（那些走 CLOSE/BREAKEVEN）。
-# 2026-12-16：「差(一)点(点)TPn」「差0.0001 TP3」「差100點TP2」= 差一点【没到】，
-# 不是到达。判档位前先把这类片段从文本里剔掉：
-#   「#AT第二止盈拿下 差0.0001 TP3😤」→ 剩下「第二止盈拿下」→ L2（旧版抓到 TP3 → L3）
-#   「#SOL 差点TP1」→ 剩下空 → 不再误判成 TP_HIT
+# 2026-12-16（用户口径）：「差(一)点(点)TPn」「差0.0001 TP3」「差100點TP2」= 差一点
+# 【没到】，不是到达、也不算 TP 档位；归入 near-tp → 查现价移损锁利
+# （现价下方0.3% → 1% → 1.5%）。见 parse() 里的 _not_yet_any。
 _MISS_TP_RE = re.compile(
     r"差\s*(?:一|1)?\s*(?:[点點]{1,2})?\s*[0-9.]*\s*[点點]?\s*TP\s*[123]",
     re.IGNORECASE)
@@ -107,6 +106,9 @@ PROFIT_KEYS = (
     "进场浮盈", "進場浮盈", "进场获利", "進場獲利",
     "丝滑", "絲滑", "利润中", "利潤中",
     "回成本", "回到成本", "已回成本", "大难不死", "大難不死",
+    # 2026-12-16（用户口径）：「翻倍獲利/翻倍获利」是没有 TP 档位的锁利消息
+    # → 走现价移损（0.3%→1%→1.5%）。历史 28 条带币名被 IGNORE 漏掉。
+    "翻倍获利", "翻倍獲利",
 )
 
 # 允许 1 字符币种（#H / #B 这种真实存在），否则会漏掉后跨句抓到别的币
@@ -733,8 +735,6 @@ def parse(text: str) -> ParsedEvent:
     # 守卫：含明确离场词的交后面 CLOSE 分支。
     if is_retro_recap(t) and not any(k in t for k in CLOSE_KEYS):
         return ParsedEvent(IGNORE, raw=raw, note="复盘战绩语气(可惜/遗憾)，非当前TP到达")
-    # 2026-12-16：「差(一)点(点)TPn」片段先剔掉再判档位（见 _MISS_TP_RE）
-    _lvl_text = _MISS_TP_RE.sub("", t)
     level = 0
     # 2026-12-14：「接近/临近/即将/马上 TP1」是【还没到】，不是到达。
     # 旧版只在「第N次止盈」分支排除了「接近」，TP1 / 止盈1單 两种写法漏掉 →
@@ -746,22 +746,22 @@ def parse(text: str) -> ParsedEvent:
         r"准备|準備|预计|預計)"
         r"[^。！\n]{0,4}"
         r"(?:TP\s*[123]|[123]\s*[单單]|[一二三]\s*次?\s*止盈)",
-        t, re.IGNORECASE)
+        t, re.IGNORECASE) or _MISS_TP_RE.search(t)
     # 只放弃「到达」判定，不直接 return：同一条消息若还带了真实止盈止损
     # 价位，后面的 TPSL 分支仍要能解析到。
-    m = re.search(r"TP\s*([123])", _lvl_text, re.IGNORECASE)
+    m = re.search(r"TP\s*([123])", t, re.IGNORECASE)
     if m:
         level = int(m.group(1))
     if not level:
         m = re.search(
-            r"止盈\s*([123])\s*(?:单|單|[️⃣]|拿下|到|了|✅)", _lvl_text)
+            r"止盈\s*([123])\s*(?:单|單|[️⃣]|拿下|到|了|✅)", t)
         if m:
             level = int(m.group(1))
     if not level:
-        m = re.search(r"第\s*([123一二三])\s*次?\s*止盈", _lvl_text)
+        m = re.search(r"第\s*([123一二三])\s*次?\s*止盈", t)
         if m:
-            _tail = _lvl_text[m.end():m.end() + 6]
-            _before = _lvl_text[max(0, m.start() - 6):m.start()]
+            _tail = t[m.end():m.end() + 6]
+            _before = t[max(0, m.start() - 6):m.start()]
             # 2026-12-02：后面跟「跌幅/上涨 N%」不是改价位（历史真实消息
             # 「第二止盈拿下 跌幅9.5%」被旧逻辑当改价而漏判 TP_HIT）。
             # 只有跟小数价格或明确「改为/修改」才算改价位。
