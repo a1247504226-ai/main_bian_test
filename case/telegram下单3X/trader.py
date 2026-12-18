@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-17.3"
+BUILD = "2026-12-18.1"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -518,24 +518,26 @@ class Trader:
             self.stats["skip"] += 1
             return
 
+        # 2026-12-18：简繁统一——所有中文关键词匹配都用归一化文本。
+        # 旧版用 ev.raw（繁体原文）匹配配置里的简体词 → 频道写「輕倉/補倉」漏拦。
+        # _clean() 会把繁体转简体（輕倉→轻仓、補倉→补仓），配置只需写简体。
+        _norm = sp._clean(ev.raw or "")
         # 轻仓信号优先豁免：含 light_keywords（如「轻仓」）的票不跳过，
         # 改用小仓位尝试。轻仓消息常同时带「补仓」（预留补仓位），
         # 所以必须先判轻仓，否则会被 skip_keywords 里的「补仓」误跳。
         light_words = self.cfg.light_keywords or []
-        is_light = any(k in ev.raw for k in light_words)
+        is_light = any(k in _norm for k in light_words)
         # 2026-12-10：频道大量写「1%的仓位去尝试」「仓位：3%」而不写
-        # 「轻仓」两字。旧版只认 light_keywords（仅「轻仓」）→ 这些票
-        # 按默认 49% 保证金开，频道说1%却开49%（大49倍），资金风险。
-        # 补正则：只要消息里出现「N%仓位/仓位：N%」就算轻仓。
+        # 「轻仓」两字。补正则：只要出现「N%仓位/仓位：N%」就算轻仓。
         if not is_light:
             import re as _re_l
             is_light = bool(_re_l.search(
                 r"\d+\s*%[^。！\n]{0,8}仓位|仓位[^。！\n]{0,8}\d+\s*%",
-                ev.raw))
+                _norm))
 
         # 含「补仓」等非轻仓排除词的票跳过：需要人工判断补仓时机，自动化跟不了
         if not is_light and self.cfg.skip_keywords:
-            hit = [k for k in self.cfg.skip_keywords if k in ev.raw]
+            hit = [k for k in self.cfg.skip_keywords if k in _norm]
             if hit:
                 log.info("跳过 %s（信号含排除词 %s）：%s",
                          sym, hit, ev.raw[:60].replace("\n", " "))
@@ -981,7 +983,8 @@ class Trader:
             # 全部 INFO 会把日志刷满 → 只有带「完成语义」的才提到 INFO，
             # 纯讨论留 DEBUG（不移动任何仓位，只计数）
             _raw = ev.raw or ""
-            _real = any(k in _raw for k in
+            _norm_hit = sp._clean(_raw)
+            _real = any(k in _norm_hit for k in
                         ("拿下", "觸發", "触发", "到達", "到达", "抵達", "抵达",
                          "止盈了", "落袋", "\u2705"))
             _brief = _raw[:60].replace("\n", " ")
