@@ -6,10 +6,10 @@
 #   python trader.py            # 走这里的设置（默认测试网）
 #   python trader.py --testnet  # 强制测试网
 #   python trader.py --mainnet  # 切主网（需要 .env.bot 里的 BINANCE_MAINNET_API_KEY）
-testnet: true
+testnet: false
 
 # dry_run=true 只打印不真下单。确认无误后再改 false 或命令行加 --live
-dry_run: true
+dry_run: false
 
 # ============ 下单 ============
 # 杠杆。3x = 保证金 50% 可撬动 150% 名义
