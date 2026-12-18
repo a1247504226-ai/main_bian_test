@@ -607,6 +607,22 @@ class Executor:
                     return OrderResult(False, sym, direction,
                                        error=f"无法获取 {sym} 市价: {e}")
 
+            # 2026-12-18（用户口径）：滑点保护——当前价偏离信号入场价超过
+            # max_slip_pct%（默认1%）就拒绝下单。频道信号到执行有延迟，
+            # 追高开仓会让止损相对成交价变得极宽（BLESS 滑点3.91%亏16U）。
+            # 只对带入场价的信号生效；回放(strict_price_check=False)跳过。
+            _max_slip = float(getattr(self, "max_slip_pct", 1.0) or 0)
+            if (_max_slip > 0 and self.strict_price_check and sig.entry
+                    and mark > 0):
+                _slip = abs(mark - sig.entry) / sig.entry * 100
+                if _slip > _max_slip:
+                    log.warning("🚫 %s 滑点过大：信号价 %.6g → 当前价 %.6g "
+                                "偏离 %.2f%% > %.1f%%，拒绝开仓（防追高）",
+                                sym, sig.entry, mark, _slip, _max_slip)
+                    return OrderResult(False, sym, direction,
+                                       error=f"滑点 {_slip:.2f}% > {_max_slip:.1f}% 上限，"
+                                             f"信号价 {sig.entry:.6g} 当前价 {mark:.6g}，拒绝开仓")
+
             ref_price = sig.entry or mark        # 仅用于日志和信号合理性校验
             notional, margin = self._calc_size(equity, sig)
 
@@ -1141,6 +1157,22 @@ class Executor:
             pos_side = p["side"]
             direction = pos_side.lower()
             entry = p["entry"]
+
+            # 2026-12-18（用户口径）：止损上限——亏损侧止损距成交价超过
+            # max_sl_pct（默认7%）时收窄到 7%，避免频道给宽止损导致单笔巨亏。
+            # 典型：BLESS 频道 SL 距成交价 -10.79%，滑点3.9%后亏 -16U。
+            # 只管亏损侧（多 sl<entry / 空 sl>entry）；盈利侧保本/阶梯移损不碰。
+            _max_sl = float(getattr(self, "max_sl_pct", 7.0) or 0)
+            if sl_price and entry > 0 and _max_sl > 0:
+                _sl_dist = abs(float(sl_price) - entry) / entry * 100
+                _loss_side = ((direction == "long" and float(sl_price) < entry)
+                              or (direction == "short" and float(sl_price) > entry))
+                if _loss_side and _sl_dist > _max_sl:
+                    _new = (entry * (1 - _max_sl / 100) if direction == "long"
+                            else entry * (1 + _max_sl / 100))
+                    log.info("✂️ %s 止损收窄：%.6g 距成交价 %.2f%% > %.1f%% → %.6g（%.1f%%）",
+                             sym, float(sl_price), _sl_dist, _max_sl, _new, _max_sl)
+                    sl_price = _new
 
             # ===== 2026-12-08 轻量路径：只移动止损（TP 不变）=====
             # 一次完整 amend 要 242 权重（查algo40+撤SL40+撤TP40+确认41+

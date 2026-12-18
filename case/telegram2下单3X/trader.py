@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-18.2"
+BUILD = "2026-12-18.4"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -111,6 +111,10 @@ def build(cfg: Config, offline: bool = False, replay_state: bool = False):
 
     executor = Executor(client, risk, dry_run=cfg.dry_run, notify=notifier,
                         state_dir=cfg.state_dir, balance_watcher=watcher, mailer=mailer)
+    # 2026-12-18：止损上限（亏损侧超过 max_sl_pct% 自动收窄）
+    executor.max_sl_pct = float(getattr(cfg, "max_sl_pct", 7.0) or 0)
+    # 2026-12-18：开仓滑点上限（当前价偏离信号价超过就拒单）
+    executor.max_slip_pct = float(getattr(cfg, "max_slip_pct", 1.0) or 0)
     # 时间同步改成「懒同步」：第一次真正发签名请求时才校准，
     # 启动时不再主动连币安。没有信号时程序完全不碰交易所
     return client, risk, executor, notifier

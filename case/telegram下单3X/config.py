@@ -45,6 +45,25 @@ class Config:
     max_leverage: int = 3
     max_position_pct: float = 1.50       # 单笔名义敞口上限
     max_margin_pct: float = 0.50         # 单笔保证金上限
+    # 2026-12-18：止损上限（%）。亏损侧止损距成交价超过此值时，
+    # 自动收窄到此值（如频道给 -10.79% → 收窄到 -7%），避免单笔巨亏。
+    # 0 表示关闭。只影响亏损侧，盈利侧保本/阶梯移损不受影响。
+    max_sl_pct: float = 7.0
+    # 2026-12-18：开仓滑点上限（%）。当前价偏离信号入场价超过此值就拒绝下单，
+    # 避免信号延迟导致在高点追单（BLESS 滑点3.91%→成交即亏）。0 关闭。
+    max_slip_pct: float = 1.0
+    # 2026-12-18：止损上限（%）。亏损侧止损距成交价超过此值时，
+    # 自动收窄到此值（如频道给 -10.79% → 收窄到 -7%），避免单笔巨亏。
+    # 0 表示关闭。只影响亏损侧，盈利侧保本/阶梯移损不受影响。
+    # 2026-12-18：止损上限（%）。亏损侧止损距成交价超过此值时，
+    # 自动收窄到此值（如频道给 -10.79% → 收窄到 -7%），避免单笔巨亏。
+    # 0 表示关闭。只影响亏损侧，盈利侧保本/阶梯移损不受影响。
+    # 2026-12-18：止损上限（%）。亏损侧止损距成交价超过此值时，
+    # 自动收窄到此值（如频道给 -10.79% → 收窄到 -7%），避免单笔巨亏。
+    # 0 表示关闭。只影响亏损侧，盈利侧保本/阶梯移损不受影响。
+    # 2026-12-18：止损上限（%）。亏损侧止损距成交价超过此值时，
+    # 自动收窄到此值（如频道给 -10.79% → 收窄到 -7%），避免单笔巨亏。
+    # 0 表示关闭。只影响亏损侧，盈利侧保本/阶梯移损不受影响。
     max_total_margin_pct: float = 1.00   # 总保证金上限（1.00=允许满仓两仓）
     max_open_positions: int = 2
     max_symbol_exposure_pct: float = 1.50
@@ -233,6 +252,8 @@ def load_config(path: str = "config.yaml") -> Config:
         ("HEALTH_PING_INTERVAL", "health_ping_interval", int),
         ("LEVERAGE", "leverage", int),
         ("MARGIN_PCT", "margin_pct", float),
+        ("MAX_SL_PCT", "max_sl_pct", float),
+        ("MAX_SLIP_PCT", "max_slip_pct", float),
         ("TG_API_ID", "tg_api_id", int),
         ("SMTP_PORT", "smtp_port", int),
         ("SMTP_MAX_RETRIES", "smtp_max_retries", int),
