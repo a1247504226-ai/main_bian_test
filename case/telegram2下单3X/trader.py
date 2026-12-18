@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-18.1"
+BUILD = "2026-12-18.2"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -1401,6 +1401,70 @@ class Trader:
         _pmr[sym] = {"sl": cands[0][1], "retry": 0}
         self._be_retry = _pmr
 
+    async def _probe_auto_breakeven(self):
+        """2026-12-18：K线主动保本——不依赖频道喊话。
+
+        有 protected 仓时查现价，浮盈 >= auto_be_pct% 就把止损移到成本+0.5%
+        （复用 _handle_breakeven，保留其「不优于当前止损就跳过」的幂等保护）。
+        只做【收紧保护】，不会平仓；止损仍挂交易所 algo 单。
+        返回本轮发出的币安请求次数（premiumIndex 权重 1）。
+        """
+        pct = float(getattr(self.cfg, "auto_be_pct", 0.5) or 0)
+        if pct <= 0:
+            return 0
+        pending = self.ex.pending.all()
+        if not pending:
+            return 0
+        calls = 0
+        for sym, info in pending.items():
+            if info.get("status") != "protected":
+                continue
+            entry = float(info.get("entry") or 0)
+            if entry <= 0:
+                continue
+            direction = (info.get("direction") or "").lower()
+            if direction not in ("long", "short"):
+                continue
+            try:
+                try:
+                    px = self.ex.c.get_mark_price(sym, force=True)
+                except TypeError:
+                    px = self.ex.c.get_mark_price(sym)
+            except Exception as e:
+                log.debug("主动保本 %s 查现价失败: %s", sym, e)
+                continue
+            calls += 1
+            if not px or px <= 0:
+                continue
+            # 浮盈百分比：多单涨、空单跌
+            float_pct = ((px - entry) / entry * 100 if direction == "long"
+                         else (entry - px) / entry * 100)
+            if float_pct < pct:
+                continue
+            # 目标保本价 = 成本+0.5%（多）/ 成本-0.5%（空），与频道保本口径一致
+            target = entry * 1.005 if direction == "long" else entry * 0.995
+            cur_sl = float(info.get("sl") or 0)
+            # 幂等：目标没有优于当前止损就跳过（防止每轮重复改单烧权重）
+            if direction == "long" and target <= cur_sl:
+                continue
+            if direction == "short" and cur_sl > 0 and target >= cur_sl:
+                continue
+            # 目标已在现价错误一侧（会立即触发）→ 交给 _handle_breakeven 的现价校验
+            log.info("🔒 %s K线主动保本：浮盈 %.2f%% ≥ %.2f%%，目标止损 %.8g（当前 %.8g）",
+                     sym, float_pct, pct, target, cur_sl)
+            _ev = sp.ParsedEvent(sp.BREAKEVEN, symbol=sym, raw="auto_breakeven")
+            # 主动保本不是频道消息，不受 max_signal_age 限制。
+            # 临时清空 _msg_age，避免残留旧消息时间让保本被误判"过期"跳过。
+            _saved_age = self._msg_age
+            self._msg_age = None
+            try:
+                await self._handle_breakeven(_ev)
+            except Exception as e:
+                log.warning("%s K线主动保本改单异常: %s", sym, e)
+            finally:
+                self._msg_age = _saved_age
+        return calls
+
     async def _handle_breakeven(self, ev: sp.ParsedEvent):
         # 2026-12-03：旧保本指令同理，断线补发时现仓可能已换。
         _ma = getattr(self.cfg, "max_signal_age_sec", 0) or 0
@@ -1614,6 +1678,7 @@ class Trader:
         # 空闲时（没有待管理仓位、没有待重试改单）一个币安请求都不发。
         # 本地的超时检查、告警去重都不需要网络
         last_pos_check = 0.0
+        last_auto_be = 0.0
         idle_logged = False
         pos_check_warned = False
         # 2026-12-07：启动后【首次】必须查一次持仓，哪怕 active 为空——
@@ -1773,6 +1838,15 @@ class Trader:
 
                 # 已解决的移出告警集合
                 active = set(self.ex.pending.all())
+
+                # 2026-12-18：K线主动保本（每 N 秒一次，有仓才查现价）。
+                # 与频道喊话无关——频道不喊保本时也能锁住浮盈，避免反转被扫止损。
+                _be_sec = int(getattr(self.cfg, "auto_be_check_sec", 180) or 0)
+                if (_be_sec > 0 and active
+                        and now - last_auto_be >= _be_sec):
+                    last_auto_be = now
+                    _be_calls = await self._probe_auto_breakeven()
+                    api_calls += _be_calls
                 self._warned &= active
                 self._warned_half &= active
                 self._warned_stale &= active
