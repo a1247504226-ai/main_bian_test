@@ -550,6 +550,28 @@ class Executor:
             log.warning("余额检查失败: %s", e)
 
     # ------------------------------------------------------------------
+    def _clamp_sl_loss_side(self, sl_price, direction: str, entry: float, sym: str):
+        """亏损侧止损超过 max_sl_pct 时收窄到该百分比；盈利侧移损不碰。
+
+        统一给开仓首挂、改单、补读旧单三处调用，避免任何一条路径绕过 7% 上限。
+        """
+        if not sl_price or not entry or entry <= 0:
+            return sl_price
+        _max_sl = float(getattr(self, "max_sl_pct", 7.0) or 0)
+        if _max_sl <= 0:
+            return sl_price
+        _sl = float(sl_price)
+        _dist = abs(_sl - entry) / entry * 100
+        _loss_side = ((direction == "long" and _sl < entry)
+                      or (direction == "short" and _sl > entry))
+        if _loss_side and _dist > _max_sl:
+            _new = (entry * (1 - _max_sl / 100) if direction == "long"
+                    else entry * (1 + _max_sl / 100))
+            log.info("✂️ %s 止损收窄：%.6g 距成交价 %.2f%% > %.1f%% → %.6g（%.1f%%）",
+                     sym, _sl, _dist, _max_sl, _new, _max_sl)
+            return _new
+        return _sl
+
     def _calc_size(self, equity: float, sig: Signal) -> tuple:
         """返回 (notional, margin)。margin_pct 优先于 position_pct"""
         lev = max(1, sig.leverage)
@@ -598,14 +620,17 @@ class Executor:
             # 数量必须用「当前市价」算，不能用信号里的历史入场价：
             # 信号从发出到执行可能隔几分钟，价格早变了，用历史价算会导致实际名义偏离预算
             try:
-                mark = self.c.get_mark_price(sym)
+                # force=True：跳过 3 秒缓存。滑点校验必须用此刻的价格，
+                # 旧缓存可能刚好在插针前，拿它算 1% 会放过真实追高。
+                mark = self.c.get_mark_price(sym, force=True)
             except Exception as e:
-                if sig.entry:
+                if not self.strict_price_check and sig.entry:
                     mark = sig.entry
-                    log.warning("取市价失败(%s)，退回用信号入场价 %s 估算", e, mark)
+                    log.warning("取市价失败(%s)，退回用信号入场价 %s 估算（回放）", e, mark)
                 else:
+                    # 实盘拿不到实时价就别下单——没有价格基准，滑点校验形同虚设
                     return OrderResult(False, sym, direction,
-                                       error=f"无法获取 {sym} 市价: {e}")
+                                       error=f"无法获取 {sym} 实时市价，拒绝开仓（无法校验滑点）: {e}")
 
             # 2026-12-18（用户口径）：滑点保护——当前价偏离信号入场价超过
             # max_slip_pct%（默认1%）就拒绝下单。频道信号到执行有延迟，
@@ -877,6 +902,42 @@ class Executor:
                 self._alert(f"⚠️ {sym} 滑点 {(avg - mark) / mark * 100:+.2f}%\n"
                             f"   标记价 {mark:.6g} → 成交价 {avg:.6g}")
 
+            # 2026-12-18：二次滑点校验。下单前用标记价拦了一道，但市场单真正
+            # 成交价仍可能偏离信号价（低流动性/瞬间插针）。BLESS 当时标记价
+            # 正常、成交滑点 3.91%，用户口径是「滑点>1%不下单」——这里按实际
+            # 成交价再判一次，超线立即撤单+市价平仓，绝不留下超限仓位。
+            if not _num(order.get("avgPrice")):
+                log.warning("%s 成交回执缺 avgPrice，按标记价 %.6g 记账（无法二次校验滑点）",
+                            sym, avg)
+            if (_max_slip > 0 and self.strict_price_check and sig.entry
+                    and avg > 0):
+                _fill_slip = abs(avg - sig.entry) / sig.entry * 100
+                if _fill_slip > _max_slip:
+                    log.error("🚫 %s 成交滑点超限：信号价 %.6g → 成交价 %.6g（%.2f%% > %.1f%%），"
+                              "立即平仓", sym, sig.entry, avg, _fill_slip, _max_slip)
+                    self._critical(
+                        f"🚫 {sym} 成交滑点 {_fill_slip:.2f}% > {_max_slip:.1f}% 上限，"
+                        f"信号价 {sig.entry:.6g} 成交价 {avg:.6g}，正在平仓",
+                        key=f"slip_exit_{sym}")
+                    try:
+                        self.c.cancel_all(sym)
+                        _em = self.c.market_order(
+                            sym, "SELL" if side == "BUY" else "BUY", filled,
+                            _coid("SLIP", sig), reduce_only=True)
+                        if not _em or not _em.get("orderId"):
+                            raise RuntimeError(f"滑点超限平仓未返回有效 orderId: {_em}")
+                        self._critical(
+                            f"✅ {sym} 因成交滑点 {_fill_slip:.2f}% 超限已紧急平仓（请核对盈亏）",
+                            key=f"slip_exit_ok_{sym}")
+                    except Exception as e2:
+                        self._critical(
+                            f"[严重] {sym} 滑点超限后平仓失败: {e2}，请立刻手动处理！",
+                            key=f"slip_exit_fail_{sym}")
+                    return OrderResult(
+                        False, sym, direction, filled, avg, avg * filled,
+                        avg * filled / max(1, sig.leverage),
+                        error=f"成交滑点 {_fill_slip:.2f}% > {_max_slip:.1f}% 上限，已平仓")
+
             actual_notional = avg * filled
             actual_margin = actual_notional / max(1, sig.leverage)
             log.info("开仓成功 %s %s qty=%s avg=%s", sym, side, filled, avg)
@@ -885,6 +946,11 @@ class Executor:
             if provisional:
                 prov_sl, prov_tp = calc_prov(avg)
                 log.info("兜底价位按成交价 %s 重算：SL %s / TP %s", avg, prov_sl, prov_tp)
+
+            # 2026-12-18：频道自带止损也要过 7% 上限。之前只夹在
+            # amend_protection()，频道不再发 TPSL 时首挂就是宽止损
+            # （BLESS -10.79%），等于上限没生效。
+            prov_sl = self._clamp_sl_loss_side(prov_sl, direction, avg, sym)
 
             # ---------- 7. 挂保护单（双向）----------
             sl_id = tp_id = ""
@@ -1158,21 +1224,9 @@ class Executor:
             direction = pos_side.lower()
             entry = p["entry"]
 
-            # 2026-12-18（用户口径）：止损上限——亏损侧止损距成交价超过
-            # max_sl_pct（默认7%）时收窄到 7%，避免频道给宽止损导致单笔巨亏。
-            # 典型：BLESS 频道 SL 距成交价 -10.79%，滑点3.9%后亏 -16U。
-            # 只管亏损侧（多 sl<entry / 空 sl>entry）；盈利侧保本/阶梯移损不碰。
-            _max_sl = float(getattr(self, "max_sl_pct", 7.0) or 0)
-            if sl_price and entry > 0 and _max_sl > 0:
-                _sl_dist = abs(float(sl_price) - entry) / entry * 100
-                _loss_side = ((direction == "long" and float(sl_price) < entry)
-                              or (direction == "short" and float(sl_price) > entry))
-                if _loss_side and _sl_dist > _max_sl:
-                    _new = (entry * (1 - _max_sl / 100) if direction == "long"
-                            else entry * (1 + _max_sl / 100))
-                    log.info("✂️ %s 止损收窄：%.6g 距成交价 %.2f%% > %.1f%% → %.6g（%.1f%%）",
-                             sym, float(sl_price), _sl_dist, _max_sl, _new, _max_sl)
-                    sl_price = _new
+            # 2026-12-18（用户口径）：止损上限。抽成方法，开仓首挂与改单共用；
+            # 补读旧单的回退路径后面还要再夹一次，避免宽止损从后门进来。
+            sl_price = self._clamp_sl_loss_side(sl_price, direction, entry, sym)
 
             # ===== 2026-12-08 轻量路径：只移动止损（TP 不变）=====
             # 一次完整 amend 要 242 权重（查algo40+撤SL40+撤TP40+确认41+
@@ -1250,6 +1304,9 @@ class Executor:
                 if _ptp:
                     tp_price = float(_ptp)
                     log.info("%s 交易所查不到止盈单，按本地记录补挂 %.8g", sym, tp_price)
+
+            # 从交易所/本地补读出来的止损同样要过 7% 上限
+            sl_price = self._clamp_sl_loss_side(sl_price, direction, entry, sym)
 
             if tp_price and sl_price and self.strict_price_check:
                 if relaxed:
