@@ -123,9 +123,9 @@ class Config:
     # 2026-12-18：K线主动保本（不依赖频道喊话）。
     # 有仓时每隔 auto_be_check_sec 秒查一次现价，浮盈 >= auto_be_pct% 时
     # 把止损移到「成本+0.5%」（沿用用户定的保本口径），锁住利润避免反转被扫。
-    # 0 表示关闭。间隔 180 秒（3分钟）：权重极省（premiumIndex 权重1/次）。
+    # 0 表示关闭。间隔 60 秒（1分钟）：premiumIndex 权重1/次，满仓2bot仅4/分钟。
     auto_be_pct: float = 0.5
-    auto_be_check_sec: int = 180
+    auto_be_check_sec: int = 60
     # 启动时是否查一次现有持仓（1 次请求）。默认关闭：启动完全零请求，
     # 想看重启后还有哪些仓，改成 true
     print_positions_on_start: bool = False

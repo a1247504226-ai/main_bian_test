@@ -293,6 +293,7 @@ class RiskManager:
         leverage: int,
         open_positions: List[Dict],
         available: Optional[float] = None,
+        light: bool = False,
     ):
         """开仓前校验。全部通过才返回，否则抛 RiskRejected"""
         # 2026-12-03：开仓前必须重载磁盘状态。CLI 手动平仓记的一笔可能触发
@@ -331,10 +332,15 @@ class RiskManager:
             raise RiskRejected(
                 f"单笔保证金 {mpct*100:.1f}% 超过上限 {lim.max_margin_pct*100:.0f}%")
 
-        # 持仓数量
-        if len(open_positions) >= lim.max_open_positions:
+        # 持仓数量：轻仓不占 2 仓槽位（用户 2026-12-18 口径）
+        # 轻仓仍真实占用保证金，因此只从「槽位数」里排除，不改保证金/敞口校验。
+        _slot_positions = [p for p in open_positions if not p.get("_light")]
+        _slot_used = len(_slot_positions)
+        if _slot_used >= lim.max_open_positions:
+            _light_n = len(open_positions) - _slot_used
             raise RiskRejected(
-                f"持仓数 {len(open_positions)} 已达上限 {lim.max_open_positions}")
+                f"常规持仓数 {_slot_used} 已达上限 {lim.max_open_positions}"
+                + (f"（另有 {_light_n} 笔轻仓不占槽位）" if _light_n else ""))
 
         if any(p["symbol"] == symbol for p in open_positions):
             raise RiskRejected(f"{symbol} 已有持仓，不重复开仓")

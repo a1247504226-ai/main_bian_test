@@ -104,7 +104,7 @@ DEFAULT_CFG = {
         "sender": "", "password": "", "to": [],
         "server": "smtp.163.com", "port": 465, "use_ssl": True,
         "max_retries": 3,
-        "strategy_label": "BTC动量策略 · SMA50过滤 双腿合约 2× 全仓",
+        "strategy_label": "BTC动量策略 · SMA50过滤 双腿合约 2×杠杆全仓（仓位浮动）",
         # 邮件标题的短标签：标题刻意做短，避免 QQ 邮箱等客户端截断关键信息。
         # 想改标题前缀就改这里（如 "BTC策略"）；完整策略名仍由 strategy_label 显示在正文。
         "subject_tag": "BTC",
@@ -1394,10 +1394,11 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
   · <b>滚仓怎么执行</b>：每笔都按「当时账户权益 × 敞口 %(_expo_ref).2f×」下单，
   赚了下一笔自动变大、亏了自动缩小。收益高，但回撤与亏损期的缩水也同步放大，
   中途要能扛住 %(mdd_txt)s 回撤才拿得住。<br><br>
-  仓位规则：波动率目标 %(vt_pct).1f%%/日，敞口上限 %(expocap).2f×；%(regime_txt)s。<br>
+  仓位规则：名义 = 权益 × 敞口；敞口 = min(上限 %(expocap).2f×, 波动率目标 %(vt_pct).1f%% ÷ 当日波动率)，每天随波动率浮动（不是固定满仓）。<br>
+  %(regime_txt)s。<br>
   <b>止损规则</b>：%(stop_txt)s。<br>
   历史参考：%(first_month)s 至今（%(span_years).2f 年）胜率 %(win_rate).0f%%，盈亏比 %(pl_ratio).1f，最大回撤 %(mdd_txt)s，最长水下 %(uw_txt)s。<br>
-  双腿均按合约 %(lev)d× %(margin_cn)s（价格逆行 %(liqline).1f%% 即爆仓；空头历史最深逆行 %(adv_txt)s）。<br>
+  双腿均按合约 %(lev)d× %(margin_cn)s 杠杆——杠杆只决定保证金占用与爆仓线，不决定仓位大小（仓位 = 权益 × 敞口，见上）；价格逆行 %(liqline).1f%% 即爆仓；空头历史最深逆行 %(adv_txt)s。<br>
   <b>本邮件是回测规则的机械信号，不构成投资建议。</b>加密资产波动极大，请自行判断并控制风险。
 </div>
 
@@ -1452,12 +1453,14 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
         "liqline": 100.0 / float(cfg["binance"]["leverage"]),
         "regime_txt": regime_txt,
         "stop_txt": stop_txt,
-        "rule": (("多头合约 %d× %s · 空头合约 %d× %s · %s"
+        "rule": (("多头合约 %d× %s杠杆 · 空头合约 %d× %s杠杆 · 仓位=权益×敞口（波动率目标，上限 %.2f×）· %s"
                   % (int(float(cfg["binance"]["leverage"])), E.MARGIN_CN,
-                     int(float(cfg["binance"]["leverage"])), E.MARGIN_CN, regime_txt))
+                     int(float(cfg["binance"]["leverage"])), E.MARGIN_CN,
+                     float(cfg["strategy"]["exposure_cap"]), regime_txt))
                  if E.LONG_ON_FUT else
-                 ("多头走现货 · 空头走合约 %d× %s · %s"
-                  % (int(float(cfg["binance"]["leverage"])), E.MARGIN_CN, regime_txt))),
+                 ("多头走现货 · 空头走合约 %d× %s杠杆 · 仓位=权益×敞口（上限 %.2f×）· %s"
+                  % (int(float(cfg["binance"]["leverage"])), E.MARGIN_CN,
+                     float(cfg["strategy"]["exposure_cap"]), regime_txt))),
         "closed_n": pos["closed_n"],
         "win_rate": pos["win_rate"] * 100.0,
         "pl_ratio": pos["pl_ratio"],

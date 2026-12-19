@@ -48,6 +48,8 @@ class Signal:
     margin_pct: Optional[float] = None  # 保证金占权益（优先使用）
     position_pct: float = 0.10          # 名义占权益（margin_pct 为空时用）
     signal_id: str = ""
+    # 2026-12-18：轻仓单标记——10% 保证金，且不占 max_open_positions 的 2 个槽位
+    light: bool = False
     # 开仓信号自带的全部止盈目标（TP1/TP2/TP3），后续移动止损要用
     tp_all: List[float] = field(default_factory=list)
     # 兜底保护（双向）
@@ -615,6 +617,17 @@ class Executor:
             if self.dry_run:
                 positions = positions + self.dry.all()
 
+            # 2026-12-18：轻仓单用 10% 保证金，且不占 max_open_positions 的
+            # 2 个槽位。按 pending 里的 light 标记给现有持仓打标，
+            # 风控据此把轻仓排除在「持仓数」之外（保证金仍按真实占用算）。
+            positions = [dict(p_) for p_ in positions]
+            _light_syms = {
+                str(s).upper() for s, info in (self.pending.all() or {}).items()
+                if info.get("light")
+            }
+            for p_ in positions:
+                p_["_light"] = str(p_.get("symbol") or "").upper() in _light_syms
+
             self.risk.set_start_equity(equity)
 
             # 数量必须用「当前市价」算，不能用信号里的历史入场价：
@@ -749,6 +762,7 @@ class Executor:
                 leverage=sig.leverage,
                 open_positions=positions,
                 available=real_avail,
+                light=bool(sig.light),
             )
 
             # ---------- 3. 真实值方向 + 距离校验 ----------
@@ -820,6 +834,7 @@ class Executor:
                         "direction": direction, "entry": ref_price, "qty": qty,
                         "provisional_sl": prov_sl, "provisional_tp": prov_tp,
                         "leverage": sig.leverage, "dry_run": True,
+                        "light": bool(sig.light),
                     })
                 # 记录虚拟持仓，后续 dry-run 的风控才能看到它
                 self.dry.add({
@@ -1047,6 +1062,7 @@ class Executor:
                     "provisional_sl": prov_sl, "provisional_tp": prov_tp,
                     "leverage": sig.leverage,
                     "sl_order_id": sl_id, "tp_order_id": tp_id,
+                    "light": bool(sig.light),
                 })
                 self._alert(
                     f"🟡 开仓 {sym} {direction.upper()} {filled} @ {avg:.6g}\n"
@@ -1069,6 +1085,7 @@ class Executor:
                     "tp_all": list(sig.tp_all or ([prov_tp] if prov_tp else [])),
                     "leverage": sig.leverage,
                     "sl_order_id": sl_id, "tp_order_id": tp_id,
+                    "light": bool(sig.light),
                 })
                 self._alert(
                     f"✅ 开仓 {sym} {direction.upper()} {filled} @ {avg:.6g}\n"
@@ -1395,6 +1412,7 @@ class Executor:
                     "entry": entry, "qty": abs(p["amount"]),
                     "tp": tp_price, "sl": sl_price,
                     "tp_all": tp_all or ([tp_price] if tp_price else []),
+                    "light": bool((self.pending.get(sym) or {}).get("light")),
                 })
                 return OrderResult(True, sym, direction, abs(p["amount"]), p["mark"],
                                    dry_run=True)
@@ -1553,6 +1571,7 @@ class Executor:
                 "direction": direction,
                 "entry": entry,
                 "qty": abs(p["amount"]),
+                "light": bool((self.pending.get(sym) or {}).get("light")),
                 "tp": tp_price if tp_id else None,
                 "sl": sl_price,
                 # tp_all 是「目标价清单」，和 TP 单是否挂上无关：

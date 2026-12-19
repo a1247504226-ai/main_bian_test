@@ -36,7 +36,7 @@ log = logging.getLogger("trader")
 
 # 构建标识：启动横幅 + 日志都会打，用来确认「这台机器跑的是哪一版」
 # （2026-11-23 排查「推送TP1但没日志」时吃过亏：另一台机器跑的是旧副本，无从判断）
-BUILD = "2026-12-18.5"
+BUILD = "2026-12-18.7"
 
 
 def setup_logging(cfg: Config, verbose=False):
@@ -521,10 +521,10 @@ class Trader:
             self.stats["skip"] += 1
             return
 
-        # 2026-12-18（用户口径，tg2）：轻仓 / 补仓关键词的开仓信号一律不参与。
+        # 2026-12-18（用户口径，tg2）：补仓仍无条件跳过；轻仓不再跳过，
+        # 统一按 10% 保证金开仓，且不占 max_open_positions 的 2 个槽位。
         # 简繁统一：所有中文关键词匹配都用归一化文本（繁体→简体），
         # 配置只需写简体；旧版用 ev.raw 匹配简体词 → 频道写「輕倉」漏拦。
-        # skip_keywords 无条件检查，不再被 is_light 豁免。
         _norm = sp._clean(ev.raw or "")
         if self.cfg.skip_keywords:
             hit = [k for k in self.cfg.skip_keywords if k in _norm]
@@ -685,6 +685,7 @@ class Trader:
             tp_all=list(ev.tp_all or []),
             leverage=use_lev,
             margin_pct=use_margin,
+            light=bool(is_light),
             # 2026-12-08：秒级时间戳不够——同一秒内两条同价同向信号会生成
             # 相同 coid（seed 不含 entry），第二笔被币安 -4116 当重复拒掉 →
             # 漏开仓。加毫秒+随机后缀，保证同秒不同信号 ID 唯一。
@@ -1845,7 +1846,7 @@ class Trader:
 
                 # 2026-12-18：K线主动保本（每 N 秒一次，有仓才查现价）。
                 # 与频道喊话无关——频道不喊保本时也能锁住浮盈，避免反转被扫止损。
-                _be_sec = int(getattr(self.cfg, "auto_be_check_sec", 180) or 0)
+                _be_sec = int(getattr(self.cfg, "auto_be_check_sec", 60) or 0)
                 if (_be_sec > 0 and active
                         and now - last_auto_be >= _be_sec):
                     last_auto_be = now
