@@ -115,6 +115,7 @@ def build(cfg: Config, offline: bool = False, replay_state: bool = False):
     executor.max_sl_pct = float(getattr(cfg, "max_sl_pct", 7.0) or 0)
     # 2026-12-18：开仓滑点上限（当前价偏离信号价超过就拒单）
     executor.max_slip_pct = float(getattr(cfg, "max_slip_pct", 1.0) or 0)
+    executor.max_funding_rate_pct = float(getattr(cfg, "max_funding_rate_pct", 0.1) or 0)
     # 时间同步改成「懒同步」：第一次真正发签名请求时才校准，
     # 启动时不再主动连币安。没有信号时程序完全不碰交易所
     return client, risk, executor, notifier
@@ -969,12 +970,12 @@ class Trader:
         # 从当前档位逐级退到 TP1，每档都试 0.3% → 1% → 1.5%
         for cur in range(lv, 0, -1):
             t = tp_all[cur - 1]
-            for pct in (0.003, 0.01, 0.015):
+            for pct in (0.005, 0.01, 0.015):
                 add(f"TP{cur}{word}{int(pct*1000)/10:g}%",
                     t * (1 + pct) if short else t * (1 - pct))
         # 最后保本：空单成本下方0.3%，多单成本上方0.3%
         if entry and entry > 0:
-            add("成本", entry * (0.997 if short else 1.003))
+            add("成本", entry * (0.995 if short else 1.005))
         return out
 
     async def _handle_tp_hit(self, ev: sp.ParsedEvent):
@@ -1103,14 +1104,14 @@ class Trader:
 
         # 止损移到目标价「外侧」0.3%：空单在上方，多单在下方
         if direction == "short":
-            new_sl = target * 1.003
+            new_sl = target * 1.005
             if cur_sl and new_sl >= cur_sl:
                 log.info("%s TP%d 到达，新止损 %.8g 不优于当前 %.8g，保持不动",
                          sym, level, new_sl, cur_sl)
                 self.stats["skip"] += 1
                 return
         else:
-            new_sl = target * 0.997
+            new_sl = target * 0.995
             if cur_sl and new_sl <= cur_sl:
                 log.info("%s TP%d 到达，新止损 %.8g 不优于当前 %.8g，保持不动",
                          sym, level, new_sl, cur_sl)
@@ -1355,8 +1356,11 @@ class Trader:
                     return
         # 2026-12-03：用户明确规则「0.3% 挂不上就 1%，再 1.5%」——
         # 必须【当场逐档重试】，不是只挑第一档失败后等下轮（下轮还是同一价）。
+        # 2026-12-21（用户口径）：给盈利侧呼吸空间——最小 1.5%，不再 0.3% 洗仓。
+        # 浮盈早期贴现价太近会把正常回调当成止损，STRK 就是这样丢掉 TP2/TP3 大行情。
+        _min_trail = float(getattr(self.cfg, "profit_trail_min_pct", 0.3) or 0.3) / 100
         cands = []
-        for pct in (0.003, 0.01, 0.015):
+        for pct in (_min_trail, max(_min_trail * 2, 0.01), max(_min_trail * 3, 0.015)):
             price = px * (1 + pct) if direction == "short" else px * (1 - pct)
             label = f"现价{'上' if direction == 'short' else '下'}{int(pct*1000)/10:g}%"
             better = (price < cur_sl) if direction == "short" else (price > cur_sl)

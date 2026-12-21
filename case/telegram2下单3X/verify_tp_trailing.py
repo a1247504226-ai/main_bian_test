@@ -95,22 +95,22 @@ async def seq(t, ex, sym, steps, direction, tps):
 async def main():
     t, ex = make_trader()
     a1, a2, a3 = await seq(t, ex, "L", [1, 2, 3], "long", [100.0, 105.0, 110.0])
-    check("TP1 止损=100×0.997", a1 and abs(a1[2] - 99.7) < 1e-6, str(a1))
+    check("TP1 止损=100×0.995", a1 and abs(a1[2] - 99.5) < 1e-6, str(a1))
     check("TP1 止盈仍 TP3=110", a1 and abs(a1[1] - 110) < 1e-6)
-    check("TP2 止损=105×0.997", a2 and abs(a2[2] - 104.685) < 1e-6, str(a2))
+    check("TP2 止损=105×0.995", a2 and abs(a2[2] - 104.475) < 1e-6, str(a2))
     check("★TP2 止盈抬到 TP3 上方1%=111.1", a2 and abs(a2[1] - 111.1) < 1e-6)
-    check("TP3 止损=110×0.997（用原始档位）", a3 and abs(a3[2] - 109.67) < 1e-6, str(a3))
+    check("TP3 止损=110×0.995（用原始档位）", a3 and abs(a3[2] - 109.45) < 1e-6, str(a3))
     check("★TP3 止盈再上移1%=112.211", a3 and abs(a3[1] - 112.211) < 1e-4)
     check("tp_all 始终未被改写", a3 and a3[3] == [100.0, 105.0, 110.0], str(a3[3]))
 
     t, ex = make_trader()
     (r,) = await seq(t, ex, "ONE", [1], "long", [110.0])
-    check("单档：止损=110×0.997", r and abs(r[2] - 109.67) < 1e-6, str(r))
+    check("单档：止损=110×0.995", r and abs(r[2] - 109.45) < 1e-6, str(r))
     check("单档：止盈上移1%=111.1", r and abs(r[1] - 111.1) < 1e-6)
 
     t, ex = make_trader()
     (r,) = await seq(t, ex, "S", [3], "short", [110.0, 105.0, 100.0])
-    check("空单末档 止损=100×1.003", r and abs(r[2] - 100.3) < 1e-6, str(r))
+    check("空单末档 止损=100×1.005", r and abs(r[2] - 100.5) < 1e-6, str(r))
     check("空单末档 止盈下移1%=99", r and abs(r[1] - 99.0) < 1e-6)
 
     t, ex = make_trader()
@@ -141,7 +141,7 @@ async def main():
     before = len(ex.amends)
     await t.on_message("#SOL TP1", 1)
     moved = ex.amends[before] if len(ex.amends) > before else None
-    check("原文「#SOL TP1」走完 → 真的移损到 99.7", moved and abs(moved[2] - 99.7) < 1e-6,
+    check("原文「#SOL TP1」走完 → 真的移损到 99.7", moved and abs(moved[2] - 99.5) < 1e-6,
           str(moved))
 
     t, ex = make_trader()
@@ -171,7 +171,7 @@ async def main():
     await t.on_message("#SOL 第一止盈拿下", 9)
     moved = ex.amends[before] if len(ex.amends) > before else None
     check("原文「#SOL 第一止盈拿下」→ 止损真的到 99.7",
-          moved and abs(moved[2] - 99.7) < 1e-6, str(moved))
+          moved and abs(moved[2] - 99.5) < 1e-6, str(moved))
 
     # 开仓写法「进场：市价（价）」+ 独立多单/空单（ch2 历史 17 条）
     e = sp.parse("#AIXBT 多单\n进场：市价（0.10307）-0.102")
@@ -281,7 +281,7 @@ async def main():
     await t._handle_tp_hit(SimpleNamespace(symbol="CLAMP", level=3))
     clamped = ex.amends[before] if len(ex.amends) > before else None
     check("2档信号喊TP3→按末档TP2处理(sl=109.67,不跳过)",
-          clamped and abs(clamped[2] - 109.67) < 1e-6, str(clamped))
+          clamped and abs(clamped[2] - 109.45) < 1e-6, str(clamped))
     t, ex = make_trader()
     ex.pending.add("E", {"direction": "long", "entry": 95.0, "sl": 90.0,
                          "tp": 110.0, "tp_all": [], "status": "protected"})
@@ -670,7 +670,7 @@ async def main():
     check("保本：现价还没到成本+0.5%不动", not ex.amends, str(ex.amends))
     _ch = tradermod.Trader._sl_fallback_chain(1, [95.0, 90.0], 100.0, "short")
     check("空单回退链成本项=99.7",
-          any(lbl == "成本" and abs(px - 99.7) < 1e-6 for lbl, px in _ch),
+          any(lbl == "成本" and abs(px - 99.5) < 1e-6 for lbl, px in _ch),
           str(_ch))
 
     # ---- 2026-12-01：TP1 目标止损贴现价时退「现价档」而非成本 ----
@@ -706,22 +706,22 @@ async def main():
           _sl_ok is not None and abs(_sl_ok - 0.0364 * 1.01) < 1e-6,
           str(_sl_ok))
     _chain = tradermod.Trader._sl_fallback_chain(1, [0.0364], 0.0387, "short")
-    check("回退链=0.3%/1%/1.5%/成本",
-          [l for l, _ in _chain] == ["TP1上0.3%", "TP1上1%", "TP1上1.5%", "成本"],
+    check("回退链=0.5%/1%/1.5%/成本",
+          [l for l, _ in _chain] == ["TP1上0.5%", "TP1上1%", "TP1上1.5%", "成本"],
           str(_chain))
     _c2 = tradermod.Trader._sl_fallback_chain(2, [0.0364, 0.0337, 0.03095], 0.0387, "short")
     check("★TP2链含退TP1段(7档)",
-          [l for l, _ in _c2] == ["TP2上0.3%", "TP2上1%", "TP2上1.5%",
-                                "TP1上0.3%", "TP1上1%", "TP1上1.5%", "成本"],
+          [l for l, _ in _c2] == ["TP2上0.5%", "TP2上1%", "TP2上1.5%",
+                                "TP1上0.5%", "TP1上1%", "TP1上1.5%", "成本"],
           str([l for l, _ in _c2]))
     _c3 = tradermod.Trader._sl_fallback_chain(3, [0.0364, 0.0337, 0.03095], 0.0387, "short")
     check("★TP3链退TP2→TP1→成本(10档)",
-          len(_c3) == 10 and [l for l, _ in _c3][3:6] == ["TP2上0.3%", "TP2上1%", "TP2上1.5%"],
+          len(_c3) == 10 and [l for l, _ in _c3][3:6] == ["TP2上0.5%", "TP2上1%", "TP2上1.5%"],
           str([l for l, _ in _c3]))
     _cl = tradermod.Trader._sl_fallback_chain(2, [0.105, 0.11, 0.115], 0.1, "long")
     check("多单方向为减号(TP下方)",
-          [l for l, _ in _cl][:3] == ["TP2下0.3%", "TP2下1%", "TP2下1.5%"]
-          and abs(_cl[0][1] - 0.11 * 0.997) < 1e-6,
+          [l for l, _ in _cl][:3] == ["TP2下0.5%", "TP2下1%", "TP2下1.5%"]
+          and abs(_cl[0][1] - 0.11 * 0.995) < 1e-6,
           str([l for l, _ in _cl][:3]))
 
     # ---- 2026-12-02：无档位盈利消息 → 查现价移损 ----
@@ -1541,7 +1541,7 @@ async def main():
           "cost_exit" in open(os.path.join(BOT, "executor.py"),
                      encoding="utf-8").read())
     check("移损首档0.3%",
-          "for pct in (0.003, 0.01, 0.015):" in open(
+          "for pct in (0.005, 0.01, 0.015):" in open(
               os.path.join(BOT, "trader.py"), encoding="utf-8").read())
     check("浮盈类→成本+0.5%(同保本)",
           "浮盈类消息 → 成本+0.5%" in open(

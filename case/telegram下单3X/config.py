@@ -52,6 +52,7 @@ class Config:
     # 2026-12-18：开仓滑点上限（%）。当前价偏离信号入场价超过此值就拒绝下单，
     # 避免信号延迟导致在高点追单（BLESS 滑点3.91%→成交即亏）。0 关闭。
     max_slip_pct: float = 1.0
+    max_funding_rate_pct: float = 0.1
     # 2026-12-18：止损上限（%）。亏损侧止损距成交价超过此值时，
     # 自动收窄到此值（如频道给 -10.79% → 收窄到 -7%），避免单笔巨亏。
     # 0 表示关闭。只影响亏损侧，盈利侧保本/阶梯移损不受影响。
@@ -68,7 +69,7 @@ class Config:
     max_open_positions: int = 2
     max_symbol_exposure_pct: float = 1.50
     daily_loss_limit_pct: float = 0.20
-    max_consecutive_losses: int = 3
+    max_consecutive_losses: int = 2
     min_order_notional: float = 5.0
     allowed_symbols: Optional[List[str]] = None
     # 信号文本含这些词就跳过不开仓（这些票需要人工补仓判断，自动化跟不了）
@@ -125,6 +126,7 @@ class Config:
     # 把止损移到「成本+0.5%」（沿用用户定的保本口径），锁住利润避免反转被扫。
     # 0 表示关闭。间隔 60 秒（1分钟）：premiumIndex 权重1/次，满仓2bot仅4/分钟。
     auto_be_pct: float = 0.5
+    profit_trail_min_pct: float = 0.3
     auto_be_check_sec: int = 60
     # 启动时是否查一次现有持仓（1 次请求）。默认关闭：启动完全零请求，
     # 想看重启后还有哪些仓，改成 true
@@ -254,6 +256,7 @@ def load_config(path: str = "config.yaml") -> Config:
         ("MARGIN_PCT", "margin_pct", float),
         ("MAX_SL_PCT", "max_sl_pct", float),
         ("MAX_SLIP_PCT", "max_slip_pct", float),
+    ("MAX_FUNDING_RATE_PCT", "max_funding_rate_pct", float),
         ("TG_API_ID", "tg_api_id", int),
         ("SMTP_PORT", "smtp_port", int),
         ("SMTP_MAX_RETRIES", "smtp_max_retries", int),
@@ -264,6 +267,7 @@ def load_config(path: str = "config.yaml") -> Config:
         ("ALLOW_REVERSE", "allow_reverse", _bool),
         ("POS_CHECK_INTERVAL", "pos_check_interval", int),
         ("AUTO_BE_PCT", "auto_be_pct", float),
+    ("PROFIT_TRAIL_MIN_PCT", "profit_trail_min_pct", float),
         ("AUTO_BE_CHECK_SEC", "auto_be_check_sec", int),
         ("PRINT_POSITIONS_ON_START", "print_positions_on_start", _bool),
     ]:

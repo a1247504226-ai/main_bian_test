@@ -6,10 +6,10 @@
 #   python trader.py            # 走这里的设置（默认测试网）
 #   python trader.py --testnet  # 强制测试网
 #   python trader.py --mainnet  # 切主网（需要 .env.bot 里的 BINANCE_MAINNET_API_KEY）
-testnet: false
+testnet: true
 
 # dry_run=true 只打印不真下单。确认无误后再改 false 或命令行加 --live
-dry_run: false
+dry_run: true
 
 # ============ 下单 ============
 # 杠杆。3x = 保证金 50% 可撬动 150% 名义
@@ -30,6 +30,10 @@ max_sl_pct: 7.0
 # BLESS 那笔信号0.011305→成交0.0117465，滑点3.91%，开仓即亏。
 # 0 关闭。只对带入场价的信号生效；市价单（无信号价）不受影响。
 max_slip_pct: 1.0
+
+# 资金费率过滤：|lastFundingRate| 超过此值（%/8h）拒不开仓。
+# 0.1%/8h ≈ 年化 11%；0 表示关闭。防多空拥挤被资金费蚕食/挤兑。
+max_funding_rate_pct: 0.1
 
 # 开仓时立即挂的兜底止盈止损（等真实值到了再 amend 替换）
 # 止盈 7%、止损 5%：止损收紧一点，减少单笔亏损
@@ -61,9 +65,8 @@ max_symbol_exposure_pct: 1.47
 # 不能设小于 7.5%，否则第一笔止损就熔断，当天再也开不了仓
 daily_loss_limit_pct: 0.20
 
-# 连亏 3 笔熔断，需人工解除
-max_consecutive_losses: 3
-
+# 连亏 2 笔熔断，需人工解除
+max_consecutive_losses: 2
 # 币安合约最小名义 5 USDT
 min_order_notional: 5.0
 
@@ -137,6 +140,11 @@ pos_check_interval: 10800       # 3 小时（启动/开仓各对一次，之后�
 # 权重：premiumIndex 每次 1（不是K线接口）；2仓2bot满打满算 4/分钟，
 # 相对线上读到的 2400/分钟上限可忽略。设 0 关闭。
 auto_be_pct: 0.5
+
+# 盈利移损最小呼吸空间（%）：浮盈未到 TP 档位时，止损至少贴现价这么远，
+# 避免刚盈利就被 0.3% 的正常回调洗出（STRK 案例：本该吃 TP2/TP3 却只赚 0.48U）。
+# 默认 1.5%；原来 0.3% 太紧。真正到 TP 档位后仍走 TP 阶梯移损，不受此项影响。
+profit_trail_min_pct: 1.5
 auto_be_check_sec: 60
 # 启动时打印一次现有持仓（会发 1 次请求）。默认 false = 启动完全不碰币安
 # 想重启后确认还有哪些仓没平，改成 true
