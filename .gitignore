@@ -1,10 +1,31 @@
 # 运行产物 / 缓存（不入库）
 *.log
 *.session
+*.session-journal
 __pycache__/
 .pytest_cache/
 .venv/
-telegram_history*_10000.txt
+telegram_history*.txt
 
-# 本地安装包（不入库，注意：*.zip 不忽略，需要入库）
+# 敏感 / 运行态文件（绝不入库；模板 .env.bot.example / config.example.yaml 保留）
+.env.bot
+.env.bot.local
+config.yaml
+state/
+state_replay/
+logs/
+*.lock
+.binance_weight_book.json
+.binance_weight_book.json.d/
+recent_trades.json
+state.json
+signal_state.json
+signal_state.json.bak
+monitor_state.json
+monitor_log.txt
+
+# 旧交付包可能含密钥和会话，一律不入库
+*.zip
+
+# 本地安装包（不入库）
 case/python-3.9.7-amd64 (1).exe
