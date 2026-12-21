@@ -920,7 +920,22 @@ class Executor:
             # 2026-12-01：avgPrice 拿不到时回退当前 mark，不能用 ref_price——
             # ref_price 优先是「信号给的入场价」，可能是几小时前的旧价，
             # 拿它当成交价会让保本/止损按错误成本算。mark 至少贴近真实成交。
-            avg = _num(order.get("avgPrice")) or mark
+            avg = _num(order.get("avgPrice"))
+            if avg <= 0:
+                # 2026-12-21 修复：币安偶发 RESULT 回执缺 avgPrice（BLESS 那笔就是这样）。
+                # 旧代码直接回退 mark → 二次滑点校验算的还是「mark vs 信号价」，
+                # 等于把第一次校验重复一遍，真实成交滑点完全没被拦住。
+                # 现在主动按 coid 查订单真实均价（权重1），查不到才回退 mark 并告警。
+                try:
+                    _od = self.c.get_order(sym, coid_open) or {}
+                    avg = _num(_od.get("avgPrice")) or _num(_od.get("price"))
+                except Exception as _oe:
+                    log.warning("%s 查订单均价失败(%s)，无法精确校验成交滑点", sym, _oe)
+                    avg = 0.0
+            if avg <= 0:
+                log.warning("%s 订单回执/查询均无成交均价，回退标记价 %.6g 记账"
+                            "（二次滑点校验退化为重复首检）", sym, mark)
+                avg = mark
 
             if filled <= 0:
                 log.error("%s 市价单未成交 executedQty=%r，不挂保护单",
