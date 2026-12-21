@@ -1004,6 +1004,96 @@ def _code_version():
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(max(ts)))
 
 
+def real_account_card(cfg, bnc, price):
+    """
+    生成「真实账户」卡片：直接读币安子账户的权益/持仓/挂单 + 本地成交日志。
+    用户要的是「对应账户真实余额和记录」，不是 base_capital_usdt 那套虚拟推演。
+    ⚠ 任何读取失败都必须优雅降级（卡片写「读取失败」），绝不能让邮件发不出来 ——
+      每日邮件是主功能，真实账户展示只是附加信息。
+    """
+    def _box(title, body, color="#1c2833"):
+        return ('<div style="background:#f7fbff;border:1px solid #d6e4f0;border-radius:12px;'
+                'padding:14px 16px;margin-top:12px">'
+                '<div style="font-size:14px;font-weight:700;color:%s;margin-bottom:9px">%s</div>'
+                '%s</div>' % (color, title, body))
+
+    if bnc is None or not getattr(bnc, "has_keys", lambda: False)():
+        return _box("真实账户（币安子账户）",
+                    '<div style="color:%s;font-size:12.5px">未配置 API Key，无法读取真实账户。</div>'
+                    % C_MUTED)
+
+    import btc_trade as T
+    # ---- 账户快照（权益 / 持仓 / 挂单）----
+    try:
+        snap = T.snapshot(bnc, price)
+        eq = snap["equity"]
+        amt = snap["fut_amt"]
+        entry = snap.get("fut_entry") or 0.0
+        upnl = snap.get("fut_upnl") or 0.0
+        avail = snap.get("available") or 0.0
+        if abs(amt) < 1e-9:
+            pos_txt = "空仓"
+            pos_color = C_MUTED
+        else:
+            side = "做多" if amt > 0 else "做空"
+            pos_txt = "%s %.4f BTC（成本 %.2f，浮盈 %+.2f U）" % (
+                side, abs(amt), entry, upnl)
+            pos_color = C_UP if upnl >= 0 else C_DOWN
+        try:
+            oo = bnc.fut_open_orders()
+            n_oo = len(oo) if oo else 0
+        except Exception:
+            n_oo = None
+        oo_txt = ("%d 笔" % n_oo) if n_oo is not None else "读取失败"
+        acct_rows = (
+            '<table role="presentation" style="width:100%%;border-collapse:collapse;font-size:13px">'
+            '<tr><td style="padding:5px 2px;color:%s">账户权益</td>'
+            '<td style="padding:5px 2px;text-align:right;font-weight:700;color:#1c2833">%.2f USDT</td></tr>'
+            '<tr><td style="padding:5px 2px;color:%s">合约持仓</td>'
+            '<td style="padding:5px 2px;text-align:right;font-weight:700;color:%s">%s</td></tr>'
+            '<tr><td style="padding:5px 2px;color:%s">可用保证金</td>'
+            '<td style="padding:5px 2px;text-align:right;color:#3d566e">%.2f USDT</td></tr>'
+            '<tr><td style="padding:5px 2px;color:%s">挂单（止损等）</td>'
+            '<td style="padding:5px 2px;text-align:right;color:#3d566e">%s</td></tr>'
+            '</table>'
+            % (C_MUTED, eq, C_MUTED, pos_color, pos_txt, C_MUTED, avail, C_MUTED, oo_txt))
+    except Exception as e:
+        acct_rows = ('<div style="color:%s;font-size:12.5px">账户读取失败：%s</div>'
+                     % (C_MUTED, str(e)[:160]))
+
+    # ---- 真实成交记录（trade_log.csv 最近 5 笔）----
+    try:
+        import csv
+        log_path = getattr(T, "TRADE_LOG", "")
+        rows = []
+        if log_path and os.path.exists(log_path) and os.path.getsize(log_path) > 0:
+            with open(log_path, "r", encoding="utf-8-sig", newline="") as f:
+                all_rows = list(csv.reader(f))
+            rows = all_rows[1:] if all_rows else []   # 去表头
+        if rows:
+            tails = rows[-5:]
+            tr = "".join(
+                '<tr><td style="padding:4px 3px;font-size:12px;color:#3d566e">%s</td>'
+                '<td style="padding:4px 3px;font-size:12px;color:#3d566e">%s</td>'
+                '<td style="padding:4px 3px;font-size:12px;color:#3d566e;text-align:right">%s</td></tr>'
+                % ((r[0] if len(r) > 0 else ""),
+                   (r[3] if len(r) > 3 else ""),
+                   (r[10] if len(r) > 10 else ""))
+                for r in tails)
+            trade_rows = ('<table role="presentation" style="width:100%%;border-collapse:collapse">'
+                          '%s</table>' % tr)
+        else:
+            trade_rows = ('<div style="color:%s;font-size:12.5px">暂无成交记录（策略尚未下过单）</div>'
+                          % C_MUTED)
+    except Exception as e:
+        trade_rows = ('<div style="color:%s;font-size:12.5px">成交记录读取失败：%s</div>'
+                      % (C_MUTED, str(e)[:120]))
+
+    body = acct_rows + ('<div style="font-size:12.5px;font-weight:700;color:#1c2833;'
+                        'margin:11px 0 5px">真实成交记录（最近 5 笔）</div>' + trade_rows)
+    return _box("真实账户（币安子账户 · API 实时）", body)
+
+
 def build_mail_html(res):
     cfg = res["cfg"]
     sym = cfg["strategy"]["symbol"]
@@ -1374,13 +1464,17 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
   </div>
 </div>
 
+%(real_card)s
+
 %(detail)s
 %(recent)s
 %(orders)s
 %(warn)s
 
 <div style="color:#8a9aab;font-size:11.5px;margin-top:20px;line-height:1.75">
-  <b>关于「账户现值」：</b><br>
+  <b>关于「账户现值」（以下是回测推演，非真实账户）：</b><br>
+  本节的数字（本金、现值、倍数、回测终值）都是<b>策略回测推演</b>，只用来说明「假设一直跟着做」的理论表现，
+  <b>不是你币安账户里的真实资金</b>；你的真实余额和真实成交记录见上方「真实账户」卡片。<br>
   · <b>本邮件采用「从现在起算 + 滚仓」</b>：本金就是 <b>%(base).0f USDT</b>，
   %(_eq_formula)s，当前 <b>%(now).2f USDT（%(now_mult).2f 倍）</b>。
   参与之前的历史回测盈亏<b>不计入</b>这个数字 —— 那是回测数据，不是你的实盘。<br>
@@ -1467,8 +1561,9 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
         "mdd_txt": "%.1f%%" % (pos["mdd"] * 100),
         "uw_txt": "%d 天" % pos["uw"],
         "adv_txt": "%.1f%%" % (pos["adverse"] * 100),
-        "row": pos_row(pos, (("当前信号（空仓中）" if pos["dir"] == 0 else "当前信号（未参与）")
+        "row": pos_row(pos, (("当前信号（空仓中·回测推演）" if pos["dir"] == 0 else "当前信号（未参与·回测推演）")
                              if pending else "当前策略")),
+        "real_card": real_account_card(cfg, res.get("bnc"), res.get("ref_price") or cfg["strategy"].get("_price", 0.0)),
         "detail": detail_card(pos, "混合载体 · 双均线 %d/%d" % (_fast, _slow), extra),
         "orders": orders_html, "warn": warn,
         "recent": recent,
@@ -2094,7 +2189,17 @@ def main():
         block_live = stale or price_anomaly
     # ⚠ enabled 必须严格解析：bool("false")==True 会让「想关闭」变成「真下单」
     _enabled_ok = strict_bool(cfg["binance"].get("enabled"), "binance.enabled", default=False)
-    live_enabled = _enabled_ok and bool(live) and not block_live and bnc is not None
+    # ⚠ 「尚未参与」时绝不自动下单 —— participate_from_next_trade=true 的语义是：
+    #   当前这段历史行情不算你的（你没真持仓），要等【信号翻转】后按本金进场。
+    #   以前这里漏了 pending 检查 → 邮件说「本轮不参与」，cron 却照常开仓，前后矛盾：
+    #   用户看着邮件以为没下单，账户里却多了仓位。现在下单闸必须同时满足 not pending。
+    #   翻转判定在 [4/6] 那段（pos["dir"] != old → pending 置 False），到这儿已是最新值。
+    #   手动 --live（用户主动双击一键下单）不受此限 —— 只拦 cron 的 auto_live 自动路径。
+    live_enabled = (_enabled_ok and bool(live) and not block_live and bnc is not None
+                    and not pending)
+    if _enabled_ok and live and pending:
+        log("[6/6] 尚未参与：当前这段历史行情不算你的，等信号翻转后按本金进场 → "
+            "本轮不下单（只发计划）。")
     if _enabled_ok and live and block_live:
         log("[6/6] %s，已跳过真实下单（只给计划）"
             % ("数据滞后 %.1f 天" % lag_days if stale else "价格疑似错位"))
@@ -2119,6 +2224,8 @@ def main():
         "close": bars[-1]["close"], "position": pos, "changes": changes,
         "short_risk": sr, "orders": orders, "notes": notes,
         "warnings": warnings, "live_enabled": live_enabled,
+        # 真实账户卡片要用：bnc 读余额/持仓/挂单，ref_price 算现货市值（双腿合约下不参与）
+        "bnc": bnc, "ref_price": ref_price,
     }
 
     # ---- 邮件 ----
