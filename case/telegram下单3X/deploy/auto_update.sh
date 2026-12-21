@@ -20,7 +20,7 @@ set -uo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_USER="${SUDO_USER:-$(stat -c '%U' "$APP_DIR")}"
-BRANCH="${AUTO_UPDATE_BRANCH:-master}"
+BRANCH="${AUTO_UPDATE_BRANCH:-bot_ch1}"
 LOG_DIR="$APP_DIR/logs"
 LOG="$LOG_DIR/autoupdate.log"
 LOCK="/tmp/autoupdate_$(basename "$APP_DIR").lock"
