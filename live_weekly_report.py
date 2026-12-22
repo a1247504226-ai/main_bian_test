@@ -90,27 +90,119 @@ def current_week(today):
 
 
 # ---------------------------------------------------------------- 币安
+# 共享权重账本：与 bot_ch1 / bot_ch2 的 binance_futures.SharedWeightBook 完全同协议。
+# 两 bot 同机同出口 IP，币安 REQUEST_WEIGHT 按 IP 每分钟 2400 共享；
+# 周报脚本也走同一出口，必须一起读账本、一起记账，否则会与两 bot 抢权重。
+WEIGHT_LIMIT_1M = 2400
+WEIGHT_SOFT_LIMIT = 1800          # 留 600 余量给突发，绝不硬撞 429/418
+_ENDPOINT_WEIGHT = {
+    "/fapi/v1/time": 1,
+    "/fapi/v2/balance": 5,
+    "/fapi/v2/positionRisk": 5,
+    "/fapi/v1/income": 5,
+}
+
+
+class SharedWeightBook:
+    """跨进程共享权重账本：<path>.d/<pid>.jsonl，每行 [时间戳, 权重]。"""
+
+    def __init__(self, path=None):
+        self.path = (path or os.environ.get("BINANCE_WEIGHT_BOOK", "").strip()
+                     or "/home/botuser/.binance_weight_book.json")
+        self.d = self.path + ".d"
+        self.me = os.path.join(self.d, f"{os.getpid()}.jsonl")
+        try:
+            os.makedirs(self.d, exist_ok=True)
+        except Exception:
+            pass
+
+    def read(self, now, window=60):
+        total = 0
+        try:
+            for fn in os.listdir(self.d):
+                if not fn.endswith(".jsonl"):
+                    continue
+                p = os.path.join(self.d, fn)
+                try:
+                    if now - os.path.getmtime(p) > 300:
+                        continue
+                    with open(p, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                t, w = json.loads(line)
+                                if now - t <= window:
+                                    total += w
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return total
+
+    def append(self, now, weight):
+        try:
+            with open(self.me, "a", encoding="utf-8") as f:
+                f.write(json.dumps([now, weight]) + "\n")
+        except Exception:
+            pass
+
+    def gate(self, weight, timeout=180):
+        """发请求前等共享权重回落到软上限以下；超时则报错跳过，绝不硬撞限流。"""
+        deadline = time.time() + timeout
+        waited = 0
+        while True:
+            now = time.time()
+            used = self.read(now)
+            if used + weight <= WEIGHT_SOFT_LIMIT:
+                return
+            if now >= deadline:
+                raise RuntimeError(
+                    f"共享权重持续超软上限（{used}/{WEIGHT_SOFT_LIMIT}，已等 {waited}s），"
+                    "本账户周报跳过，避免撞 IP 限流")
+            time.sleep(2)
+            waited += 2
+
+
 class Binance:
     def __init__(self, key, secret, opener):
         self.key, self.secret, self.opener = key, secret, opener
         self.offset = 0
+        self.wb = SharedWeightBook()
+        self._srv_weight = 0
         try:
-            with opener.open(Request(MAINNET + "/fapi/v1/time"), timeout=10) as r:
-                srv = json.load(r)["serverTime"]
+            srv = self.get("/fapi/v1/time", signed=False)["serverTime"]
             self.offset = srv - int(time.time() * 1000)
         except Exception:
             pass
 
-    def get(self, path, params=None):
+    def get(self, path, params=None, signed=True):
+        w = _ENDPOINT_WEIGHT.get(path, 5)   # 未知端点保守按 5 计
+        self.wb.gate(w)
         p = dict(params or {})
-        p["timestamp"] = int(time.time() * 1000) + self.offset
-        p["recvWindow"] = 10000
+        if signed:
+            p["timestamp"] = int(time.time() * 1000) + self.offset
+            p["recvWindow"] = 10000
         q = urlencode(p)
-        sig = hmac.new(self.secret.encode(), q.encode(), hashlib.sha256).hexdigest()
-        req = Request(MAINNET + path + "?" + q + "&signature=" + sig,
-                      headers={"X-MBX-APIKEY": self.key})
+        url = MAINNET + path + ("?" + q if q else "")
+        headers = {"X-MBX-APIKEY": self.key} if signed else {}
+        if signed:
+            sig = hmac.new(self.secret.encode(), q.encode(), hashlib.sha256).hexdigest()
+            url += "&signature=" + sig
+        req = Request(url, headers=headers)
         with self.opener.open(req, timeout=20) as r:
-            return json.load(r)
+            try:
+                self._srv_weight = int(r.headers.get("X-MBX-USED-WEIGHT-1M", "0") or 0)
+            except Exception:
+                self._srv_weight = 0
+            data = json.load(r)
+        self.wb.append(time.time(), w)
+        if self._srv_weight >= WEIGHT_LIMIT_1M * 0.8:
+            time.sleep(2)   # 服务端权重已高，额外退避，给两 bot 让路
+        return data
 
     def balance(self):
         rows = self.get("/fapi/v2/balance")
