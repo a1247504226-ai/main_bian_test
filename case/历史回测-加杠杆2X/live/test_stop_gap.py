@@ -42,8 +42,8 @@ def price_provider(symbol):
 
 cfg = L.load_cfg()
 cfg = dict(cfg, email={"enabled": False}, leverage=2.0,
-           stop_atr=8.0, fee=0.0005, slip=0.0003, cooldown_bars=24,
-           initial_equity=1000.0)
+           stop_atr=8.0, fee=0.0005, slip=0.0003,
+           initial_equity=1000.0)   # cooldown_bars 沿用 config.json
 
 state = {"mode": "long", "entry_price": 100.0, "entry_time": 0,
          "stop_price": 95.0, "cooldown_until": 0, "equity": 1000.0,

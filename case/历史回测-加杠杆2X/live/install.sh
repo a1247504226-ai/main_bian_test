@@ -66,7 +66,9 @@ chmod +x run_with_retry.sh stop.sh status.sh 2>/dev/null || true
 echo "[5/6] 脚本执行权限已设置"
 
 # ---------------------------------------------------------------- 6. cron
-CRON_LINE="2 * * * * cd $(pwd) && PATH=/usr/local/bin:/usr/bin:/bin ./run_with_retry.sh >> cron.log 2>&1 ${TASK_TAG}"
+# 注意：路径必须加引号，否则 /opt/my btc 这类含空格的目录会让 cron 命令崩掉
+LIVE_DIR="$(pwd)"
+CRON_LINE="2 * * * * cd \"${LIVE_DIR}\" && PATH=/usr/local/bin:/usr/bin:/bin ./run_with_retry.sh >> cron.log 2>&1 ${TASK_TAG}"
 if ( crontab -l 2>/dev/null | grep -v "${TASK_TAG}" ; echo "${CRON_LINE}" ) | crontab - 2>/dev/null; then
     echo "[6/6] cron 已注册（每小时 :02）"
     crontab -l 2>/dev/null | grep "${TASK_TAG}"

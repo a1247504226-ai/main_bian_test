@@ -8,7 +8,7 @@ BTC 趋势策略实盘监测器（选项 B）
   其余                                -> 空仓
 风控（回测验证）：
   止损 = 8 × ATR(14)（1小时）
-  被止损后冷却 24 根 1小时才允许再进场
+  被止损后冷却 60 根 1小时才允许再进场（由 config.json 的 cooldown_bars 控制）
   不设固定止盈（回测证明固定止盈在 2x 杠杆下必然归零）
   趋势失效（EMA 状态反转）-> 平仓
 
@@ -613,7 +613,7 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
     cost = 2.0 * (float(cfg.get("fee", 0.0005)) + float(cfg.get("slip", 0.0003)))
     slip = float(cfg.get("slip", 0.0003))
     sl_mult = float(cfg.get("stop_atr", 8.0))
-    cd_bars = int(cfg.get("cooldown_bars", 24))
+    cd_bars = int(cfg.get("cooldown_bars", 60))   # 与 config.json / 优化口径一致
     cd_ms = cd_bars * MS[snap["st_iv"]]
     mode = s.get("mode", "flat")
     eq = equity_of(cfg, s)
@@ -756,14 +756,7 @@ def main():
             raise SystemExit(2)
         raise SystemExit(0 if snap is not None else 2)
 
-    if not args.loop:
-        while True:
-            try:
-                step(cfg)
-            except Exception as ex:                 # noqa: BLE001
-                log(f"本轮执行出错: {ex}")
-            time.sleep(max(30, args.interval))
-    else:
+    if args.loop:
         log("进入常驻监测循环")
         while True:
             try:
@@ -771,6 +764,12 @@ def main():
             except Exception as ex:                 # noqa: BLE001
                 log(f"本轮执行出错: {ex}")
             time.sleep(max(30, args.interval))
+    else:
+        # [坑56] 旧代码这里与 --loop 分支完全重复，等于不带参数也会静默起一个
+        # 常驻进程（与 argparse 帮助「--loop 常驻循环」矛盾，也容易误启动）。
+        # 改为打印用法并退出，把单次交给 --once、常驻交给 --loop。
+        ap.print_help()
+        raise SystemExit(0)
 
 
 if __name__ == "__main__":

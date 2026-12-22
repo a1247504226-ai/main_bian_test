@@ -478,11 +478,16 @@ class BinanceFutures:
 
         [坑15] 同一实例内只设置一次：sync/反手会连续调用，重复发请求会加剧 -1003。
         """
-        key = ("lev", symbol, int(leverage))
+        # [坑57] 非整数杠杆直接拒绝，不静默截断
+        lev_num = float(leverage)
+        if lev_num != int(lev_num):
+            raise BinanceError(-1, f"杠杆必须为整数，收到 {leverage!r}")
+        lev = int(lev_num)
+        key = ("lev", symbol, lev)
         if key in self._done:
-            return {"leverage": int(leverage), "cached": True}
+            return {"leverage": lev, "cached": True}
         r = self._request("POST", "/fapi/v1/leverage",
-                          {"symbol": symbol, "leverage": int(leverage)}, signed=True)
+                          {"symbol": symbol, "leverage": lev}, signed=True)
         self._done.add(key)
         self._log(f"{symbol} 杠杆设为 {r.get('leverage')}x", to_console=False)
         return r
@@ -658,12 +663,18 @@ class BinanceFutures:
             raise BinanceError(-1, f"direction 必须是 long / short，收到 {direction!r}")
         try:
             notional_usdt = float(notional_usdt)
-            leverage = int(leverage)
+            leverage_num = float(leverage)
         except (TypeError, ValueError):
             raise BinanceError(
                 -1, f"notional_usdt / leverage 必须是数字，收到 {notional_usdt!r} / {leverage!r}")
         if notional_usdt <= 0:
             raise BinanceError(-1, f"notional_usdt 必须大于 0，收到 {notional_usdt}")
+        # [坑57] 杠杆必须整数：币安 U 本位只接受整数，旧代码 int(2.5)=2 静默截断，
+        # 导致「日志/邮件说 2.5x、实际下 2x」的下错单。非整数一律拒绝，不猜测。
+        if leverage_num != int(leverage_num):
+            raise BinanceError(
+                -1, f"杠杆必须为整数（币安只支持整数倍），收到 {leverage!r}，拒绝静默截断")
+        leverage = int(leverage_num)
         if not 1 <= leverage <= 125:
             raise BinanceError(-1, f"杠杆必须在 1~125 之间，收到 {leverage}")
         if not symbol.endswith("USDT"):

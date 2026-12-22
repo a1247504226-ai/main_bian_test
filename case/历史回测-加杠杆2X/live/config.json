@@ -7,7 +7,7 @@
   "leverage": 2.0,
   "initial_equity": 1000,
   "stop_atr": 8.0,
-  "cooldown_bars": 24,
+  "cooldown_bars": 60,
   "fee": 0.0005,
   "slip": 0.0003,
   "daily_email_hour": 8,
