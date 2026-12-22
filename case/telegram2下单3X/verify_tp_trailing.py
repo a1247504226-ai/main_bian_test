@@ -1582,6 +1582,15 @@ async def main():
     # 带止盈止损的补仓消息仍是 TPSL（走独立判断，不受开仓豁免影响）
     check("补仓+TPSL仍是TPSL",
           sp.parse("补仓：0.683 止盈：0.006 止损：0.007").kind == sp.TPSL)
+    # 2026-12-22：带补仓/轻仓的开仓信号都按 10% 轻仓，不按常规 49%（「不取一半」）
+    check("补仓词也判为轻仓10%",
+          'if not is_light and ev.kind == sp.OPEN:' in _trader_src
+          and 'is_light = any(k in _norm for k in ("补仓", "補倉"))' in _trader_src)
+    check("轻仓保证金配置为10%",
+          "light_margin_pct: 0.10" in open(os.path.join(BOT, "config.yaml"),
+                                           encoding="utf-8").read()
+          and "margin_pct: 0.49" in open(os.path.join(BOT, "config.yaml"),
+                                         encoding="utf-8").read())
 
     # ---- 2026-12-11：成本损不计连亏 + 0.3%移损 ----
     check("成本损不计连亏",
