@@ -539,9 +539,16 @@ class Trader:
                 r"\d+\s*%[^。！\n]{0,8}仓位|仓位[^。！\n]{0,8}\d+\s*%",
                 _norm))
 
-        # 含「补仓」等非轻仓排除词的票跳过：需要人工判断补仓时机，自动化跟不了
+        # 含「补仓」等非轻仓排除词的票跳过：需要人工判断补仓时机，自动化跟不了。
+        # 2026-12-22 修复：开仓信号里「预留好补仓位/留好补仓位」是【备注】，
+        # 不是补仓指令——频道习惯在开仓方向后附这句。历史 79 条这类信号里
+        # 52 条是正常仓位单，被「补仓」排除词误跳（今早 HOME 空单就漏了）。
+        # 真正的补仓指令是独立消息「补仓：0.683」，走 TPSL 事件、不进这里，
+        # 所以这里只对「开仓信号」豁免补仓词，其余排除词照常拦。
         if not is_light and self.cfg.skip_keywords:
-            hit = [k for k in self.cfg.skip_keywords if k in _norm]
+            _skip_kw = [k for k in self.cfg.skip_keywords
+                        if not (k in ("补仓", "補倉") and ev.kind == sp.OPEN)]
+            hit = [k for k in _skip_kw if k in _norm]
             if hit:
                 log.info("跳过 %s（信号含排除词 %s）：%s",
                          sym, hit, ev.raw[:60].replace("\n", " "))
@@ -775,23 +782,18 @@ class Trader:
         else:
             target = self._pick_pending()
             if not target:
-                # 多个待更新仓位：先试「最近开仓」的币（新频道价位簇紧跟开仓发出，
-                # 92% 场景适用），但必须过价位方向校验；不通过再按价位全局反推。
+                # 多仓优先试「最近成功开仓」的币（价位校验通过才认），
+                # 再退回按价位反推。ch1 以前只有价位反推，两仓时几乎全跳过。
                 target = self._match_recent_open(pending, ev)
                 if not target:
-                    # 只有当唯一一个仓位的入场价能让这组价位落在合理区间时才采用。
-                    # 这比 FIFO 猜安全得多（BTC@80000 收到 SL=1.5 会被排除）
                     target = self._match_by_price(pending, ev)
             elif target:
                 # 单一候选：仍用「最近一条开仓信号」交叉验证。
                 # 如果最近的开仓信号不是这个 pending 的币（说明中间有被跳过/失败的信号），
-                # 先用价位做二次确认：价位方向/距离都对得上才敢挂，
-                # 对不上就跳过 —— 猜错会把 A 币的止损挂到 B 币上
-                # 单一候选也**必须**做价位校验（用户 2026-11-20 复盘）。
-                # 以前只在「最近开仓 ≠ target」时才校验；BREV@0.10089 收到
-                # 无币种 TPSL tp=0.633/sl=0.5042（另一条消息的价位），
-                # 因为最近开仓就是它自己 → 跳过校验 → 错误 amend 覆盖兜底保护。
-                # 现在无论最近开仓是谁，都要过价位方向/距离校验。
+                # 绝不能猜 —— 猜错会把 A 币的止损挂到 B 币上
+                # 单一候选也**必须**过价位校验（2026-11-20 复盘）：
+                # 以前只在「最近开仓 ≠ target」时校验，最近开仓恰好是自己
+                # 就跳过 → 别的币的错价位直接覆盖兜底保护。
                 price_ok = self._price_fits(pending.get(target) or {}, ev)
                 if not price_ok:
                     log.warning("止盈止损价位与 %s 的入场价不匹配（tp=%s sl=%s），"
@@ -809,9 +811,9 @@ class Trader:
                 if self._last_open_sym and self._last_open_sym != target:
                     log.info("%s 与最近开仓 %s 不同，但价位校验通过，采用",
                              target, self._last_open_sym)
-                # 时间衰减只在「价位也没法确认」时才生效：
-                # 新频道会把同一批信号的价位簇延迟发出（人工整理），
-                # 价位已对上却被 300 秒规则挡掉属于漏单，不是防错。
+                # 2026-12-07：同步 ch2 —— 时间衰减只在「价位也没法确认」时
+                # 才生效。频道会把同一批信号的价位簇延迟发出（人工整理），
+                # 价位已对上却被 300 秒规则挡掉属于漏单（实测 ch1 丢 91%）。
                 if not price_ok:
                     gap = self._now() - self._last_open_ts
                     if self._last_open_ts > 0 and gap > 300:
@@ -850,7 +852,6 @@ class Trader:
 
         # 价位去重：频道常把同一组止盈止损连发/连续编辑多次（改标点、补备注），
         # 每次都 amend 一次 ≈ 14 权重，连改三次就白烧 40+ 权重，容易触发 418。
-        # 新价位与当前挂单完全一致时直接跳过（日志仍记，方便确认收到）。
         _cur = self.ex.pending.get(target) or {}
         _same_tp = ((done["tp"] is None and _cur.get("tp") is None)
                     or (done["tp"] is not None and _cur.get("tp") is not None

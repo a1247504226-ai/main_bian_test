@@ -1570,6 +1570,19 @@ async def main():
           not bool(__import__("re").search(
               _light_pat, "#WIF 下跌10%📉")))
 
+    # ---- 2026-12-22：开仓信号带「预留好补仓位」是备注，不该被排除词误跳 ----
+    _trader_src = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("开仓信号豁免补仓排除词",
+          'ev.kind == sp.OPEN' in _trader_src
+          and 'if not (k in ("补仓", "補倉")' in _trader_src)
+    # 解析器仍把这类信号识别为 OPEN（带方向词）
+    check("预留补仓位仍识别为开仓",
+          sp.parse("#HOME 现价空（预留好补仓位）").kind == sp.OPEN
+          and sp.parse("#ETH 现价多（留好补仓位）").kind == sp.OPEN)
+    # 带止盈止损的补仓消息仍是 TPSL（走独立判断，不受开仓豁免影响）
+    check("补仓+TPSL仍是TPSL",
+          sp.parse("补仓：0.683 止盈：0.006 止损：0.007").kind == sp.TPSL)
+
     # ---- 2026-12-11：成本损不计连亏 + 0.3%移损 ----
     check("成本损不计连亏",
           "count_as_loss" in open(os.path.join(BOT, "risk.py"),

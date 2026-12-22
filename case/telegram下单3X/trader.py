@@ -539,9 +539,16 @@ class Trader:
                 r"\d+\s*%[^。！\n]{0,8}仓位|仓位[^。！\n]{0,8}\d+\s*%",
                 _norm))
 
-        # 含「补仓」等非轻仓排除词的票跳过：需要人工判断补仓时机，自动化跟不了
+        # 含「补仓」等非轻仓排除词的票跳过：需要人工判断补仓时机，自动化跟不了。
+        # 2026-12-22 修复：开仓信号里「预留好补仓位/留好补仓位」是【备注】，
+        # 不是补仓指令——频道习惯在开仓方向后附这句。历史 79 条这类信号里
+        # 52 条是正常仓位单，被「补仓」排除词误跳（今早 HOME 空单就漏了）。
+        # 真正的补仓指令是独立消息「补仓：0.683」，走 TPSL 事件、不进这里，
+        # 所以这里只对「开仓信号」豁免补仓词，其余排除词照常拦。
         if not is_light and self.cfg.skip_keywords:
-            hit = [k for k in self.cfg.skip_keywords if k in _norm]
+            _skip_kw = [k for k in self.cfg.skip_keywords
+                        if not (k in ("补仓", "補倉") and ev.kind == sp.OPEN)]
+            hit = [k for k in _skip_kw if k in _norm]
             if hit:
                 log.info("跳过 %s（信号含排除词 %s）：%s",
                          sym, hit, ev.raw[:60].replace("\n", " "))
