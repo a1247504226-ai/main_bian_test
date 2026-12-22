@@ -693,6 +693,11 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     qty = notional / entry_px if entry_px > 0 else 0.0
     upnl = _upnl(qty, cur_sig)
 
+    # 固定本金口径的浮盈：必须用 base 定仓（不能复用上面按 acc 算的 upnl）——
+    # realized 是按 base 逐笔折算的，两边口径要一致，否则「固定本金终值」混进了复利放大。
+    qty_base = (base * expo) / entry_px if entry_px > 0 else 0.0
+    upnl_base = _upnl(qty_base, cur_sig)
+
     # 全历史滚仓参考（2017 年起一路滚下来的那套，仅作「回测全程」对照）
     # 今天建仓 → 引擎在第 n 根执行，可用权益 = eq[n-1]（最后一根收盘时的净值）
     j = (n - 1) if entry_today else (entry_i - 1)
@@ -711,7 +716,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
         "mkt_value": qty * cur_px, "upnl": upnl,
         "upnl_pct": (upnl / notional) if notional > 0 else 0.0,
         "hold_days": days,
-        "equity": base + realized + upnl,
+        "equity": base + realized + upnl_base,
         # 主口径：从现在起算 + 滚仓，参与前的历史已平仓不计入。
         # pending=True → 这笔不算你的（你没参与），账户就还是本金，倍数 1.00×。
         "now_equity": base if pending else (base + realized_since + upnl),
@@ -1376,7 +1381,9 @@ def build_mail_html(res):
 
     # ---------- 下单计划 ----------
     orders_html = ""
-    if res["orders"]:
+    # ⚠ 即使 orders 为空也要渲染 notes：T.preview 抛异常（读账户失败）时
+    #   actions=[] 而 notes 里带着失败原因，只看 orders 会把原因整块吞掉。
+    if res["orders"] or res["notes"]:
         li = "".join('<li style="margin:5px 0">%s</li>' % a for a in res["orders"])
         note = "".join('<div style="color:#8a9aab;font-size:12.5px;margin-top:4px">%s</div>' % n
                        for n in res["notes"])
@@ -2044,6 +2051,14 @@ def main():
     pos = derive_position(bars, sig, cfg, "当前策略", pending=pending,
                           next_bar=nb,
                           since=state.get("participate_from"))
+    # ⚠ participate_from_next_trade=false（「当前这笔就算我参与了」）时，旧代码从不写
+    #   participate_from → since 恒为 None → 滚仓链（realized_since/part_n/acc）永不累计，
+    #   平仓后账户又退回本金。补上起点：有持仓用该笔入场日，空仓用今天（下一笔起计入）。
+    if not pending and not state.get("participate_from"):
+        _pf = pos.get("entry_date") or fdate(bars[-1]["t"])
+        state["participate_from"] = _pf
+        pos = derive_position(bars, sig, cfg, "当前策略", pending=pending,
+                              next_bar=nb, since=_pf)
     _lev = float(cfg["binance"]["leverage"])
     log("      配置：%s（爆仓线 %+.1f%%）· 波动率目标 %.1f%% · 敞口上限 %.2f× · %s"
         % ("双腿合约 %d× %s" % (int(_lev), E.MARGIN_CN) if E.LONG_ON_FUT
@@ -2120,9 +2135,17 @@ def main():
         log("      仓位无变化")
     log("")
 
+    # 手动 --live 强制进场（pending 状态下显式要求下单）：视作「从这笔开始参与」——
+    # 否则 build_order_plan 仍走 pending 分支输出「本轮不参与」，与实际下单自相矛盾，
+    # 且 participating 不更新 → 下一轮记账仍把这笔当没发生。
+    # 只在「确实会真下单」时才翻转（enabled + live + 非滞后/错价），与 live_enabled 同一套条件。
+    _manual_enter = (pending and pos["dir"] != 0 and explicit_live and live
+                     and strict_bool(cfg["binance"].get("enabled"), "binance.enabled",
+                                     default=False)
+                     and not stale and not price_anomaly)
     # 一旦出现「新的仓位」（方向翻转且非空仓），就是用户进场的第一笔：
     # 从这一刻起开始按本金计入账户（此前那笔不算）。
-    if pending and pos["dir"] != 0 and pos["dir"] != old:
+    if pending and pos["dir"] != 0 and (pos["dir"] != old or _manual_enter):
         participating, pending = True, False
         pos["pending"] = False
         pos["now_equity"] = pos["base"] + pos["upnl"]
@@ -2302,8 +2325,13 @@ def main():
                 release_mail_slot(lock_path)
 
     # ---- 状态落盘 ----
-    state["position"] = {"sig": pos["dir"], "entry_date": pos["entry_date"],
-                         "entry_px": pos["entry_px"], "qty": pos["qty"]}
+    # ⚠ position.sig 是「上一次成功通知过的方向」，只用于下次算 changes。
+    #   旧代码不管邮件发没发出去都推进 sig → 变仓当天 SMTP 失败后，下次重跑
+    #   old == 新方向 → changes=[] → 邮件变成「不变」，那封「变仓提醒」永远丢了。
+    #   只在真正发出去（ok）时才推进；--no-mail 预览/发信失败都保持旧 sig，下次照常提醒。
+    if ok:
+        state["position"] = {"sig": pos["dir"], "entry_date": pos["entry_date"],
+                             "entry_px": pos["entry_px"], "qty": pos["qty"]}
     state["participating"] = participating
     state.pop("positions", None)          # 清掉旧版的双方案结构
     state["last_run"] = fdt()
