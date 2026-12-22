@@ -47,6 +47,10 @@ class DailyStats:
     start_equity: float = 0.0
     halted: bool = False
     halt_reason: str = ""
+    # 2026-12-22：熔断触发日期（YYYY-MM-DD）。用户口径「当天+隔天休整，
+    # 后天自动恢复」。空值=旧格式历史熔断（视为休整期已满，自动恢复）；
+    # "manual"=状态文件损坏的 fail-closed，永不自动恢复，必须人工 resume。
+    halt_date: str = ""
 
 
 class RiskManager:
@@ -83,15 +87,23 @@ class RiskManager:
                 st = DailyStats(**{k: v for k, v in d.items()
                                    if k in DailyStats.__dataclass_fields__})
                 if st.day != today:
-                    # 2026-12-01：跨日重置日内数字，但必须保留熔断状态
-                    # （和 _ensure_today 一致）。以前直接返回全新 DailyStats，
-                    # 把 halted=True 清掉 → 熔断后跨天重启就自动解除、继续下单。
-                    log.info("跨日，重置日内统计（熔断状态%s保留）",
-                             "已" if st.halted else "无")
+                    # 2026-12-22：熔断休整规则（用户口径）——
+                    # 触发当天 + 隔天休整不下单，后天（第3天）自动恢复。
+                    # 旧版「永不自动解除、必须人工 resume」会让 bot 停摆数天（tg2 卡了3天半）。
+                    _hd = getattr(st, "halt_date", "") or ""
+                    if st.halted and self._rest_days_passed(_hd, today):
+                        log.info("✅ 熔断休整期已满（触发日 %s，今日 %s），"
+                                 "自动恢复下单，连亏计数清零",
+                                 _hd or "旧格式", today)
+                        return DailyStats(day=today)   # 全新状态=未熔断
+                    # 休整期未满：跨日重置日内数字，但保留熔断状态与触发日
+                    log.info("跨日，重置日内统计（熔断状态%s保留，触发日 %s）",
+                             "已" if st.halted else "无", _hd or "-")
                     fresh = DailyStats(day=today)
                     fresh.halted = st.halted
                     fresh.halt_reason = st.halt_reason
                     fresh.consecutive_losses = st.consecutive_losses
+                    fresh.halt_date = _hd
                     return fresh
                 return st
             except Exception as e:
@@ -111,7 +123,8 @@ class RiskManager:
                 return DailyStats(
                     day=today, halted=True,
                     halt_reason="风控状态文件损坏，无法确认连亏/日亏，"
-                                "请核对后执行 main.py resume --yes")
+                                "请核对后执行 main.py resume --yes",
+                    halt_date="manual")   # 损坏 fail-closed 永不自动恢复
         # 首次运行（文件不存在）：干净的当日统计，不是熔断
         return DailyStats(day=today)
 
@@ -138,25 +151,55 @@ class RiskManager:
                       "本进程统计已更新，但重启后会丢失，请立即处理！", e)
 
     # ---------------- 跨日 ----------------
-    def _ensure_today(self):
-        """跨日重置日内统计，但【保留熔断状态】。
+    def _rest_days_passed(self, halt_date: str, today: str) -> bool:
+        """熔断休整期是否已满（用户 2026-12-22 口径：当天+隔天休整，后天恢复）。
 
-        2026-11-25：以前直接 `self.stats = DailyStats(day=today)` 把整个状态
-        换成新对象，halted=True 被清掉 —— 连亏3笔今天触发熔断，零点一到
-        自动解除、继续下单，风控被静默绕过。熔断只能由人工 resume() 解除。
+        - halt_date 为空（旧格式历史熔断，如 tg2 12-18 那次）：视为已满，
+          立即恢复，避免像 tg2 那样停摆好几天没人知道要 resume。
+        - halt_date="manual"：状态文件损坏的 fail-closed，永不自动恢复。
+        - 正常日期：today - halt_date >= 2 天才恢复（当天=0、隔天=1 都不恢复）。
+        """
+        if not halt_date or halt_date == "manual":
+            return halt_date == ""   # 旧格式恢复；manual 永不自动恢复
+        try:
+            d0 = date.fromisoformat(halt_date)
+            d1 = date.fromisoformat(today)
+            return (d1 - d0).days >= 2
+        except Exception:
+            # 日期格式异常：保守起见按「休整期已满」处理，避免永久卡死
+            return True
+
+    def _ensure_today(self):
+        """跨日重置日内统计；熔断按「当天+隔天休整、后天自动恢复」处理。
+
+        2026-11-25：以前跨日直接换新对象把 halted 清掉 → 熔断被静默绕过。
+        2026-12-22：用户明确改成「当天+隔天不下单、后天恢复」，所以这里
+        不再无条件保留，而是按 halt_date 判断休整期：已满则自动恢复，
+        未满则保留熔断状态与触发日。
         """
         today = date.today().isoformat()
         if self.stats.day != today:
             was_halted = self.stats.halted
             reason = self.stats.halt_reason
             consec = self.stats.consecutive_losses
-            log.info("跨日重置日内统计：%s → %s（熔断状态%s保留）",
-                     self.stats.day or "-", today, "继续" if was_halted else "正常")
+            hd = getattr(self.stats, "halt_date", "") or ""
+            if was_halted and self._rest_days_passed(hd, today):
+                log.info("✅ 熔断休整期已满（触发日 %s，今日 %s），"
+                         "自动恢复下单，连亏计数清零",
+                         hd or "旧格式", today)
+                self.stats = DailyStats(day=today)
+                self._halt_logged = False
+                self._save()
+                return
+            log.info("跨日重置日内统计：%s → %s（熔断状态%s保留，触发日 %s）",
+                     self.stats.day or "-", today,
+                     "继续" if was_halted else "正常", hd or "-")
             self.stats = DailyStats(day=today)
-            # 连亏/熔断是账户级状态，不随跨日清零；只有当日盈亏数字重置
+            # 连亏/熔断是账户级状态，休整期未满时保留；含触发日
             self.stats.halted = was_halted
             self.stats.halt_reason = reason
             self.stats.consecutive_losses = consec
+            self.stats.halt_date = hd
             self._save()
 
     def _reload_from_disk(self):
@@ -256,11 +299,16 @@ class RiskManager:
         if self.stats.consecutive_losses >= lim.max_consecutive_losses:
             self.stats.halted = True
             self.stats.halt_reason = f"连亏 {self.stats.consecutive_losses} 笔"
+            # 2026-12-22：记录触发日，供「当天+隔天休整、后天自动恢复」判定
+            if not self.stats.halt_date:
+                self.stats.halt_date = date.today().isoformat()
         if self.stats.start_equity > 0:
             dd = (equity - self.stats.start_equity) / self.stats.start_equity
             if dd <= -lim.daily_loss_limit_pct:
                 self.stats.halted = True
                 self.stats.halt_reason = f"当日回撤 {dd*100:.1f}% 触及上限"
+                if not self.stats.halt_date:
+                    self.stats.halt_date = date.today().isoformat()
         if self.stats.halted:
             # 2026-12-14：熔断后 bot 会静默拒掉所有开仓信号——用户日志里
             # 只看到「风控拒单」，不知道要手动 resume，以为 bot 坏了。
@@ -269,17 +317,17 @@ class RiskManager:
                 log.error("=" * 64)
                 log.error("⛔ 风控熔断：%s —— 所有新开仓将被拒绝",
                           self.stats.halt_reason)
-                log.error("   恢复方法（确认行情与仓位后）：")
-                log.error("   cd <bot目录> && ./venv/bin/python main.py resume --yes")
-                log.error("   熔断不会自动解除（跨日也不会），必须人工执行")
+                log.error("   今天 + 隔天休整不下单，后天（第3天）自动恢复；")
+                log.error("   想提前恢复：cd <bot目录> && ./venv/bin/python main.py resume --yes")
                 log.error("=" * 64)
                 self._halt_logged = True
 
     def resume(self):
-        """人工解除熔断"""
+        """人工解除熔断（现在熔断也会在「后天」自动恢复，此命令用于提前解除）"""
         self.stats.halted = False
         self.stats.halt_reason = ""
         self.stats.consecutive_losses = 0
+        self.stats.halt_date = ""
         self._halt_logged = False   # 下次再熔断时重新打操作指引
         self._save()
 

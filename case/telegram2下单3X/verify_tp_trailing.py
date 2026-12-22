@@ -411,7 +411,7 @@ async def main():
           f"{e.kind} L{e.level}")
     check("繁简表含「标」（目標归一）",
           sp._clean("目標0.523") == "目标0.523", sp._clean("目標0.523"))
-    # 跨日熔断保留（两个目录独立验证，这里只验当前目录）
+    # 熔断休整规则（2026-12-22 用户口径：当天+隔天休整，后天自动恢复）
     import tempfile as _tf2
     from risk import RiskManager as _RM, RiskLimits as _RL
     from datetime import date as _date, timedelta as _td
@@ -421,11 +421,28 @@ async def main():
     for _i in range(3):
         _rm.record_trade(-10, 990 - 10 * _i)
     _halted_before = _rm.stats.halted
+    # 今天触发：当天熔断、触发日=今天
+    check("熔断当天保持+记录触发日",
+          _halted_before and _rm.stats.halt_date == _date.today().isoformat(),
+          f"halted={_halted_before} halt_date={_rm.stats.halt_date}")
+    # 模拟隔天（触发日=昨天）：仍保持熔断
     _rm.stats.day = (_date.today() - _td(days=1)).isoformat()
     _rm._ensure_today()
-    check("连亏熔断跨日不被静默清除",
-          _halted_before and _rm.stats.halted and _rm.stats.trades == 0,
-          f"before={_halted_before} after={_rm.stats.halted} trades={_rm.stats.trades}")
+    check("熔断隔天仍保持不下单",
+          _rm.stats.halted and _rm.stats.trades == 0,
+          f"halted={_rm.stats.halted} trades={_rm.stats.trades}")
+    # 模拟后天（触发日=前天）：自动恢复
+    _rm2 = _RM(_RL(), _tf2.mktemp(suffix=".json"))
+    _rm2.stats.day = (_date.today() - _td(days=2)).isoformat()
+    _rm2.stats.halted = True
+    _rm2.stats.halt_reason = "连亏 3 笔"
+    _rm2.stats.consecutive_losses = 3
+    _rm2.stats.halt_date = (_date.today() - _td(days=2)).isoformat()
+    _rm2._ensure_today()
+    check("熔断后天自动恢复+连亏清零",
+          (not _rm2.stats.halted) and _rm2.stats.consecutive_losses == 0
+          and _rm2.stats.halt_date == "",
+          f"halted={_rm2.stats.halted} consec={_rm2.stats.consecutive_losses}")
     # 告警去重集合独立（不交叉污染）
     check("告警去重有独立集合",
           hasattr(t, "_warned_half") and hasattr(t, "_warned_stale")
@@ -609,11 +626,33 @@ async def main():
     _r5 = _rm5.record_trade_once("P1", -10, 990)
     check("record_trade_once失败后可重试", _r5 and _rm5.stats.losses == 1,
           f"r={_r5} losses={_rm5.stats.losses}")
-    # _load 跨日保留熔断
-    _j5.dump({"day":"2026-01-01","halted":True,"halt_reason":"连亏","consecutive_losses":3},
-             open(_f5,"w"))
-    _rm5b = _RM5(_RL5(), _f5)
-    check("跨日重启保留熔断", _rm5b.stats.halted is True, str(_rm5b.stats.halted))
+    # _load 跨日：休整期未满保留、已满自动恢复（2026-12-22 新规则）
+    _today5 = __import__("datetime").date.today()
+    _y5 = (_today5 - __import__("datetime").timedelta(days=1)).isoformat()
+    _j5.dump({"day":"2026-01-01","halted":True,"halt_reason":"连亏",
+              "consecutive_losses":3,"halt_date":_y5}, open(_f5,"w"))
+    _rm5b = _RM5(_RL5(), _f5)   # 触发日=昨天 → 隔天，仍熔断
+    check("跨日重启·隔天仍熔断", _rm5b.stats.halted is True, str(_rm5b.stats.halted))
+    _d25 = (_today5 - __import__("datetime").timedelta(days=2)).isoformat()
+    _j5.dump({"day":"2026-01-01","halted":True,"halt_reason":"连亏",
+              "consecutive_losses":3,"halt_date":_d25}, open(_f5,"w"))
+    _rm5c = _RM5(_RL5(), _f5)   # 触发日=前天 → 后天，自动恢复
+    check("跨日重启·后天自动恢复",
+          (_rm5c.stats.halted is False and _rm5c.stats.consecutive_losses == 0),
+          f"halted={_rm5c.stats.halted} consec={_rm5c.stats.consecutive_losses}")
+    # 旧格式无 halt_date（如 tg2 12-18 那次）→ 视为休整期已满自动恢复
+    _j5.dump({"day":"2026-01-01","halted":True,"halt_reason":"连亏",
+              "consecutive_losses":3}, open(_f5,"w"))
+    _rm5d = _RM5(_RL5(), _f5)
+    check("旧格式熔断跨日自动恢复（避免长期停摆）",
+          (_rm5d.stats.halted is False and _rm5d.stats.consecutive_losses == 0),
+          f"halted={_rm5d.stats.halted}")
+    # 状态文件损坏的 fail-closed（halt_date=manual）永不自动恢复
+    _j5.dump({"day":"2026-01-01","halted":True,"halt_reason":"状态损坏",
+              "consecutive_losses":3,"halt_date":"manual"}, open(_f5,"w"))
+    _rm5e = _RM5(_RL5(), _f5)
+    check("状态损坏熔断永不自动恢复", _rm5e.stats.halted is True,
+          str(_rm5e.stats.halted))
     _os5.remove(_f5)
     # 跨进程记账不覆盖
     _f6 = _tf5.mktemp(suffix=".json")
