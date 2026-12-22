@@ -155,7 +155,7 @@ def _num(x):
         return str(x)
 
 
-def qty_problem(qty, price, rule, cfg_min=20.0):
+def qty_problem(qty, price, rule, cfg_min=20.0, reduce_only=False):
     """
     这个数量到底能不能下单？返回 (是否有问题, 原因)。
 
@@ -163,6 +163,9 @@ def qty_problem(qty, price, rule, cfg_min=20.0):
       ① 按 stepSize 向下取整后不能是 0   —— 否则订单里是 quantity=0，直接报错
       ② 不能小于 minQty                 —— -1013
       ③ 名义金额不能小于 minNotional    —— -4164 / -1013
+         ⚠ reduceOnly 单（平仓/减仓）豁免第 ③ 条：币安 -4164 原文写明
+           "unless you choose reduce only"。若平仓也卡 minNotional，小仓位
+           （如 90 USDT < 100 USDT）会永远平不掉、卡在账户里。
 
     ⚠ 这里最容易踩的坑：BTCUSDT 合约 stepSize=0.001（≈83 USDT），
     而配置里的 min_notional_usdt 只有 20。如果只按 20 判断，
@@ -175,9 +178,10 @@ def qty_problem(qty, price, rule, cfg_min=20.0):
     q = float(s)
     if q < rule["min_qty"] - 1e-12:
         return True, "低于最小下单量 %s" % rule["min_qty"]
-    need = max(rule["min_notional"], cfg_min)
-    if q * price < need - 1e-9:
-        return True, "名义 %.2f USDT 低于最小 %.2f USDT" % (q * price, need)
+    if not reduce_only:
+        need = max(rule["min_notional"], cfg_min)
+        if q * price < need - 1e-9:
+            return True, "名义 %.2f USDT 低于最小 %.2f USDT" % (q * price, need)
     return False, ""
 
 
@@ -529,12 +533,14 @@ class Binance:
     @staticmethod
     def _retryable(msg):
         """这个错误重试一次有没有意义（只对幂等的 GET 用）。"""
-        # IP 已被封禁（418 / "banned until"）：重试只会**延长**封禁时间，必须立刻停下。
-        if "HTTP 418" in msg or "banned until" in msg:
+        # IP 被限流/封禁（418 / 429 / -1003 / "banned until"）：重试只会延长封禁时间，
+        # 必须立刻停下 —— 与 _send_once 的提示、历史教训「连续请求就 418 封 6 分钟」一致。
+        # 以前 429 / -1003 返回 True，GET 会自动重试 3 次（1.2s/2.4s），反而更容易升级成 418。
+        if "HTTP 418" in msg or "HTTP 429" in msg or "banned until" in msg:
             return False
-        if "HTTP 5" in msg or "HTTP 429" in msg:
+        if "HTTP 5" in msg:
             return True
-        for k in ("-1003", "-1001", "-1007", "timed out", "timeout",
+        for k in ("-1001", "-1007", "timed out", "timeout",
                   "URLError", "Connection", "网络错误"):
             if k in msg:
                 return True
@@ -593,7 +599,8 @@ class Binance:
         """发一个请求。
 
         重试策略（很重要，直接关系到会不会下重复单）：
-        · **GET（查余额/查持仓/查订单）幂等 → 网络抖动、5xx、限频自动重试 3 次**
+        · **GET（查余额/查持仓/查订单）幂等 → 网络抖动、5xx 自动重试 3 次**
+          （429 / 418 / -1003 限流封禁绝不重试：重试只会把解封时间往后推）
         · **POST（下单/划转/设杠杆）绝不自动重试** —— 请求可能已经进撮合了，
           再发一次就是双倍仓位。唯一例外是 -1021（时间戳被拒，请求根本没被受理），
           校准时钟后可以安全重发一次。
@@ -1147,6 +1154,11 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
     have_fut = snap["fut_amt"]
     if abs(have_fut) <= float(r_fut["step"]) * 0.5:
         have_fut = 0.0
+    # 现货残值同理归零：清仓时向下取整必留 dust，不归零会让「同向已有现货」分支
+    # 把目标设成 dust（diff=0 报已对齐），之后做多信号永远不买入。
+    have_spot = snap["spot_qty"]
+    if abs(have_spot) <= float(r_spot["step"]) * 0.5:
+        have_spot = 0.0
 
     # ---- 持仓期间不调仓（回测口径）----
     # 回测引擎只在「进场那根」按 权益×敞口 定名义，之后整段持有不再动。
@@ -1154,8 +1166,8 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
     # 实测会把 162.62× 打成 55.97×。所以只要同方向已经有仓位，就把目标设成「现有仓位」，
     # 让下面的差额逻辑自然判定「已对齐」—— 只保留方向翻转/清仓的判断。
     if not resize and target_dir != 0:
-        if want_spot_dir > 0 and snap["spot_qty"] > 0:
-            target_spot_qty = snap["spot_qty"]
+        if want_spot_dir > 0 and have_spot > 0:
+            target_spot_qty = have_spot
             target_notional = target_spot_qty * price
         elif want_fut_dir != 0 and have_fut != 0 and \
                 (have_fut > 0) == (want_fut_dir > 0):
@@ -1184,7 +1196,7 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
     # 预演余额：平仓/卖出所得都会改变可用资金
     proj_spot_usdt = snap["usdt_free"]
     proj_fut_avail = snap["available"]
-    min_move = max(min_notional_cfg, 1.0)          # 划转低于 1 USDT 没意义
+    min_move = 1.0          # 划转低于 1 USDT 没意义（与下面提示文案一致）
 
     # ---------- 1) 先平反向腿 ----------
     # （have_fut 已在上面算好，并已把浮点残值归零）
@@ -1198,7 +1210,9 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
         # 平空 = 买入，平多 = 卖出。以前这里恒写 BUY，遇到「合约多头」时
         # reduceOnly 买单会被币安直接拒掉（-2022 ReduceOnly Order is rejected）。
         side = "BUY" if have_fut < 0 else "SELL"
-        bad, why = qty_problem(q, price, r_fut, min_notional_cfg)
+        # reduceOnly 单豁免 minNotional（币安 -4164 "unless you choose reduce only"），
+        # 否则小仓位（名义 < 100U）会永远平不掉。
+        bad, why = qty_problem(q, price, r_fut, min_notional_cfg, reduce_only=True)
         if bad:
             notes.append("合约持仓 %+.3f 想平掉，但%s → 跳过（请在币安手动平仓）。" % (have_fut, why))
             # 平不掉就绝不能继续往下开反向仓 —— 否则会变成「多空双开」。
@@ -1385,6 +1399,14 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
             bad, why = qty_problem(want, price, r_fut, min_notional_cfg)
             if bad:
                 notes.append("可用保证金不足，开不出最小%s头仓位（%s）→ 跳过。" % (_dtxt, why))
+                # 目标名义本身够大（不是账户太小），却因可用保证金被截断到开不出来 →
+                # 必须产出 blocked 让 _execute 判失败，否则会显示「✔ 已对齐」并写 last_live_bar。
+                if target_notional >= max(min_notional_cfg,
+                                          to_float(r_fut.get("min_notional"), 0.0)):
+                    acts.append({"kind": "blocked", "market": "futures", "side": "-",
+                                 "qty": 0.0, "qty_str": "0", "notional": 0.0,
+                                 "text": "目标%s头名义 %.2f USDT，但%s（可用保证金不足/低于最小下单）"
+                                         "→ 本轮无法开仓" % (_dtxt, target_notional, why)})
             else:
                 want = float(fmt_qty(want, r_fut["step"]))
                 acts.append({"kind": "fut_setup", "market": "futures", "side": "-",
@@ -1447,6 +1469,9 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
                     notes.append("合约可用 %.2f USDT 不足加仓所需保证金 %.2f → 只加到可用上限 %.6f。"
                                  % (proj_fut_avail, need_m, _cap_qty))
                     diff = min(diff, _cap_qty)
+                # 先按 step 向下取整再入动作：以前 act["qty"] 存原始小数、qty_str 才取整，
+                # -2019 缩量重试按 qty*0.95 再取整可能回到同一个数量 → 必然再被拒。
+                diff = float(fmt_qty(diff, r_fut["step"]))
                 bad, why = qty_problem(diff, price, r_fut, min_notional_cfg)
                 if bad:
                     notes.append("%s头需要加仓 %.6f，但%s → 跳过。" % (_dtxt, diff, why))
@@ -1458,8 +1483,8 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
                                          % (_dtxt, _num(diff), bnc.symbol, diff * price,
                                             diff * price / lev)})
             else:
-                q = -diff
-                bad, why = qty_problem(q, price, r_fut, min_notional_cfg)
+                q = float(fmt_qty(-diff, r_fut["step"]))
+                bad, why = qty_problem(q, price, r_fut, min_notional_cfg, reduce_only=True)
                 if bad:
                     notes.append("%s头需要减仓 %.6f，但%s → 跳过。" % (_dtxt, q, why))
                 else:
@@ -1538,7 +1563,9 @@ def run_action(bnc, act, cfg):
                     # 全仓模式下「按可用×杠杆开满」很容易踩到这条（手续费、
                     # 维持保证金、可用余额的毫秒级波动都会让它差一点点）。
                     _rule = bnc.rules("fut")
-                    _q1 = to_float(act.get("qty"))
+                    # 以实际发出的 qty_str 为基准缩量：以前用原始 qty（未取整）算，
+                    # 0.0129*0.95=0.012255 取整仍是 0.012，与首次发出量相同 → 必然再 -2019。
+                    _q1 = to_float(act.get("qty_str")) or to_float(act.get("qty"))
                     _px = (to_float(act.get("notional")) / _q1) if _q1 > 0 else 0.0
                     _q2 = float(fmt_qty(_q1 * 0.95, _rule["step"]))
                     _min_n = max(to_float(b.get("min_notional_usdt"), 20.0),
@@ -1716,9 +1743,17 @@ def sync_stop_order(cfg, bnc, snap, price):
     # ⚠ 以前这里和「空仓」合并处理，会顺手把已有止损单撤掉 —— 等于把仓位
     #   从「有保护」改成「裸奔」。现在：算不出价就一张都不动，只报警。
     if entry <= 0:
+        bad_side = [o for o in stops if str(o.get("side", "")).upper() != "BUY"]
         if stops:
             notes.append("⚠ 读到空头 %+.6f 但成本价为 0（交易所尚未刷新）→ 保留现有 %d 张止损单，本轮不调整"
                          % (amt, len(stops)))
+            # ⚠ 不能就此报成功：现有单可能是旧仓位残留（方向反 / 触发价过时），
+            #   以前只记 notes → errors 为空 → 不重读快照也不告警，旧单被当成有效保护。
+            #   写 errors 会触发 _sync_stop 等 2 秒重读快照再核对，仍读不到就告警。
+            errors.append("空头 %+.6f 但成本价为 0，无法核对现有 %d 张止损单%s → 请稍后重跑或手动确认"
+                          % (amt, len(stops),
+                             "（其中 %d 张方向不是 BUY，可能误加仓）" % len(bad_side)
+                             if bad_side else ""))
         else:
             errors.append("空头 %+.6f 但成本价为 0，算不出止损价 → 当前【无止损保护】，请到币安手动挂"
                           % amt)
@@ -1745,7 +1780,12 @@ def sync_stop_order(cfg, bnc, snap, price):
     keep, stale = None, []
     for o in stops:
         sp = to_float(o.get("stopPrice"))
+        owt = str(o.get("workingType") or "").upper()
+        # 触发基准也要匹配：配置从 MARK_PRICE 改成 CONTRACT_PRICE（或反之）后，
+        # 旧单触发价一样但基准不同 → 以前会当成「止损单已在」永不替换。
+        # 交易所没返回 workingType 字段时（空）按匹配处理，避免每天撤了重挂。
         if keep is None and not breached and str(o.get("side", "")).upper() == "BUY" \
+                and (not owt or owt == str(wt).upper()) \
                 and sp > 0 and abs(sp / want - 1.0) < 0.003:
             keep = o
         else:
@@ -1871,8 +1911,11 @@ def sync_stop_order(cfg, bnc, snap, price):
                 acts.append("撤销旧止损单 #%s（触发价 %s，已不匹配）"
                             % (o["orderId"], o.get("stopPrice")))
         except Exception as e:
-            # 撤不掉不影响新单已生效；下一轮还会再尝试，留个记录即可。
-            notes.append("⚠ 旧止损单 #%s 撤销失败（%s），下一轮重试" % (o["orderId"], e))
+            # ⚠ 旧单撤不掉不能只记 notes（那样 errors 为空 → 本轮报成功、写 last_live_bar）：
+            #   残留的 closePosition 旧单可能在错误价位触发（提前平仓），
+            #   必须写 errors 让 _sync_stop 判失败并告警，提醒人工撤销。
+            errors.append("旧止损单 #%s 撤销失败（%s）→ 请到币安手动撤销（新止损单已挂上）"
+                          % (o["orderId"], e))
     return acts, notes, errors
 
 
