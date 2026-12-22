@@ -972,6 +972,16 @@ def config_problems(cfg):
         bad.append("strategy.primary_set 快线必须小于慢线（当前 %s）——写反会让多空信号整体反转"
                    % (ps,))
 
+    # warmup：引擎用它作信号/ATR 的起始索引。0 会让 i=0 时 sig[-1]/bars[-1]
+    #   取到最后一根【未来】K 线，静默前视（_check_args 只挡 <0，漏了 0）。
+    try:
+        wu = int(s.get("warmup", 60))
+    except Exception:
+        wu = -1
+    if wu <= 0:
+        bad.append("strategy.warmup=%s 必须 >= 1：0 会让回测用最后一根未来K线开仓（前视偏差）"
+                   % (s.get("warmup"),))
+
     # 杠杆：1~3×（>3 多头爆仓线 -25%，历史验证会被打到）
     try:
         lev = float(b.get("leverage"))
@@ -1529,6 +1539,12 @@ def run_action(bnc, act, cfg):
             spent = max(to_float(st.get("cummulativeQuoteQty")),
                         to_float(r.get("cummulativeQuoteQty")))
             avg = (spent / filled) if filled else 0.0
+            # ⚠ 与合约分支(1506行)对齐：order_status 失败时会被吞成空字典 → filled=0，
+            #   旧代码无条件 return True，把「查不到成交」当成功，下游不拦截、账目对不上。
+            status_u = str(status).upper()
+            if filled <= 0 and status_u not in ("NEW", "PARTIALLY_FILLED"):
+                return False, oid, ("%s · 成交 0（订单状态与成交量不一致，已停止，"
+                                    "请到币安核对 #%s）" % (status, oid))
             return True, oid, "%s · 成交 %.6f @ %.2f" % (status, filled, avg)
 
         return False, "-", "未知动作 %s" % kind
@@ -1690,6 +1706,10 @@ def sync_stop_order(cfg, bnc, snap, price):
             return acts, notes, errors
         # 击穿 = 等价止损触发，必须像真平仓一样确认「确实成交」，
         # 不能只看返回就记成功（曾有分支下单返回但 0 成交，仓位还在却报平掉）。
+        # ⚠ filled 必须在 try 之前初始化：-2022 且仓位已空的分支不经过 try 内的赋值，
+        #   旧代码直接落到下面的 `if 0 < filled < ...` 会抛 UnboundLocalError，
+        #   被 _sync_stop 捕获后误报「止损对齐失败」，且跳过撤残留单 → 孤儿单留在账户。
+        filled = 0.0
         try:
             r = bnc.futures_market_order("BUY", qs, reduce_only=True)
             oid = r.get("orderId", "-")
@@ -1711,7 +1731,10 @@ def sync_stop_order(cfg, bnc, snap, price):
                 except Exception:
                     _left = None
                 if _left is not None and abs(_left) < 1e-9:
+                    # -2022 但仓位已空（多半是止损单先触发平掉了）→ 目标已达成。
+                    # filled 设为持仓量，让下面按「已平」走撤残留单分支。
                     oid = "-"
+                    filled = abs(amt)
                 else:
                     errors.append("止损击穿平仓被 -2022 拒绝且仓位仍在（%s）→ 请手动平仓"
                                   % ("%+.6f" % _left if _left is not None else "未知"))
@@ -1746,7 +1769,11 @@ def sync_stop_order(cfg, bnc, snap, price):
                 _cancel(o)
                 acts.append("撤销残留止损单 #%s（击穿平仓后清理）" % o["orderId"])
             except Exception as e:
-                notes.append("⚠ 残留止损单 #%s 撤销失败（%s），请手动核对" % (o["orderId"], e))
+                # ⚠ 必须写 errors：仓位已平掉，残留的 BUY closePosition 单若没撤掉，
+                #   下次重新开空后会在旧成本价误触发平仓。只记 notes 会让整轮报成功，
+                #   用户以为干净了，实际留着一张孤儿单（同挂单失败/击穿平仓失败都写 errors）。
+                errors.append("残留止损单 #%s 撤销失败（%s），请立即到币安手动撤销！"
+                              % (o["orderId"], e))
         notes.append("这等价于止损单触发。若下一根日线信号仍为空，会按新的成本价重新挂止损。")
         return acts, notes, errors
 

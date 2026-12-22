@@ -1857,7 +1857,11 @@ def main():
     argv = sys.argv[1:]
     no_mail = "--no-mail" in argv
     no_trade = "--no-trade" in argv
-    live = "--live" in argv
+    # ⚠ 必须区分「显式 --live」和「auto_live 自动置位的 live」：
+    #   pending（未参与）时只拦 cron 的自动下单，不能拦用户主动跑的 --live。
+    #   两者在下面会被合并进同一个 live 变量，所以这里单独留一份来源标记。
+    explicit_live = "--live" in argv
+    live = explicit_live
     refresh = "--refresh" in argv
     reset = "--reset-state" in argv
     force_mail = "--force-mail" in argv
@@ -2194,12 +2198,16 @@ def main():
     #   以前这里漏了 pending 检查 → 邮件说「本轮不参与」，cron 却照常开仓，前后矛盾：
     #   用户看着邮件以为没下单，账户里却多了仓位。现在下单闸必须同时满足 not pending。
     #   翻转判定在 [4/6] 那段（pos["dir"] != old → pending 置 False），到这儿已是最新值。
-    #   手动 --live（用户主动双击一键下单）不受此限 —— 只拦 cron 的 auto_live 自动路径。
+    #   ⚠ 只拦 cron 的 auto_live 自动路径；用户显式 --live（手动强制进场）不受此限。
+    #   explicit_live 是命令行 --live 的原始标记，auto_live 置位的 live 不带它。
     live_enabled = (_enabled_ok and bool(live) and not block_live and bnc is not None
-                    and not pending)
-    if _enabled_ok and live and pending:
+                    and (not pending or explicit_live))
+    if _enabled_ok and live and pending and not explicit_live:
         log("[6/6] 尚未参与：当前这段历史行情不算你的，等信号翻转后按本金进场 → "
             "本轮不下单（只发计划）。")
+    if _enabled_ok and live and pending and explicit_live:
+        log("[6/6] ⚠ 手动 --live 强制进场：当前仍是未参与状态，但你显式要求下单 → "
+            "按真实账户执行（等信号翻转的自动保护仅对 cron 生效）。")
     if _enabled_ok and live and block_live:
         log("[6/6] %s，已跳过真实下单（只给计划）"
             % ("数据滞后 %.1f 天" % lag_days if stale else "价格疑似错位"))
@@ -2262,8 +2270,10 @@ def main():
 
     if no_mail:
         ok, info = False, "已跳过（--no-mail）"
-    elif st["mail_only_on_change"] and not changes:
-        ok, info = False, "已跳过（信号未变）"
+    # ⚠ --force-mail 必须能穿透「只在变仓时发信」：否则用户显式要求强发却被静默吞掉，
+    #   和下面 dup 分支已用 `not force_mail` 的处理保持一致。
+    elif st["mail_only_on_change"] and not changes and not force_mail:
+        ok, info = False, "已跳过（信号未变；要强发请加 --force-mail）"
     elif dup:
         ok, info = False, ("已跳过（%s 这根日线已经发过邮件，防重复；要强发请加 --force-mail）"
                            % res["bar_date"])

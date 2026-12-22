@@ -464,7 +464,12 @@ def regime_long(bars, sig, ma=None):
     m = sma(c, int(ma))
     out = list(sig)
     for i in range(len(bars)):
-        if m[i] != m[i] or (sig[i] > 0 and c[i] <= m[i]):    # NaN 自检
+        # ⚠ 只约束【多头】：SMA 未就绪（NaN，前 ma 根）时不能把做空信号一起清零。
+        #   旧代码 `if m[i]!=m[i] or (...)` 无条件 out[i]=0，在 ma>warmup 的参数扫描里
+        #   把 NaN 区的空头也干掉，扭曲参数敏感性结论（当前 ma=50<warmup=60 不触发）。
+        if sig[i] <= 0:
+            continue                       # 空仓/做空原样保留，不受均线过滤
+        if m[i] != m[i] or c[i] <= m[i]:    # NaN 自检 + 多头在均线下方 → 置 0
             out[i] = 0
     return out
 
@@ -1374,8 +1379,13 @@ def main():
             # 当前 long_leg="fut"，多头走合约，应付 FUT_FEE + 每日资金费；
             # 旧代码无条件用 SPOT_FEE(0.1%) 且漏资金费，让固定本金行的浮盈偏小。
             if LONG_ON_FUT:
-                return q * (cpx - e_px) - q * (cpx + e_px) * FUT_FEE + q * cpx * FUNDING_D * days
+                # ⚠ 合约多头【付】资金费（−），空头【收】（+）。
+                # 引擎权威口径：fund_acc += pos*units*c*funding_d，平仓 pnl 里 −fund_acc；
+                # 与 btc_monitor._upnl 的多头 −fg / 空头 +fg 必须一致。
+                # 旧代码多头写成 +FUNDING_D，把支出当收入，固定本金行浮盈被系统性高估。
+                return q * (cpx - e_px) - q * (cpx + e_px) * FUT_FEE - q * cpx * FUNDING_D * days
             return q * cpx * (1 - SPOT_FEE) - q * e_px * (1 + SPOT_FEE)
+        # 合约空头：收资金费（+fg）
         return q * (e_px - cpx) - q * cpx * FUT_FEE + q * cpx * FUNDING_D * days
 
     cur_upnl = _cur_upnl(sig)
