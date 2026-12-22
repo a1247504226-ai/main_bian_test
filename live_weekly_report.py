@@ -150,13 +150,20 @@ class SharedWeightBook:
         except Exception:
             pass
 
-    def gate(self, weight, timeout=180):
-        """发请求前等共享权重回落到软上限以下；超时则报错跳过，绝不硬撞限流。"""
+    def gate(self, weight, timeout=180, srv_weight=0, srv_at=0.0):
+        """发请求前等共享权重回落到软上限以下；超时则报错跳过，绝不硬撞限流。
+
+        srv_weight 是币安 X-MBX-USED-WEIGHT-1M 按【整个出口 IP】报的真实值，
+        与两 bot 的 _w_wait 一致，取 max(本地账本, 服务端头)——
+        这样即便 btc_strategy 等未入账本的脚本刷高权重，也能看见并退让。
+        快照超过 60 秒视为过期（窗口已滚走），不再参与决策。
+        """
         deadline = time.time() + timeout
         waited = 0
         while True:
             now = time.time()
-            used = self.read(now)
+            srv = srv_weight if (srv_weight and now - srv_at < 60) else 0
+            used = max(self.read(now), srv)
             if used + weight <= WEIGHT_SOFT_LIMIT:
                 return
             if now >= deadline:
@@ -173,6 +180,7 @@ class Binance:
         self.offset = 0
         self.wb = SharedWeightBook()
         self._srv_weight = 0
+        self._srv_at = 0.0
         try:
             srv = self.get("/fapi/v1/time", signed=False)["serverTime"]
             self.offset = srv - int(time.time() * 1000)
@@ -181,7 +189,8 @@ class Binance:
 
     def get(self, path, params=None, signed=True):
         w = _ENDPOINT_WEIGHT.get(path, 5)   # 未知端点保守按 5 计
-        self.wb.gate(w)
+        # 服务端权重头是上次请求的快照，超过 60 秒视为过期（窗口已滚走）
+        self.wb.gate(w, srv_weight=self._srv_weight, srv_at=self._srv_at)
         p = dict(params or {})
         if signed:
             p["timestamp"] = int(time.time() * 1000) + self.offset
@@ -196,6 +205,7 @@ class Binance:
         with self.opener.open(req, timeout=20) as r:
             try:
                 self._srv_weight = int(r.headers.get("X-MBX-USED-WEIGHT-1M", "0") or 0)
+                self._srv_at = time.time()
             except Exception:
                 self._srv_weight = 0
             data = json.load(r)
