@@ -668,22 +668,26 @@ class Executor:
             _max_fund = float(getattr(self, "max_funding_rate_pct", 0.1) or 0)
             if _max_fund > 0 and self.strict_price_check:
                 try:
-                    _fr = self.c.get_funding_rate(sym)  # 小数，如 -0.00257
-                    _fr_pct = _fr * 100
-                    if abs(_fr_pct) > _max_fund:
-                        # 只拦逆费率方向：负费率禁开多、正费率禁开空。
-                        # 顺方向的单照常放行（还能收资金费）。
-                        _adverse = (_fr < 0 and direction == "long") or (_fr > 0 and direction == "short")
-                        if _adverse:
-                            log.warning("🚫 %s 资金费率方向不利：%.4f%%/轮 > %.3f%%，"
-                                        "拒绝%s（%s）", sym, _fr_pct, _max_fund,
-                                        "开多" if direction == "long" else "开空",
-                                        "负费率禁开多" if _fr < 0 else "正费率禁开空")
-                            return OrderResult(False, sym, direction,
-                                               error=f"资金费率 {_fr_pct:.4f}% 逆方向，拒绝开仓")
-                        else:
-                            log.info("%s 资金费率 %.4f%% 与方向一致（顺费率，可收资金费），放行",
-                                     sym, _fr_pct)
+                    _fr = self.c.get_funding_rate(sym)  # 小数，如 -0.00257；None=读取失败
+                    if _fr is None:
+                        log.warning("%s 资金费率读取失败（接口无数据），"
+                                    "跳过该过滤（不拒单）", sym)
+                    else:
+                        _fr_pct = _fr * 100
+                        if abs(_fr_pct) > _max_fund:
+                            # 只拦逆费率方向：负费率禁开多、正费率禁开空。
+                            # 顺方向的单照常放行（还能收资金费）。
+                            _adverse = (_fr < 0 and direction == "long") or (_fr > 0 and direction == "short")
+                            if _adverse:
+                                log.warning("🚫 %s 资金费率方向不利：%.4f%%/轮 > %.3f%%，"
+                                            "拒绝%s（%s）", sym, _fr_pct, _max_fund,
+                                            "开多" if direction == "long" else "开空",
+                                            "负费率禁开多" if _fr < 0 else "正费率禁开空")
+                                return OrderResult(False, sym, direction,
+                                                   error=f"资金费率 {_fr_pct:.4f}% 逆方向，拒绝开仓")
+                            else:
+                                log.info("%s 资金费率 %.4f%% 与方向一致（顺费率，可收资金费），放行",
+                                         sym, _fr_pct)
                 except Exception as e:
                     log.warning("%s 资金费率读取失败(%s)，跳过该过滤", sym, e)
 

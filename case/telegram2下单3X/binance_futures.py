@@ -1536,18 +1536,23 @@ class BinanceFutures:
             log.debug("查询 algo 挂单失败: %s", e)
         return orders
 
-    def get_funding_rate(self, symbol: str) -> float:
+    def get_funding_rate(self, symbol: str) -> Optional[float]:
         """当前资金费率（每 8 小时结算一次，premiumIndex.lastFundingRate）。
         与 get_mark_price 共用 premiumIndex 接口（权重 1），单独取也只 1 权重。
-        拿不到返回 0.0（调用方只告警不拒单，避免接口抖动漏单）。
+        拿不到返回 None（调用方告警后跳过该过滤，不拒单，避免接口抖动漏单）。
+        2026-12-22：以前吞异常返回 0.0，调用方 except 永远不触发 → 失败时
+        既不告警也不拦截，静默放行；返回 None 让调用方能明确区分「费率 0%」
+        与「读取失败」。
         """
         sym = symbol.upper()
         try:
             data = self._request("GET", "/fapi/v1/premiumIndex",
                                  {"symbol": sym}, signed=False)
-            return float(data.get("lastFundingRate", 0) or 0)
+            if not isinstance(data, dict) or data.get("lastFundingRate") in (None, ""):
+                return None
+            return float(data["lastFundingRate"])
         except Exception:
-            return 0.0
+            return None
 
     def get_mark_price(self, symbol: str, force: bool = False) -> float:
         """标记价，带 3 秒缓存：同一币短时间反复查（开仓+挂单校验）不重复打 API。
