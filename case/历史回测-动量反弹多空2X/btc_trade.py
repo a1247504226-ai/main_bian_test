@@ -240,7 +240,7 @@ def load_trade_state():
     if not os.path.exists(TRADE_STATE):
         return {}
     try:
-        with open(TRADE_STATE, encoding="utf-8") as f:
+        with open(TRADE_STATE, encoding="utf-8-sig") as f:
             d = json.load(f)
         # 合法 JSON 但顶层不是对象（如 [] / "x" / 123）→ 下游 .get() 会崩在动作生成前。
         # 按损坏处理、当空状态（安全方向：当天不下单，靠对账自愈）。
@@ -319,7 +319,7 @@ def send_trade_alert(cfg, kind, title, lines, bar_date="", level="error"):
         sig = "%s|%s|%s" % (_env, kind, bar_date or "")
         st = {}
         try:
-            with open(ALERT_STATE, encoding="utf-8") as f:
+            with open(ALERT_STATE, encoding="utf-8-sig") as f:
                 st = json.load(f)
             if not isinstance(st, dict):
                 st = {}
@@ -959,6 +959,21 @@ def config_problems(cfg):
     b = cfg.get("binance") or {}
     s = cfg.get("strategy") or {}
 
+    # NaN/Inf 会绕过所有「<= 0 / > 上限」比较（NaN 与任何数比较恒为 False）→
+    # 必须显式查有限性，否则 short_stop=NaN 会让空头止损被静默关闭。
+    for key, val in (("leverage", b.get("leverage")),
+                     ("exposure_cap", s.get("exposure_cap")),
+                     ("short_stop", s.get("short_stop")),
+                     ("margin_use_ratio", b.get("margin_use_ratio", 0.995)),
+                     ("vt", s.get("vt")),
+                     ("atr_n", s.get("atr_n"))):
+        try:
+            fv = float(val)
+        except Exception:
+            continue
+        if not math.isfinite(fv):
+            bad.append("%s=%r 不是有限数字（NaN/Inf 会让所有大小比较失效）" % (key, val))
+
     # 布尔开关：合法值 = 真 bool / 大小写不敏感的 true,false,yes,no,1,0,on,off 字符串 / 数字 1,0。
     # 重点拦 "maybe" 之类——strict_bool 会按「关闭」兜底，但用户本意可能是开，必须提示。
     # 注意 "false"/"true" 带引号也能被 strict_bool 正确解析，属合法，不该拦。
@@ -1025,6 +1040,23 @@ def config_problems(cfg):
     if ss <= 0:
         bad.append("strategy.short_stop=%s：空头没有止损保护（仓位会裸奔）；"
                    "确要关闭请先把策略改为多头专用并确认风险" % s.get("short_stop"))
+
+    # 波动率目标：0/负数 → 敞口恒为 0，策略静默永不开仓
+    try:
+        vt = float(s.get("vt"))
+    except Exception:
+        vt = 0.0
+    if not (vt > 0):
+        bad.append("strategy.vt 必须 > 0（当前 %s）：0 会让敞口恒为 0，策略静默不开仓"
+                   % s.get("vt"))
+
+    # ATR 窗口：必须 >= 1 的整数
+    try:
+        an = int(s.get("atr_n", 0))
+    except Exception:
+        an = 0
+    if an < 1:
+        bad.append("strategy.atr_n 必须是 >= 1 的整数（当前 %s）" % s.get("atr_n"))
 
     # 保证金占用比例：1.0 会被 clamp 到 0.999，这里直接提示配置错误
     try:
@@ -2264,6 +2296,15 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
 
 def main():
     argv = sys.argv[1:]
+    # ⚠ 未知参数必须报错退出：--testnet=1 / --no-trad 这类拼写会静默失效，
+    #   导致「以为在测试网/以为禁止下单」实际连主网真下单。
+    _known = {"--live", "--force", "--status", "--testnet", "--no-trade",
+              "--rebalance", "--refresh"}
+    _bad = M._unknown_args(argv, _known)
+    if _bad:
+        M.log("✘ 无法识别的参数：%s" % " ".join(_bad))
+        M.log("  可用参数：--live --force --status --testnet --no-trade --rebalance --refresh")
+        return 2
     live_flag = "--live" in argv
     force = "--force" in argv
     status_only = "--status" in argv

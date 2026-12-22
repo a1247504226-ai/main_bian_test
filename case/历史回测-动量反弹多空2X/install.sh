@@ -52,7 +52,13 @@ if [ "${1:-}" = "--uninstall" ]; then
     TMP="$(mktemp 2>/dev/null || echo "/tmp/btc_cron.$$")"
     read_crontab_safe "$TMP" || { rm -f "$TMP"; exit 1; }
     BEFORE="$(wc -l < "$TMP")"
-    grep -v "$CRON_TAG" "$TMP" | crontab - || true
+    # 同时清掉不带 TAG、但直接调 btc_monitor.py 的旧行（按手册手写的），否则卸载后
+    # 旧定时任务还留着，auto_live 会继续真下单。写入失败必须报错，不能谎报已移除。
+    if ! { grep -v "$CRON_TAG" "$TMP" | grep -v 'btc_monitor\.py'; } | crontab -; then
+        rm -f "$TMP"
+        say " ✘ 写入 crontab 失败（没有权限或 crontab 异常），原定时任务未移除"
+        exit 1
+    fi
     AFTER="$(crontab -l 2>/dev/null | wc -l)"
     rm -f "$TMP"
     say " ✔ 已移除（crontab 行数 $BEFORE -> $AFTER）"
@@ -154,7 +160,13 @@ CRON_LINE="$CRON_MIN $CRON_HOUR * * * cd '$DIR' && '$PY' btc_monitor.py >> '$DIR
 TMP="$(mktemp 2>/dev/null || echo "/tmp/btc_cron.$$")"
 read_crontab_safe "$TMP" || { rm -f "$TMP"; exit 1; }
 BEFORE="$(wc -l < "$TMP")"
-{ grep -v "$CRON_TAG" "$TMP"; echo "$CRON_LINE"; } | crontab -
+# 写入失败必须报错退出：以前 `| crontab -` 不检查退出码，失败仍打印「✔ 已写入」，
+# 结果定时任务根本没装、检测与止损维护全停。同时清掉无 TAG 的旧 btc_monitor.py 行防重复。
+if ! { grep -v "$CRON_TAG" "$TMP" | grep -v 'btc_monitor\.py'; echo "$CRON_LINE"; } | crontab -; then
+    rm -f "$TMP"
+    say " ✘ 写入 crontab 失败（没有权限或 crontab 异常），定时任务未安装"
+    exit 1
+fi
 AFTER="$(crontab -l 2>/dev/null | wc -l)"
 rm -f "$TMP"
 say " ✔ 已写入 crontab（行数 $BEFORE -> $AFTER）"

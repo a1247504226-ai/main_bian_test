@@ -121,7 +121,7 @@ DEFAULT_CFG = {
         #   否则误删配置文件后全新安装会生成另一套策略：邮件按全仓2×写、
         #   实际演练却按逐仓1×跑，用户完全看不出口径变了。
         "symbol": "BTCUSDT", "leverage": 2, "margin_type": "CROSSED",
-        "long_leg": "fut", "auto_live": False, "auto_stop_order": True,
+        "auto_live": False, "auto_stop_order": True,
         "stop_working_type": "MARK_PRICE",
         "min_notional_usdt": 20.0,
         # 持仓期间要不要按当日波动率调仓。默认 False = 只在进场那天定名义，
@@ -134,6 +134,9 @@ DEFAULT_CFG = {
     },
     "strategy": {
         "symbol": "BTCUSDT", "vt": 0.06, "exposure_cap": 2.0, "atr_n": 14,
+        # 多头载体：btc_strategy 读的是 strategy.long_leg（以前默认值错放在
+        # binance 段里 → 配置缺字段时改了也没人认）。
+        "long_leg": "fut",
         "regime_ma": 50,          # 只约束多头：收盘价 > SMA(regime_ma) 才允许做多；0 = 关闭
         "warmup": 60, "cache_max_age_hours": 1,
         "base_capital_usdt": 1000.0,
@@ -206,6 +209,29 @@ def strict_bool(v, name="开关", default=False):
     return default
 
 
+def _unknown_args(argv, known, value_flags=()):
+    """
+    返回 argv 里无法识别的参数。
+
+    为什么必须校验：参数是按 `"--xxx" in argv` 精确匹配的，拼错/带等号
+    （--testnet=1、--no-trad）会被静默忽略 → 用户以为在测试网或以为禁止下单，
+    实际连主网真下单。宁可报错退出，也不能猜。
+    value_flags 是「后面跟一个取值」的参数（如 --json <路径>），其取值不算未知。
+    """
+    bad, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+            continue
+        if a in value_flags:
+            skip = True
+            continue
+        if a in known:
+            continue
+        bad.append(a)
+    return bad
+
+
 def deep_merge(base, over):
     out = dict(base)
     for k, v in (over or {}).items():
@@ -223,7 +249,9 @@ def load_config():
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(DEFAULT_CFG, f, ensure_ascii=False, indent=2)
         return DEFAULT_CFG
-    with open(CONFIG_PATH, encoding="utf-8") as f:
+    # utf-8-sig：记事本「UTF-8 带 BOM」保存的配置/状态也能读，普通 UTF-8 不受影响。
+    # 用 utf-8 读带 BOM 的 JSON 会抛 "Unexpected UTF-8 BOM"，monitor 直接退出 2。
+    with open(CONFIG_PATH, encoding="utf-8-sig") as f:
         user = json.load(f)
     return deep_merge(DEFAULT_CFG, user)
 
@@ -231,7 +259,7 @@ def load_config():
 def load_state():
     if os.path.exists(STATE_PATH):
         try:
-            with open(STATE_PATH, encoding="utf-8") as f:
+            with open(STATE_PATH, encoding="utf-8-sig") as f:
                 st = json.load(f)
             if not isinstance(st, dict):
                 # 顶层不是对象（被人手改成数组/字符串/数字）→ 后面 state.get 会
@@ -576,6 +604,22 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
                         "just_closed": True,
                     }
                     recent.append(just_closed)
+                    # ⚠ 这笔刚平仓也要计入「已实现 / 笔数 / 胜率 / 盈亏比」：
+                    #   以前只 append 到 recent（和滚仓链），固定本金口径的 realized、
+                    #   closed_n、wins 全漏掉它 → 邮件笔数/胜率/盈亏比漏最后一笔，
+                    #   账户现值也少这一笔（浮盈归零了却不进已实现，钱凭空消失）。
+                    _pnl_fixed = _p2 * s2
+                    realized += _pnl_fixed
+                    closed_n += 1
+                    if _p2 > 0:
+                        wins += 1
+                        gross_win += _p2
+                    else:
+                        gross_loss += -_p2
+                    win_rate = (wins / closed_n) if closed_n else 0.0
+                    _losses = closed_n - wins
+                    pl_ratio = ((gross_win / wins) / (gross_loss / _losses)
+                                if (wins and _losses and gross_loss) else 0.0)
             except Exception as e:
                 log("      （补算刚平仓那笔失败：%s）" % e)
 
@@ -1580,7 +1624,9 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
 
 def send_mail(cfg, subject, html):
     em = cfg["email"]
-    if not em["enabled"]:
+    # ⚠ 必须 strict_bool：配置写成字符串 "false" 时 bool("false")==True →
+    #   想关邮件却照发 / 想关 SSL 却走明文 STARTTLS。
+    if not strict_bool(em.get("enabled"), "email.enabled", default=False):
         return False, "邮件未启用（email.enabled = false）"
     # to 偶尔会被手改成一个字符串而不是列表：", ".join("a@b.com") 会拆成
     # "a, @, b, ., c, o, m"，收件人全是乱字符号。这里统一规整成列表。
@@ -1603,7 +1649,7 @@ def send_mail(cfg, subject, html):
         delivered = False
         try:
             ctx = ssl.create_default_context()
-            if em["use_ssl"]:
+            if strict_bool(em.get("use_ssl"), "email.use_ssl", default=True):
                 # local_hostname 必须给：本机主机名含中文会让 EHLO 以 ascii 编码失败
                 s = smtplib.SMTP_SSL(em["server"], int(em["port"]), timeout=25,
                                      local_hostname="localhost", context=ctx)
@@ -1863,6 +1909,17 @@ def doctor():
 # ==============================================================================
 def main():
     argv = sys.argv[1:]
+    # ⚠ 未知参数必须报错退出：--testnet=1 / --no-trad 这类拼写会静默失效，
+    #   导致「以为在测试网/以为禁止下单」实际连主网真下单。
+    #   silent 是每日策略检测.bat 透传的（bat 自己用它跳过 pause），这里放行。
+    _known = {"--no-mail", "--no-trade", "--live", "--refresh", "--reset-state",
+              "--force-mail", "--testnet", "--doctor", "silent"}
+    _bad = _unknown_args(argv, _known, ("--json", "--dump-html"))
+    if _bad:
+        log("✘ 无法识别的参数：%s" % " ".join(_bad))
+        log("  可用参数：--live --no-trade --no-mail --testnet --force-mail --refresh "
+            "--reset-state --doctor --json <路径> --dump-html <路径>")
+        return 2
     no_mail = "--no-mail" in argv
     no_trade = "--no-trade" in argv
     # ⚠ 必须区分「显式 --live」和「auto_live 自动置位的 live」：
@@ -2296,7 +2353,8 @@ def main():
         ok, info = False, "已跳过（--no-mail）"
     # ⚠ --force-mail 必须能穿透「只在变仓时发信」：否则用户显式要求强发却被静默吞掉，
     #   和下面 dup 分支已用 `not force_mail` 的处理保持一致。
-    elif st["mail_only_on_change"] and not changes and not force_mail:
+    elif strict_bool(st.get("mail_only_on_change"), "strategy.mail_only_on_change",
+                     default=False) and not changes and not force_mail:
         ok, info = False, "已跳过（信号未变；要强发请加 --force-mail）"
     elif dup:
         ok, info = False, ("已跳过（%s 这根日线已经发过邮件，防重复；要强发请加 --force-mail）"

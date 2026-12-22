@@ -149,7 +149,7 @@ def _apply_monitor_config():
     if not os.path.exists(CFG_PATH):
         return
     try:
-        with open(CFG_PATH, encoding="utf-8") as f:
+        with open(CFG_PATH, encoding="utf-8-sig") as f:
             d = json.load(f)
     except Exception as e:
         log("  ⚠ monitor_config.json 解析失败（%s），本次改用内置默认参数" % e)
@@ -197,15 +197,22 @@ def _apply_monitor_config():
     SHORT_STOP = _stop(s, "short_stop", SHORT_STOP)
     LONG_STOP = _stop(s, "long_stop", LONG_STOP)
     # 多头载体：config 里 long_leg="fut" 或 long_on_fut=true 都认（前者更直观）
+    # long_leg 兼容写在 strategy 或 binance 段（DEFAULT_CFG 曾错放在 binance）。
     _ll = s.get("long_leg")
+    if _ll is None:
+        _ll = b.get("long_leg")
     if isinstance(_ll, str):
         LONG_ON_FUT = _ll.strip().lower() in ("fut", "futures", "contract", "合约")
     _lof = s.get("long_on_fut")
     if _lof is not None:
-        try:
-            LONG_ON_FUT = bool(_lof)
-        except (TypeError, ValueError):
-            pass
+        # ⚠ 不能 bool("false")→True：字符串 "false" 会把多头静默切到合约腿
+        if isinstance(_lof, str):
+            LONG_ON_FUT = _lof.strip().lower() in ("true", "yes", "1", "on")
+        else:
+            try:
+                LONG_ON_FUT = bool(_lof)
+            except (TypeError, ValueError):
+                pass
     ps = s.get("primary_set")
     if isinstance(ps, (list, tuple)) and len(ps) == 2:
         try:
@@ -1553,7 +1560,9 @@ def main():
     log("   7) 资金：%.0f U 起步 → 固定本金口径 %.0f U（%.2f×），滚仓口径 %.0f U（%.2f×）"
         % (CAPITAL, fixed + cur_upnl, (fixed + cur_upnl) / CAPITAL,
            r["equity"][-1], r["equity"][-1] / CAPITAL))
-    log("   8) 自检：独立重放与引擎逐日一致，未发现前视偏差")
+    log("   8) 自检：%s"
+        % ("独立重放与引擎逐日一致，未发现前视偏差" if (ok_eq and ok_tr)
+           else "未通过！两处实现出现分歧，请检查引擎逻辑（见第 8 步明细）"))
     log("")
     log(" 免责：以上为历史回测，不是收益承诺。加密资产波动极大，务必先小资金验证。")
     hr()
