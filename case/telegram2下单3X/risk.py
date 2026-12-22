@@ -76,6 +76,9 @@ class RiskManager:
                         self._accounted.add(_k)
         except Exception:
             pass
+        # 2026-12-22：启动即做一次跨日处理（熔断休整判定 + 落盘）。
+        # 必须在 _accounted 加载之后，否则恢复时 _save 会用空 key 覆盖磁盘。
+        self._ensure_today()
 
     # ---------------- 持久化 ----------------
     def _load(self) -> DailyStats:
@@ -87,24 +90,10 @@ class RiskManager:
                 st = DailyStats(**{k: v for k, v in d.items()
                                    if k in DailyStats.__dataclass_fields__})
                 if st.day != today:
-                    # 2026-12-22：熔断休整规则（用户口径）——
-                    # 触发当天 + 隔天休整不下单，后天（第3天）自动恢复。
-                    # 旧版「永不自动解除、必须人工 resume」会让 bot 停摆数天（tg2 卡了3天半）。
-                    _hd = getattr(st, "halt_date", "") or ""
-                    if st.halted and self._rest_days_passed(_hd, today):
-                        log.info("✅ 熔断休整期已满（触发日 %s，今日 %s），"
-                                 "自动恢复下单，连亏计数清零",
-                                 _hd or "旧格式", today)
-                        return DailyStats(day=today)   # 全新状态=未熔断
-                    # 休整期未满：跨日重置日内数字，但保留熔断状态与触发日
-                    log.info("跨日，重置日内统计（熔断状态%s保留，触发日 %s）",
-                             "已" if st.halted else "无", _hd or "-")
-                    fresh = DailyStats(day=today)
-                    fresh.halted = st.halted
-                    fresh.halt_reason = st.halt_reason
-                    fresh.consecutive_losses = st.consecutive_losses
-                    fresh.halt_date = _hd
-                    return fresh
+                    # 2026-12-22：跨日只把原始状态（含 halt_date）读进来，
+                    # 熔断休整判定统一交给 __init__ 之后调用的 _ensure_today()
+                    # 处理并落盘 —— 避免两处各判一次、其中一处忘了写盘。
+                    return st
                 return st
             except Exception as e:
                 # 2026-12-01：状态文件损坏 → 熔断状态丢失 → 重启后可绕过风控
