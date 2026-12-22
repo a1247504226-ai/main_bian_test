@@ -522,27 +522,31 @@ class Trader:
             self.stats["skip"] += 1
             return
 
-        # 2026-12-18（用户口径，tg2）：补仓仍无条件跳过；轻仓不再跳过，
-        # 统一按 10% 保证金开仓，且不占 max_open_positions 的 2 个槽位。
-        # 简繁统一：所有中文关键词匹配都用归一化文本（繁体→简体），
-        # 配置只需写简体；旧版用 ev.raw 匹配简体词 → 频道写「輕倉」漏拦。
+        # 2026-12-18：简繁统一——所有中文关键词匹配都用归一化文本。
+        # 旧版用 ev.raw（繁体原文）匹配配置里的简体词 → 频道写「輕倉/補倉」漏拦。
+        # _clean() 会把繁体转简体（輕倉→轻仓、補倉→补仓），配置只需写简体。
         _norm = sp._clean(ev.raw or "")
-        if self.cfg.skip_keywords:
+        # 轻仓信号优先豁免：含 light_keywords（如「轻仓」）的票不跳过，
+        # 改用小仓位尝试。轻仓消息常同时带「补仓」（预留补仓位），
+        # 所以必须先判轻仓，否则会被 skip_keywords 里的「补仓」误跳。
+        light_words = self.cfg.light_keywords or []
+        is_light = any(k in _norm for k in light_words)
+        # 2026-12-10：频道大量写「1%的仓位去尝试」「仓位：3%」而不写
+        # 「轻仓」两字。补正则：只要出现「N%仓位/仓位：N%」就算轻仓。
+        if not is_light:
+            import re as _re_l
+            is_light = bool(_re_l.search(
+                r"\d+\s*%[^。！\n]{0,8}仓位|仓位[^。！\n]{0,8}\d+\s*%",
+                _norm))
+
+        # 含「补仓」等非轻仓排除词的票跳过：需要人工判断补仓时机，自动化跟不了
+        if not is_light and self.cfg.skip_keywords:
             hit = [k for k in self.cfg.skip_keywords if k in _norm]
             if hit:
                 log.info("跳过 %s（信号含排除词 %s）：%s",
                          sym, hit, ev.raw[:60].replace("\n", " "))
                 self.stats["ignore"] += 1
                 return
-
-        light_words = self.cfg.light_keywords or []
-        is_light = any(k in _norm for k in light_words)
-        # 2026-12-10：频道大量写「1%的仓位去尝试」「仓位：3%」这类仍按 light 小仓位处理。
-        if not is_light:
-            import re as _re_l
-            is_light = bool(_re_l.search(
-                r"\d+\s*%[^。！\n]{0,8}仓位|仓位[^。！\n]{0,8}\d+\s*%",
-                _norm))
 
         # 挂单（限价）信号：频道给的「分批进场：3.13-3.08」是挂单区间，
         # 市价开仓会开在当前价、可能远离区间，默认跳过

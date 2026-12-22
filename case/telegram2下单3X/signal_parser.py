@@ -733,7 +733,7 @@ def parse(text: str) -> ParsedEvent:
     if not symbol:
         _clear = any(k in t for k in (
             "已平仓", "平仓了", "出局", "跑了", "成本出了", "成本出来",
-            "成本走了", "成本出", "扫保本", "已离场", "离场", "保本离场",
+            "成本走了", "成本附近", "成本出", "扫保本", "已离场", "离场", "保本离场",
             "全平", "清仓", "扫损"))
         _advice = any(k in t for k in ADVICE_WORDS)
         _describe = any(k in t for k in DESCRIBE_WORDS)

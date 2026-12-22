@@ -436,7 +436,6 @@ class Trader:
             # cur.upper() 之类的调用就会 AttributeError。返回 ""（未知=无仓语义）。
             log.debug("查询 %s 持仓失败: %s", sym, e)
             return ""
-            return ""
 
     def _open_positions(self):
         """账户当前所有未平仓位（不限币种）
@@ -756,16 +755,19 @@ class Trader:
                 log.info("止盈止损指定 %s 但没有待更新仓位，忽略", ev.symbol)
                 self.stats["ignore"] += 1
                 return
-            # 带币种也要过价位校验（与 ch2 一致，2026-11-20 复盘）：
-            # 频道会在一条消息里夹带另一个币的价位簇，不校验会覆盖兜底保护
+            # 用户 2026-11-19 复盘发现的 bug：带币种的 TPSL 以前直接采用，
+            # 不过价位校验。历史回放里 BREV@0.10089 收到 TP 0.633 / SL 0.5042
+            # （频道把别的币价位簇写在同一条消息里），错误 amend 覆盖兜底保护，
+            # 止损挂到 5 倍远的位置 = 实质裸仓，且有仓未平规则会锁死账户。
+            # 带币种也要校验方向/距离，不通过宁可保留 7%/5% 兜底。
             if not self._price_fits(pending.get(ev.symbol) or {}, ev):
                 log.warning("止盈止损指定 %s，但价位与入场价不匹配"
-                            "（tp=%s sl=%s），拒绝 amend，保留兜底",
+                            "（tp=%s sl=%s），拒绝 amend，保留兜底保护",
                             ev.symbol, ev.tp, ev.sl)
                 self.ex._critical(
                     f"⚠️ {ev.symbol} 的止盈止损价位与入场价不符"
                     f"（TP {ev.tp} / SL {ev.sl}），已拒绝改单，"
-                    f"当前仍是兜底保护。请手动确认价位。",
+                    f"当前仍是 7%/5% 兜底保护。请手动确认价位。",
                     key=f"tpsl_badprice_{ev.symbol}")
                 self.stats["ignore"] += 1
                 return
@@ -790,10 +792,12 @@ class Trader:
                     log.warning("止盈止损价位与 %s 的入场价不匹配（tp=%s sl=%s），"
                                 "拒绝 amend，保留兜底保护",
                                 target, ev.tp, ev.sl)
+                    # 固定 key：同一币连续收到多个别的币的错价位时，
+                    # 告警只发一次，不刷屏（日志仍每次都记）
                     self.ex._critical(
                         f"⚠️ {target} 收到无币种止盈止损，价位与入场价不符"
-                        f"（TP {ev.tp} / SL {ev.sl}），已拒绝改单，"
-                        f"当前仍是兜底保护。请手动确认价位。",
+                        f"（最近一次 TP {ev.tp} / SL {ev.sl}），已拒绝改单，"
+                        f"当前仍是 7%/5% 兜底保护。请手动确认价位。",
                         key=f"tpsl_badprice_{target}")
                     self.stats["ignore"] += 1
                     return
@@ -2124,9 +2128,12 @@ async def run_live(cfg: Config, trader: Trader):
         print(f"   当前目录：{os.getcwd()}")
         if found:
             print(f"   目录里已有的 session：{found}")
-            print(f"   → 把 .env.bot 里的 TG_SESSION 改成 {found[0][:-len('.session')]}")
+            print("   ⚠️ 如果它是另一个频道的登录态，千万不要复用 —— 同一个 auth key")
+            print("      在两处使用，Telegram 会判定 AuthKeyDuplicated 并永久作废该 key")
+            print(f"   → 请先跑：python tg_login.py（生成独立的 {cfg.tg_session}.session）")
         else:
             print("   目录里没有任何 .session 文件")
+            print(f"   → 先跑一次：python tg_login.py（生成 {cfg.tg_session}.session）")
         sys.exit(1)
 
     listener = TgListener(
