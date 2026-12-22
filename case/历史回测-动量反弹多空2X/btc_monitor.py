@@ -285,7 +285,7 @@ def save_state(st):
     直接覆盖的话，写到一半断电/强杀会留下半个 JSON，下次读到解析失败 →
     状态被静默重置（participating 丢失 = 账户退回「尚未参与」）。
     """
-    tmp = STATE_PATH + ".tmp"
+    tmp = "%s.%d.tmp" % (STATE_PATH, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=2)
         f.flush()
@@ -294,6 +294,17 @@ def save_state(st):
         except Exception:
             pass
     os.replace(tmp, STATE_PATH)
+
+
+def _flush_log():
+    """把本次 LOG_BUF 追加落盘。早退路径也要调，否则只剩半截日志/没有日志。"""
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("\n" + "=" * 100 + "\n")
+            f.write("运行时间：%s\n" % fdt())
+            f.write("\n".join(LOG_BUF) + "\n")
+    except Exception:
+        pass
 
 
 LOG_BUF = []
@@ -1703,6 +1714,44 @@ def lock_dir():
         return tempfile.gettempdir()
 
 
+def _takeover_stale(path, stale_sec):
+    """
+    安全接管僵尸锁：旧锁确实过期时才删，返回 True 表示可以重新抢锁。
+
+    ⚠ 不能直接 os.remove + O_EXCL：两个进程同时判旧锁过期时，A 删完建了新锁，
+      B 的 remove 又把 A 的新锁删掉 → 双方都以为抢到（并发下单 / 重复发信）。
+      这里用「接管锁」文件串行化：只有成功创建 <path>.takeover 的进程才允许删旧锁，
+      删前再确认一次旧锁确实仍过期（不是别人刚建的新锁）。
+    """
+    tk = path + ".takeover"
+    try:
+        fd = os.open(tk, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        # 接管锁自身也可能是僵尸（接管进程中途崩了）→ 超过 60 秒清掉，下次再试
+        try:
+            if time.time() - os.path.getmtime(tk) > 60:
+                os.remove(tk)
+        except Exception:
+            pass
+        return False
+    except Exception:
+        return False
+    try:
+        try:
+            if time.time() - os.path.getmtime(path) > stale_sec:
+                os.remove(path)
+                return True
+        except Exception:
+            return False
+        return False
+    finally:
+        try:
+            os.remove(tk)
+        except Exception:
+            pass
+
+
 def claim_mail_slot(bar_date):
     """抢同一根日线的发信权（原子创建锁文件）。
 
@@ -1730,8 +1779,11 @@ def claim_mail_slot(bar_date):
                 owner = "（锁文件无法读取）"
             log("  ⚠ 发信锁已存在 %.0f 分钟（疑似上次异常退出），接管重发" % (age / 60.0))
             log("    原占用者：%s" % owner)
+            # 安全接管（见 _takeover_stale）：直接 remove 再 O_EXCL 有 TOCTOU，
+            # 两个进程同时接管会互删新锁 → 双份邮件。
+            if not _takeover_stale(path, MAIL_LOCK_STALE_SEC):
+                return False, path, "%s（僵尸锁正在被另一进程接管）" % owner
             try:
-                os.remove(path)
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except Exception as e:
                 return False, path, "%s（僵尸锁接管失败：%s）" % (owner, e)
@@ -1959,6 +2011,7 @@ def main():
         log("   可以用 https://json.cn 之类的在线校验器定位错行；修好后重跑即可。")
         log("   （不要直接删掉它 —— 会丢掉的 API Key 和邮件设置，且默认配置与当前策略不完全一致）")
         log("=" * 100)
+        _flush_log()
         return 2
     st = cfg["strategy"]
 
@@ -2027,6 +2080,7 @@ def main():
         log("   本地没有可用缓存（data/BTCUSDT_1d.csv），网上也拉不下来。")
         log("   等网络恢复后重跑，或加 --refresh 强制重新下载。")
         log("=" * 100)
+        _flush_log()
         return 3
 
     # 本机时钟校准：closed_bars 用「本机现在」判断哪根已收盘。
@@ -2095,6 +2149,7 @@ def main():
         log("      ✘ 配置 strategy.primary_set 非法（%r）：%s"
             % (st.get("primary_set"), _e))
         log("        应为两个整数，例如 [10, 30]。本次不下单。")
+        _flush_log()
         return 1
     sig = regime_long(bars, E.sig_ema_cross(bars, fast, slow), rma)
     log("      参数：双均线 EMA %d/%d" % (fast, slow))
@@ -2292,6 +2347,7 @@ def main():
     if _enabled_ok and live and block_live:
         log("[6/6] %s，已跳过真实下单（只给计划）"
             % ("数据滞后 %.1f 天" % lag_days if stale else "价格疑似错位"))
+    _live_bad = False
     if live_enabled:
         log("[6/6] 真实下单已开启，执行中 ...")
         done = execute_plan(pos, cfg, bnc, ref_price, live,
@@ -2299,6 +2355,8 @@ def main():
                             sig_label=sig_text(pos["dir"]))
         for d in done:
             log("      " + d)
+        # 执行失败要让进程退出码非 0：cron / 监控只看退出码，返回 0 会被当成功。
+        _live_bad = any(("✘" in d) or ("缺少 API Key" in d) for d in done)
         orders = orders + ["执行结果：" + d for d in done]
     else:
         log("[6/6] 执行计划（演练模式，不会真实下单）")
@@ -2402,13 +2460,7 @@ def main():
     if not skip_state_save:
         save_state(state)
 
-    try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write("\n" + "=" * 100 + "\n")
-            f.write("运行时间：%s\n" % fdt())
-            f.write("\n".join(LOG_BUF) + "\n")
-    except Exception:
-        pass
+    _flush_log()
 
     if json_out:
         with open(json_out, "w", encoding="utf-8") as f:
@@ -2420,6 +2472,17 @@ def main():
 
     log("")
     log("=" * 100)
+    # 退出码：0 成功；4 邮件发送失败；5 真实下单未成功。
+    # 以前一律 return 0 —— SMTP 重试耗尽、实单失败/未对齐，cron 和外部监控都以为成功。
+    # 注意「已跳过 / 未启用」不算失败（--no-mail、信号未变、防重复、邮件关闭）。
+    _mail_failed = (not ok) and not (info.startswith("已跳过")
+                                     or info.startswith("邮件未启用"))
+    if _live_bad:
+        log("✘ 退出码 5：真实下单未成功（详见上方执行结果 / trade_log.csv）")
+        return 5
+    if _mail_failed:
+        log("✘ 退出码 4：邮件发送失败（%s）" % info)
+        return 4
     return 0
 
 

@@ -199,10 +199,10 @@ def claim_lock():
         if os.path.exists(LOCK_PATH):
             age = time.time() - os.path.getmtime(LOCK_PATH)
             if age > LOCK_STALE_SEC:
-                try:
-                    os.remove(LOCK_PATH)
-                except Exception:
-                    pass
+                # 安全接管僵尸锁：直接 remove 有 TOCTOU（两个进程同时判过期，
+                # A 删完建新锁后被 B 的 remove 删掉 → 双方都抢到 = 并发下单）。
+                if not M._takeover_stale(LOCK_PATH, LOCK_STALE_SEC):
+                    return False, "另一进程正在接管僵尸锁"
             else:
                 with open(LOCK_PATH, encoding="utf-8") as f:
                     owner = f.read().strip()
@@ -715,7 +715,11 @@ class Binance:
                 cache = {}
         # ⚠ 缓存 key 必须带 testnet 标识：实盘和测试网的 stepSize / minNotional 可能不同，
         #   共用一份缓存会让「先跑实盘、再切测试网」时按错的精度下单（-1013 / -1111）。
-        ck = "%s:%s:%s" % ("test" if self.testnet else "live", market, self.symbol)
+        # ⚠ 市场键必须归一化：调用方有传 "fut" 也有传 "futures"（build_actions 用
+        #   futures，止损路径用 fut），不归一化会写两份缓存 → 24h 缓存命中不了、
+        #   多打一次 exchangeInfo（共享 IP 下是 418 的诱因），两份精度还可能不一致。
+        mk = "spot" if market == "spot" else "futures"
+        ck = "%s:%s:%s" % ("test" if self.testnet else "live", mk, self.symbol)
         hit = cache.get(ck) or {}
         if hit and (time.time() - to_float(hit.get("_at"))) < 86400:
             return hit
@@ -1307,9 +1311,16 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
                                      % (buy_qty, bnc.base, buy_qty * price)})
         else:
             q = -diff
+            # 卖「可用」而不是「总量」：有挂单/冻结时卖总量会被拒（余额不足）。
+            # 与上面清仓分支（spot_sell_all 用 spot_free）口径一致。
+            _free = to_float(snap.get("spot_free"), 0.0)
+            if q > _free:
+                notes.append("现货需减仓 %.6f %s，但可用仅 %.6f（其余被挂单冻结）→ 按可用余额截断。"
+                             % (q, bnc.base, _free))
+                q = _free
             bad, why = qty_problem(q, price, r_spot, min_notional_cfg)
             if bad:
-                notes.append("需要减仓 %.6f %s，但%s → 跳过。" % (q, bnc.base, why))
+                notes.append("需要减仓 %.6f %s，但%s → 跳过。" % (-diff, bnc.base, why))
             else:
                 acts.append({"kind": "spot_reduce", "market": "spot", "side": "SELL",
                              "qty": q, "qty_str": fmt_qty(q, r_spot["step"]),
@@ -1658,7 +1669,17 @@ def sync_stop_order(cfg, bnc, snap, price):
              and str(o.get("closePosition")).lower() == "true"
              and str(o.get("algoStatus") or "").upper() not in DEAD_ALGO]
 
+    # 浮点残值归零（与 build_actions 同口径）：平仓后交易所可能残留 -1e-17，
+    # 不归零会被当成「有空头但成本价为 0」→ 每天误报「无止损保护」，
+    # 或者给尘埃仓挂一张孤儿止损单。
+    # 只有持仓非零时才读精度规则：空仓日常不额外打 exchangeInfo。
     amt = snap["fut_amt"]
+    rule = None
+    if amt != 0:
+        rule = bnc.rules("fut")
+        _step = to_float(rule.get("step"), 0.00001)
+        if _step > 0 and abs(amt) <= _step * 0.5:
+            amt = 0.0
     entry = snap["fut_entry"]
 
     def _cancel(o):
@@ -1704,7 +1725,6 @@ def sync_stop_order(cfg, bnc, snap, price):
         return acts, notes, errors
 
     want = entry * (1.0 + ss)
-    rule = bnc.rules("fut")
     tick = to_float(rule.get("tick"), 0.1)
     # 向上取整到 tickSize：宁可早一个 tick 止损，也不要因为差一档挂不上。
     # 代价是实际止损幅度比设定值高不到 0.01%。
@@ -2019,7 +2039,10 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             if rd == 1:
                 ok_stop = _sync_stop(snap)
                 if stop_closed["v"]:
-                    snap = snapshot(bnc, price)
+                    try:
+                        snap = snapshot(bnc, price)
+                    except Exception as e:
+                        M.log("      ⚠ 止损平仓后补读账户失败：%s（继续用旧快照）" % e)
                 # 即使没有任何动作也要刷新状态：否则「每天持仓不动」时
                 # last_run / last_bar 永远停在很久以前，--status 会误报成「很久没跑」。
                 tst["last_run"] = M.fdt()
@@ -2161,7 +2184,10 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                          "止损单未就位（详见邮件 / trade_run.log）"])
     append_trade_log(log_rows)
     if stop_closed["v"]:
-        snap = snapshot(bnc, price)
+        try:
+            snap = snapshot(bnc, price)
+        except Exception as e:
+            M.log("      ⚠ 止损平仓后补读账户失败：%s（继续用旧快照）" % e)
 
     if live and converged and ok_stop:
         tst["last_live_bar"] = bar_date
