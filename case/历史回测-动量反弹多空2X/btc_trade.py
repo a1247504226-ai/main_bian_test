@@ -93,6 +93,10 @@ TRADE_STATE = os.path.join(HERE, "trade_state.json")
 RULES_CACHE = os.path.join(HERE, "exchange_rules.json")
 ALERT_STATE = os.path.join(HERE, "trade_alert_state.json")   # 告警邮件去重记录
 
+# Algo 条件单的非活跃状态：还挂在 openAlgoOrders 里但已不提供保护（止损单/--status 共用）
+DEAD_ALGO = {"PENDING_CANCEL", "REJECTED", "FINISHED", "TRIGGERED",
+             "EXPIRED", "CANCELED", "CANCELLED"}
+
 # 测试网现货接口 401 之后，本次运行内不再重复请求（省配额，避免触发 IP 封禁）
 _SPOT_FAILED = {"v": False}
 
@@ -309,14 +313,21 @@ def send_trade_alert(cfg, kind, title, lines, bar_date="", level="error"):
             return False
 
         now = time.time()
-        sig = "%s|%s" % (kind, bar_date or "")
+        # ⚠ sig 必须带环境：测试网跑出的同类失败不能压掉主网真实失败的告警。
+        _env = "test" if M.strict_bool((cfg.get("binance") or {}).get("use_testnet", True),
+                                       "binance.use_testnet", default=True) else "live"
+        sig = "%s|%s|%s" % (_env, kind, bar_date or "")
         st = {}
         try:
             with open(ALERT_STATE, encoding="utf-8") as f:
-                st = json.load(f) or {}
+                st = json.load(f)
+            if not isinstance(st, dict):
+                st = {}
         except Exception:
             st = {}
-        sent = st.get("sent") or {}
+        sent = st.get("sent")
+        if not isinstance(sent, dict):
+            sent = {}
         last = to_float(sent.get(sig), 0.0)
         if last and now - last < ALERT_COOLDOWN_SEC:
             M.log("      （同类告警 6 小时内已发过，本次不重复发邮件）")
@@ -344,7 +355,9 @@ def send_trade_alert(cfg, kind, title, lines, bar_date="", level="error"):
             sent[sig] = now
             # 只保留最近 30 条，避免这个文件无限增长
             if len(sent) > 30:
-                for k in sorted(sent, key=lambda x: sent[x])[:len(sent) - 30]:
+                # 用 to_float 做排序键：手工改坏/混类型时 sorted 会抛 TypeError，
+                # 一旦抛错整封告警返回 False 且不落状态 → 下次重复发信。
+                for k in sorted(sent, key=lambda x: to_float(sent.get(x), 0.0))[:len(sent) - 30]:
                     sent.pop(k, None)
             st["sent"] = sent
             st["last_alert"] = M.fdt()
@@ -1056,7 +1069,9 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
     fee_buffer = float(b.get("fee_buffer", 0.002))
     lev = max(1, int(to_float(b.get("leverage"), 1)))   # 0 或空会除零，兜到 1
     if resize is None:
-        resize = bool(to_float(b.get("resize_on_drift")))
+        # 同 auto_stop_order：to_float("true")==0 → 带引号的 "true" 会被当 false
+        resize = M.strict_bool(b.get("resize_on_drift"), "binance.resize_on_drift",
+                               default=False)
 
     acts, notes = [], []
     equity = snap["equity"]
@@ -1070,6 +1085,11 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
         r_fut = bnc.rules("futures")
     except Exception as e:
         notes.append("读取交易所精度规则失败：%s → 不下单（避免精度错误拒单）" % e)
+        # ⚠ 必须产出 blocked 动作：只返回空 acts 会被 _execute 当成「✔ 已对齐」，
+        #   首轮直接 return True 并写 last_live_bar —— 该平/该调的仓被跳过却报成功、不告警。
+        acts.append({"kind": "blocked", "market": "futures", "side": "-",
+                     "qty": 0.0, "qty_str": "0", "notional": 0.0,
+                     "text": "读取交易所精度规则失败：%s → 不下单（请检查网络后重跑）" % e})
         return acts, notes
 
     notes.append("交易所最小下单：现货 %s %s / %.0f USDT，合约 %s %s / %.0f USDT"
@@ -1601,13 +1621,6 @@ def sync_stop_order(cfg, bnc, snap, price):
         return acts, notes, errors
 
     orders = bnc.fut_open_orders()
-    # ⚠ Algo 单带 algoStatus。若 openAlgoOrders 返回一条正在撤销/已触发/被拒的
-    #   条件单（PENDING_CANCEL / TRIGGERED / REJECTED / FINISHED / EXPIRED），
-    #   它虽然还挂在列表里、字段也匹配，但已经提供不了保护。必须排除，
-    #   否则 keep 命中 → 报「止损单已在」→ 实际裸奔还被判成功。
-    #   采用「排除明确的非活跃状态」而非「只认 NEW」，避免某平台用别的活跃状态名而误撤。
-    DEAD_ALGO = {"PENDING_CANCEL", "REJECTED", "FINISHED", "TRIGGERED",
-                 "EXPIRED", "CANCELED", "CANCELLED"}
     stops = [o for o in orders
              if o.get("type") in ("STOP_MARKET", "STOP")
              and str(o.get("closePosition")).lower() == "true"
@@ -1839,7 +1852,10 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         仓位动作做完后再对齐止损单 —— 顺序不能反：先有仓位才有止损。
         只有 auto_stop_order=true 才做，默认关闭（手动挂单的人不需要程序碰条件单）。
         """
-        if not live or not to_float(cfg["binance"].get("auto_stop_order")):
+        # ⚠ 用 strict_bool：to_float("true") 返回默认 0.0 → 写成带引号的 "true" 会被
+        #   静默当成关闭，开空不挂止损还不报错（config_problems 已认可 "true" 合法）。
+        if not live or not M.strict_bool(cfg["binance"].get("auto_stop_order"),
+                                         "binance.auto_stop_order", default=False):
             return True
         try:
             # 刚成交那一刻，positionRisk 有时还没带上 entryPrice（读到 0）。
@@ -1891,8 +1907,44 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                              bar_date)
         return not s_err
 
+    snap = None
     for rd in range(1, max_rounds + 1):
-        snap = snapshot(bnc, price)
+        try:
+            snap = snapshot(bnc, price)
+        except Exception as e:
+            # ⚠ 循环内的 snapshot 以前没有保护：第 1 轮动作执行完、第 2 轮读账户
+            #   撞上 418/网络错误时，异常直接穿到 main 的顶层 except —— 只打一页
+            #   traceback，不发告警、不写 trade_log、不落 state；刚开的仓没止损也没人通知。
+            #   与循环外(#53)的处理保持一致：告警 + 留痕 + 返回失败。
+            M.log("")
+            M.log("      ✘ 第 %d 轮读账户失败：%s" % (rd, e))
+            if rd == 1:
+                M.log("      ⚠ 第 1 轮就读不到账户 → 本次没有下任何单（多半是网络/限流，稍后重跑即可）。")
+            else:
+                M.log("      ⚠ 前面轮次可能已下单 → 仓位可能已变、止损单可能未挂 → 请立即到币安核对！")
+            if live:
+                send_trade_alert(
+                    cfg, "stop_fail",
+                    ("第 1 轮读账户失败，本次未下单" if rd == 1
+                     else "第 %d 轮读账户失败（止损可能未挂）" % rd),
+                    ["异常：%s" % e,
+                     "已完成 %d 轮对账 / %d 个动作"
+                     % (len(rounds), sum(len(r.get("actions", [])) for r in rounds)),
+                     ("→ 本次未下任何单，稍后重跑即可。"
+                      if rd == 1 else
+                      "→ 请立即登录币安核对持仓与止损单；若空头无止损，手动挂 "
+                      "成本价 × %.2f" % (1 + to_float(cfg["strategy"].get("short_stop"))))],
+                    bar_date)
+            log_rows.append([M.fdt(), bar_date, sig_label, "snap_fail", "futures", "-",
+                             "-", "%.2f" % price, "0.00", "-", "FAIL",
+                             "第 %d 轮读账户失败（详见邮件 / trade_run.log）" % rd])
+            append_trade_log(log_rows)
+            tst["last_run"] = M.fdt()
+            tst["last_bar"] = bar_date
+            tst["last_error"] = "第 %d 轮读账户失败：%s" % (rd, e)
+            save_trade_state(tst)
+            return False, rounds + [{"round": rd, "actions": [],
+                                     "notes": ["第 %d 轮读账户失败：%s" % (rd, e)]}], snap
         # 权益为 0 / 负数 = 账户空了或被强平，绝不能按「权益×敞口」去算仓位
         # （会算出 0 或负的目标，看起来像「已对齐」而静默通过）。
         if snap["equity"] <= 0:
@@ -2160,9 +2212,14 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
     # 交易所上**真实挂着**的条件单。理论止损价和实际挂单可能不一致
     # （手动挂错 / 改单失败 / 旧单没撤干净），只读查看时必须能看出来。
     try:
+        # 与 sync_stop_order 同一套口径：非活跃 algo 状态 / 方向不是 BUY 的单
+        # 都不提供保护（SELL closePosition 挂在空头上触发方向反了）。
+        # 否则 --status 会把已失效/方向错的单显示成「已挂止损单」，人工验收误判。
         _live_stops = [o for o in bnc.fut_open_orders()
                        if o.get("type") in ("STOP_MARKET", "STOP")
-                       and str(o.get("closePosition")).lower() == "true"]
+                       and str(o.get("closePosition")).lower() == "true"
+                       and str(o.get("algoStatus") or "").upper() not in DEAD_ALGO
+                       and str(o.get("side") or "").upper() == "BUY"]
     except Exception as e:
         _live_stops = None
         M.log("  已挂止损单：读取失败（%s）" % e)
@@ -2181,7 +2238,8 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
     M.log("  最新已收盘日线 %s · 收盘 %.2f" % (bar_date, price))
     M.log("  信号：%s · 敞口 %.2f× → 今天若进场，名义 %.2f USDT"
           % (sig_label, expo, snap["equity"] * expo))
-    _resize = bool(to_float(cfg["binance"].get("resize_on_drift")))
+    _resize = M.strict_bool(cfg["binance"].get("resize_on_drift"),
+                            "binance.resize_on_drift", default=False)
     _holding = (snap["spot_qty"] > 0) or (snap["fut_amt"] != 0)
     if _holding and not _resize:
         M.log("  持仓期间不调仓：沿用进场时的名义（回测口径）。"
@@ -2421,6 +2479,11 @@ def main():
                                    bar_date, sig_label, live=True, force=force,
                                    lock=False, resize=rebalance)   # 本函数已持有锁
         M.log("")
+        if snap is None:
+            # 第 1 轮 snapshot 就失败（读不到账户）→ execute 已告警并返回失败
+            M.log("【执行后账户】读账户失败，未能获取执行后快照（详见上方日志）")
+            M.log("=" * 100)
+            return 1
         M.log("【执行后账户】")
         M.log("  现货 %.8f %s（%.2f USDT）· USDT 可用 %.2f"
               % (snap["spot_qty"], bnc.base, snap["spot_val"], snap["usdt_free"]))
