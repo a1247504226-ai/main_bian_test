@@ -962,9 +962,13 @@ class Executor:
             # 成交价仍可能偏离信号价（低流动性/瞬间插针）。BLESS 当时标记价
             # 正常、成交滑点 3.91%，用户口径是「滑点>1%不下单」——这里按实际
             # 成交价再判一次，超线立即撤单+市价平仓，绝不留下超限仓位。
+            # 2026-12-22：回执缺 avgPrice 时上面已主动查真实成交均价，
+            # 二次校验按真实均价生效；只有查询也失败才回退 mark（前面已告警）。
+            # 旧文案一律说「按标记价记账/无法二次校验」，与 12-21 修复后的
+            # 实际行为矛盾，会误导排查，这里改成准确反映均价来源。
             if not _num(order.get("avgPrice")):
-                log.warning("%s 成交回执缺 avgPrice，按标记价 %.6g 记账（无法二次校验滑点）",
-                            sym, avg)
+                log.info("%s 成交回执缺 avgPrice，已按订单查询均价 %.6g "
+                         "做二次滑点校验（查不到才回退标记价）", sym, avg)
             if (_max_slip > 0 and self.strict_price_check and sig.entry
                     and avg > 0):
                 _fill_slip = abs(avg - sig.entry) / sig.entry * 100
