@@ -160,22 +160,13 @@ class PendingStore:
             lock_path = ""
         acquired = None
         if lock_path:
+            # 2026-12-22：原来只有 msvcrt（Windows）锁 —— VPS 是 Linux，
+            # import msvcrt 直接失败 → 跨进程完全无锁 → 常驻 bot 与 CLI
+            # 同时写 pending 会整文件覆盖丢仓位。共享权重账本早已用
+            # _FileLock 做了 msvcrt/fcntl 双平台，这里复用同一实现。
             try:
-                import msvcrt
-                acquired = open(lock_path, "a+")
-                # 2026-12-04：msvcrt.locking 锁的是「当前文件指针位置」起的
-                # 1 字节。a+ 打开时指针在末尾，两进程各自 open 后锁的位置
-                # 可能不同 → 都以为拿到锁 → RMW 并发丢数据（共享权重账本
-                # 早已修过同样问题，这里漏了）。必须 seek(0) 锁同一字节。
-                acquired.seek(0)
-                for _ in range(10):
-                    try:
-                        msvcrt.locking(acquired.fileno(), msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError:
-                        __import__("time").sleep(0.05)
-                else:
-                    acquired.close(); acquired = None
+                from binance_futures import _FileLock
+                acquired = _FileLock.acquire(lock_path)
             except Exception:
                 acquired = None
         try:
@@ -198,9 +189,7 @@ class PendingStore:
         finally:
             if acquired is not None:
                 try:
-                    import msvcrt
-                    msvcrt.locking(acquired.fileno(), msvcrt.LK_UNLCK, 1)
-                    acquired.close()
+                    acquired.release()   # _FileLock 按平台自动解锁（msvcrt/fcntl）
                 except Exception:
                     pass
 

@@ -1167,7 +1167,14 @@ async def main():
           sum(_res9c) == 1 and _r9c.stats.trades == 1,
           "成功%s trades%s" % (sum(_res9c), _r9c.stats.trades))
     _srcJ9 = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()
-    check("PendingStore锁seek(0)", "acquired.seek(0)" in _srcJ9)
+    # 2026-12-22：锁逻辑抽到 _FileLock.acquire（跨平台），executor 复用它；
+    # seek(0) 现在在 binance_futures.py 的 acquire 里，语义不变。
+    _srcL9 = open(os.path.join(BOT, "binance_futures.py"),
+                  encoding="utf-8").read()
+    check("PendingStore锁seek(0)",
+          "_FileLock.acquire" in _srcJ9
+          and "f.seek(0)" in _srcL9
+          and "import fcntl" in _srcL9)
     _srcK9 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
     check("巡检查持仓不阻塞事件循环",
           "await asyncio.to_thread(self.ex.c.get_positions)" in _srcK9)

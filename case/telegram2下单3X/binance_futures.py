@@ -225,8 +225,48 @@ class SharedWeightBook:
 class _FileLock:
     def __init__(self, f, mod, is_flock=False):
         self.f, self.mod, self.is_flock = f, mod, is_flock
+
+    @staticmethod
+    def acquire(lock_path: str):
+        """跨平台拿文件锁：Windows 用 msvcrt，Linux 用 fcntl。
+        拿不到返回 None（调用方退化无锁）。msvcrt 必须 seek(0) 锁同一字节。"""
+        # Windows
+        try:
+            import msvcrt
+            f = open(lock_path, "a+")
+            f.seek(0)
+            for _ in range(10):
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    return _FileLock(f, msvcrt)
+                except OSError:
+                    __import__("time").sleep(0.05)
+            f.close()
+            log.warning("文件锁 %s 争用 0.5 秒仍拿不到，本次退化为无锁写入", lock_path)
+        except Exception:
+            pass
+        # Linux / macOS：非阻塞 + 短重试，和 Windows 分支口径一致。
+        # 2026-12-22：原来用阻塞 LOCK_EX，跨进程抢锁时会挂住调用线程
+        # （实盘 _save 里同步执行，卡住 = 开仓流程阻塞）；改为 LOCK_EX|LOCK_NB
+        # 短重试，拿不到就返回 None 让上层退化，绝不无限等。
+        try:
+            import fcntl
+            f = open(lock_path, "a+")
+            f.seek(0)
+            for _ in range(10):
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return _FileLock(f, fcntl, True)
+                except (BlockingIOError, OSError):
+                    __import__("time").sleep(0.05)
+            f.close()
+            log.warning("文件锁 %s 争用 1 秒仍拿不到，本次退化为无锁写入", lock_path)
+        except Exception:
+            pass
+        return None
+
     def __enter__(self): return self
-    def __exit__(self, *a):
+    def release(self):
         try:
             if self.is_flock:
                 import fcntl
@@ -237,6 +277,8 @@ class _FileLock:
             self.f.close()
         except Exception:
             pass
+    def __exit__(self, *a):
+        self.release()
         return False
 
 
