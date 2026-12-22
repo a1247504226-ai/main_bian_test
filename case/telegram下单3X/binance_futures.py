@@ -260,7 +260,7 @@ class _FileLock:
                 except (BlockingIOError, OSError):
                     __import__("time").sleep(0.05)
             f.close()
-            log.warning("文件锁 %s 争用 1 秒仍拿不到，本次退化为无锁写入", lock_path)
+            log.warning("文件锁 %s 争用 0.5 秒仍拿不到，本次退化为无锁写入", lock_path)
         except Exception:
             pass
         return None
