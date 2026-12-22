@@ -878,7 +878,7 @@ def long_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
 # （btc_trade 在运行时 import 本模块复用信号/敞口，所以只能延迟 import，避免循环）
 
 
-def build_order_plan(pos, cfg, binance, price):
+def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
     """
     根据目标持仓生成「要做什么」的计划（不执行），供邮件和日志展示。
 
@@ -935,6 +935,23 @@ def build_order_plan(pos, cfg, binance, price):
                                   pos["short_stop"] * 100.0))
         return actions, notes
 
+    if no_account:
+        # 非必要不查账户（省 API 权重）：没有信号变化时只按回测推演给说明，
+        # 不调用 snapshot / openOrders 等账户接口。
+        notes.append("本轮无信号变化，未查询币安账户（省 API 权重）；以下为按回测推演的参考。")
+        if sig == 0:
+            actions.append("当前空仓（信号 0），本轮无需操作。")
+        else:
+            actions.append("维持%s，本轮无需调仓。" % sig_text(sig))
+            if pos.get("entry_px"):
+                actions.append("参考成本价 %.2f，当前 %.2f，浮动盈亏 %s USDT（%s）"
+                               % (pos["entry_px"], pos["cur_px"],
+                                  money(pos["upnl"]), pct(pos["upnl_pct"])))
+            if sig < 0 and pos.get("stop_px"):
+                actions.append("【止损参考】买入平空 · 触发价 %.2f（逆行 %.0f%% 市价买回）"
+                               % (pos["stop_px"], pos["short_stop"] * 100.0))
+        return actions, notes
+
     import btc_trade as T
     try:
         # ⚠ 这里必须传「今天该用的敞口」expo_now，不能传 pos["expo"]。
@@ -944,7 +961,7 @@ def build_order_plan(pos, cfg, binance, price):
         #   导致邮件「执行计划」写的数量和一键下单.bat 实际算的不一样。
         snap, acts, pnotes = T.preview(cfg, binance, sig,
                                        pos.get("expo_now") or pos["expo"] or 0.0,
-                                       price, sig_text(sig))
+                                       price, sig_text(sig), snap=snap)
     except Exception as e:
         notes.append("读取账户失败：%s → 跳过下单" % e)
         return actions, notes
@@ -1065,12 +1082,14 @@ def _code_version():
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(max(ts)))
 
 
-def real_account_card(cfg, bnc, price):
+def real_account_card(cfg, bnc, price, snap=None, queried=True, cache=None):
     """
     生成「真实账户」卡片：直接读币安子账户的权益/持仓/挂单 + 本地成交日志。
     用户要的是「对应账户真实余额和记录」，不是 base_capital_usdt 那套虚拟推演。
     ⚠ 任何读取失败都必须优雅降级（卡片写「读取失败」），绝不能让邮件发不出来 ——
       每日邮件是主功能，真实账户展示只是附加信息。
+    ⚠ queried=False（本轮无信号变化，没查账户）：不调用任何币安接口，用上次缓存的
+      快照展示并标明「上次查询」，省 API 权重（用户要求：非必要不查币安数据）。
     """
     def _box(title, body, color="#1c2833"):
         return ('<div style="background:#f7fbff;border:1px solid #d6e4f0;border-radius:12px;'
@@ -1083,10 +1102,45 @@ def real_account_card(cfg, bnc, price):
                     '<div style="color:%s;font-size:12.5px">未配置 API Key，无法读取真实账户。</div>'
                     % C_MUTED)
 
+    if not queried:
+        def _f(v):
+            try:
+                return float(v or 0.0)
+            except Exception:
+                return 0.0
+        if cache and cache.get("at"):
+            _eq, _av = _f(cache.get("equity")), _f(cache.get("available"))
+            _amt, _ent, _up = _f(cache.get("fut_amt")), _f(cache.get("fut_entry")), _f(cache.get("fut_upnl"))
+            if abs(_amt) < 1e-9:
+                pos_txt, pos_color = "空仓", C_MUTED
+            else:
+                side = "做多" if _amt > 0 else "做空"
+                pos_txt = "%s %.4f BTC（成本 %.2f，浮盈 %+.2f U）" % (
+                    side, abs(_amt), _ent, _up)
+                pos_color = C_UP if _up >= 0 else C_DOWN
+            body = (
+                '<table role="presentation" style="width:100%%;border-collapse:collapse;font-size:13px">'
+                '<tr><td style="padding:5px 2px;color:%s">账户权益</td>'
+                '<td style="padding:5px 2px;text-align:right;font-weight:700;color:#1c2833">%.2f USDT</td></tr>'
+                '<tr><td style="padding:5px 2px;color:%s">合约持仓</td>'
+                '<td style="padding:5px 2px;text-align:right;font-weight:700;color:%s">%s</td></tr>'
+                '<tr><td style="padding:5px 2px;color:%s">可用保证金</td>'
+                '<td style="padding:5px 2px;text-align:right;color:#3d566e">%.2f USDT</td></tr>'
+                '</table>'
+                '<div style="color:%s;font-size:11.5px;margin-top:8px">'
+                '上次查询：%s（本轮无信号变化，未再查账户 · 省 API 权重）</div>'
+                % (C_MUTED, _eq, C_MUTED, pos_color, pos_txt, C_MUTED, _av,
+                   C_MUTED, cache.get("at")))
+            return _box("真实账户（币安子账户 · 上次查询）", body)
+        return _box("真实账户（币安子账户）",
+                    '<div style="color:%s;font-size:12.5px">本轮无信号变化，未查询币安账户（省 API 权重）。</div>'
+                    % C_MUTED)
+
     import btc_trade as T
     # ---- 账户快照（权益 / 持仓 / 挂单）----
     try:
-        snap = T.snapshot(bnc, price)
+        if snap is None:
+            snap = T.snapshot(bnc, price)
         eq = snap["equity"]
         amt = snap["fut_amt"]
         entry = snap.get("fut_entry") or 0.0
@@ -1626,7 +1680,10 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
         "adv_txt": "%.1f%%" % (pos["adverse"] * 100),
         "row": pos_row(pos, (("当前信号（空仓中·回测推演）" if pos["dir"] == 0 else "当前信号（未参与·回测推演）")
                              if pending else "当前策略")),
-        "real_card": real_account_card(cfg, res.get("bnc"), res.get("ref_price") or cfg["strategy"].get("_price", 0.0)),
+        "real_card": real_account_card(
+            cfg, res.get("bnc"), res.get("ref_price") or cfg["strategy"].get("_price", 0.0),
+            snap=res.get("acct_snap"), queried=res.get("acct_queried", False),
+            cache=res.get("acct_cache")),
         "detail": detail_card(pos, "混合载体 · 双均线 %d/%d" % (_fast, _slow), extra),
         "orders": orders_html, "warn": warn,
         "recent": recent,
@@ -2320,12 +2377,48 @@ def main():
         warnings.append("⚠ 下单模块初始化失败（%s）→ 本次未下单。"
                         "请检查 monitor_config.json 的 binance.symbol（必须是 XXXUSDT）。" % e)
     ref_price = bars[-1]["close"]
+    # ---- 是否要查币安账户（用户要求：非必要不查，省 API 权重）----
+    # K 线走 data-api.binance.vision 不占权重；只有账户接口（positionRisk/account/
+    # openOrders）才耗权重。所以只在「真要动手」时才查：
+    #   ① 信号翻转（changes 非空）→ 要开/平/换向
+    #   ② 手动 --live（强制进场）
+    #   ③ 上次下单有错（trade_state.last_error）→ 需补单/核对
+    #   ④ 开了 resize_on_drift（每日再平衡模式）
+    #   ⑤ 引擎推演的持仓变了（entry_date 与上次记录不同：典型是空头止损后重进）
+    _need_account = bool(changes) or explicit_live
+    if not _need_account and strict_bool(cfg["binance"].get("resize_on_drift"),
+                                         "binance.resize_on_drift", default=False):
+        _need_account = True
+    if not _need_account:
+        try:
+            if (T.load_trade_state() or {}).get("last_error"):
+                _need_account = True
+        except Exception:
+            pass
+    if not _need_account and (not pending) and pos["dir"] != 0:
+        _pe = (state.get("position") or {}).get("entry_date")
+        if _pe and pos.get("entry_date") and pos["entry_date"] != _pe:
+            _need_account = True
+    _acct_snap = None
+    if bnc is not None and _need_account:
+        try:
+            _acct_snap = T.snapshot(bnc, ref_price)
+        except Exception as e:
+            log("      ✘ 读取币安账户失败：%s" % e)
+            warnings.append("⚠ 读取币安账户失败（%s）→ 本次跳过仓位核对" % e)
     if bnc is None:
         orders = ["✘ 下单模块初始化失败，本次不下单（详见警告）"]
         notes = []
         block_live = True
+    elif not _need_account:
+        orders, notes = build_order_plan(pos, cfg, bnc, ref_price, no_account=True)
+        block_live = stale or price_anomaly
+    elif _acct_snap is None:
+        orders = ["✘ 读取账户失败，本次跳过仓位核对（详见警告）"]
+        notes = []
+        block_live = True
     else:
-        orders, notes = build_order_plan(pos, cfg, bnc, ref_price)
+        orders, notes = build_order_plan(pos, cfg, bnc, ref_price, snap=_acct_snap)
         block_live = stale or price_anomaly
     # ⚠ enabled 必须严格解析：bool("false")==True 会让「想关闭」变成「真下单」
     _enabled_ok = strict_bool(cfg["binance"].get("enabled"), "binance.enabled", default=False)
@@ -2337,7 +2430,10 @@ def main():
     #   ⚠ 只拦 cron 的 auto_live 自动路径；用户显式 --live（手动强制进场）不受此限。
     #   explicit_live 是命令行 --live 的原始标记，auto_live 置位的 live 不带它。
     live_enabled = (_enabled_ok and bool(live) and not block_live and bnc is not None
+                    and _need_account and _acct_snap is not None
                     and (not pending or explicit_live))
+    if _enabled_ok and live and not _need_account:
+        log("[6/6] 本轮无信号变化（也无需核对账户）→ 不查币安账户、不下单（省 API 权重）。")
     if _enabled_ok and live and pending and not explicit_live:
         log("[6/6] 尚未参与：当前这段历史行情不算你的，等信号翻转后按本金进场 → "
             "本轮不下单（只发计划）。")
@@ -2373,6 +2469,10 @@ def main():
         "warnings": warnings, "live_enabled": live_enabled,
         # 真实账户卡片要用：bnc 读余额/持仓/挂单，ref_price 算现货市值（双腿合约下不参与）
         "bnc": bnc, "ref_price": ref_price,
+        # 账户快照复用：本轮查过就传给邮件卡片，避免同一轮重复读账户；
+        # 没查就带 acct_cache（上次查询结果），卡片显示「上次查询」。
+        "acct_snap": _acct_snap, "acct_queried": _need_account,
+        "acct_cache": state.get("acct_cache"),
     }
 
     # ---- 邮件 ----
@@ -2455,6 +2555,14 @@ def main():
     if changes:
         state.setdefault("alerts", []).append({"at": fdt(), "changes": changes})
         state["alerts"] = state["alerts"][-50:]
+    if _acct_snap is not None:
+        state["acct_cache"] = {
+            "at": fdt(), "equity": _acct_snap.get("equity"),
+            "fut_amt": _acct_snap.get("fut_amt"),
+            "fut_entry": _acct_snap.get("fut_entry"),
+            "fut_upnl": _acct_snap.get("fut_upnl"),
+            "available": _acct_snap.get("available"),
+        }
     # ⚠ 被本机其他副本抢先发信时，本进程的 state 是启动时加载的旧值，
     #   落盘会把人家刚写的 last_mailed_bar 覆盖回去 → 后续重跑重复发信。跳过。
     if not skip_state_save:

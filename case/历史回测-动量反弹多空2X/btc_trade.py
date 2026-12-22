@@ -2107,6 +2107,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                     append_trade_log(log_rows)
                     save_trade_state(tst)
                     return False, rounds, snap
+                # 对齐且止损就位 = 本次运行完全成功 → 清掉上一次的 last_error，
+                # 否则失败记录会永远挂着（--status 一直显示旧错误，且自动重试闸会天天触发）。
+                tst.pop("last_error", None)
                 save_trade_state(tst)
                 return True, rounds, snap
             # 第 2 轮及以后才对齐（典型：第 1 轮刚开完仓）：本轮 snap 已是成交后
@@ -2235,6 +2238,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
     if live and converged and ok_stop:
         tst["last_live_bar"] = bar_date
         tst["last_live_at"] = M.fdt()
+        # 本次成功 → 清掉上次失败记录（否则 last_error 永远挂着，--status 误报、
+        # 自动重试闸天天触发去查账户）。
+        tst.pop("last_error", None)
     elif live and converged and not ok_stop:
         # 仓位 OK 但止损没就位：不写 last_live_bar（否则同一天重跑只会提示「已执行过」），
         # 留 last_error 让 --status 和邮件一眼看到「还没真正搞定」。
@@ -2258,12 +2264,14 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
     return (converged and ok_stop), rounds, snap
 
 
-def preview(cfg, bnc, target_dir, expo, price, sig_label, resize=None):
+def preview(cfg, bnc, target_dir, expo, price, sig_label, resize=None, snap=None):
     """
     只读预览：读账户 → 算出「该做什么」，不下单。
     给 btc_monitor 的邮件「执行计划」板块复用，保证**邮件里写的 = 实际会做的**。
+    snap 可传入已读好的快照，避免同一次运行里重复读账户（省 API 权重）。
     """
-    snap = snapshot(bnc, price)
+    if snap is None:
+        snap = snapshot(bnc, price)
     acts, notes = build_actions(cfg, bnc, snap, target_dir, expo, sig_label, resize=resize)
     return snap, acts, notes
 
