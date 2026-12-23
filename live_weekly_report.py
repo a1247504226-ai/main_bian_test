@@ -124,7 +124,13 @@ class SharedWeightBook:
                     continue
                 p = os.path.join(self.d, fn)
                 try:
+                    # 与两 bot 的 binance_futures.SharedWeightBook 对齐：
+                    # 清理超过 5 分钟的旧进程文件（窗口只有 60 秒），避免堆积
                     if now - os.path.getmtime(p) > 300:
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
                         continue
                     with open(p, "r", encoding="utf-8") as f:
                         for line in f:
