@@ -43,12 +43,13 @@ BINANCE = ["https://data-api.binance.vision", "https://api.binance.com",
            "https://api1.binance.com", "https://api2.binance.com"]
 
 # 行情源兜底链：(base, klines 路径, ticker 路径)
-# 实测本机到币安主网（现货 4 个镜像）全部超时，只有测试网可达。
-# 测试网是 U 本位合约接口，K 线字段与现货一致、价格同步主网，故放第一位。
-# 主网镜像留在后面：换到能直连主网的机器时仍可用（顺序不影响结果）。
+# [主网实盘版] 远程机在新加坡可直连主网 fapi.binance.com，
+# 真实下单必须用【主网】行情判信号，绝不能用测试网 K 线（两者价格有偏差）。
+# 主网合约放第一位，官方公开行情镜像兜底（价格同源）。
 BINANCE_SOURCES = (
-    [("https://testnet.binancefuture.com", "/fapi/v1/klines", "/fapi/v1/ticker/price")]
-    + [(h, "/api/v3/klines", "/api/v3/ticker/price") for h in BINANCE]
+    [("https://fapi.binance.com", "/fapi/v1/klines", "/fapi/v1/ticker/price")]
+    + [(h, "/fapi/v1/klines", "/fapi/v1/ticker/price") for h in BINANCE[1:]]
+    + [("https://data-api.binance.vision", "/api/v3/klines", "/api/v3/ticker/price")]
 )
 MS = {"1h": 3600_000, "4h": 4 * 3600_000, "1d": 86400_000}
 
