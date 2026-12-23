@@ -1430,9 +1430,11 @@ class BinanceFutures:
         position_side: str,
         stop_price: float,
         client_order_id: str,
-        working_type: str = "MARK_PRICE",
+        # 2026-12-23：止盈按最新价触发（CONTRACT_PRICE），盘口到价即落袋，
+        # 避免标记价滞后错过止盈；止损仍用 MARK_PRICE 抗插针、与强平同基准。
+        working_type: str = "CONTRACT_PRICE",
     ) -> Dict[str, Any]:
-        """止盈单：TAKE_PROFIT_MARKET + closePosition=true"""
+        """止盈单：TAKE_PROFIT_MARKET + closePosition=true + 最新价触发"""
         return self._place_protection("TP", symbol, position_side, stop_price,
                                       client_order_id, working_type)
 

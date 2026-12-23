@@ -1839,6 +1839,17 @@ async def main():
     _dbl = _sp.parse("#MEME 進場翻倍獲利")
     check("翻倍獲利→浮盈类(PROFIT_MOVE)", _dbl.kind == "PROFIT_MOVE" and _dbl.symbol == "MEMEUSDT")
 
+    # 2026-12-23：保护单触发价口径——止损 MARK_PRICE（抗插针/与强平同基准），
+    # 止盈 CONTRACT_PRICE（盘口到价即落袋，避免标记价滞后错过止盈）
+    _bf_src = open(os.path.join(BOT, "binance_futures.py"),
+                   encoding="utf-8").read()
+    _sl_blk = _bf_src.split("def stop_loss(")[1].split("def take_profit(")[0]
+    _tp_blk = _bf_src.split("def take_profit(")[1].split("def _algo_list(")[0]
+    check("止损用MARK_PRICE",
+          'working_type: str = "MARK_PRICE"' in _sl_blk)
+    check("止盈用CONTRACT_PRICE",
+          'working_type: str = "CONTRACT_PRICE"' in _tp_blk)
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1
