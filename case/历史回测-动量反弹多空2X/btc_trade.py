@@ -272,6 +272,42 @@ def save_trade_state(st):
         M.log("      ⚠ 写 trade_state.json 失败：%s" % e)
 
 
+def owned_pos_matches(owned, snap, step):
+    """
+    真实仓位是否与脚本建档相符（方向 + 数量 + 成本价都在容差内）。
+
+    owned 为空、或真实仓位已归零 → False。
+    策略持仓期间不调仓（resize_on_drift=false），正常持有的仓位数量/成本价恒定，
+    所以一旦被手动加/减/反手，这里就会判「不符」→ 入口守卫只报警、不介入。
+    """
+    if not owned or not isinstance(owned, dict):
+        return False
+    real = snap.get("fut_amt") or 0.0
+    step = max(to_float(step), 1e-12)
+    if abs(real) <= step * 0.5:
+        return False
+    o_amt = to_float(owned.get("amt"))
+    if not o_amt or (real > 0) != (o_amt > 0):
+        return False
+    # 数量：允许 1 个 step 或 2% 漂移（资金费不改变持仓数量）
+    if abs(real - o_amt) > max(step, abs(o_amt) * 0.02):
+        return False
+    o_entry = to_float(owned.get("entry"))
+    r_entry = to_float(snap.get("fut_entry"))
+    if o_entry > 0 and r_entry > 0 and abs(r_entry / o_entry - 1.0) > 0.005:
+        return False
+    return True
+
+
+def make_owned_pos(snap, bar_date):
+    """生成建档记录（只在「开仓成功 + 止损挂妥」后调用）。"""
+    amt = snap["fut_amt"]
+    return {"amt": amt,
+            "entry": snap.get("fut_entry") or 0.0,
+            "dir": 1 if amt > 0 else (-1 if amt < 0 else 0),
+            "bar_date": bar_date, "at": M.fdt()}
+
+
 def append_trade_log(rows):
     """追加成交记录。首次创建时写表头（utf-8-sig，Excel 直接打开不乱码）。"""
     if not rows:
@@ -1941,6 +1977,35 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
     # 循环外不必再读一次。以前无条件重读，多出的这 2 个请求正是 2026-11-17
     # 真跑撞上 418 的地方 —— 仓位开好了，止损却因为多读一次而没挂成。
     aligned_break = {"v": False}
+    # 持仓建档 / 归属权：脚本只认自己开出的仓。
+    # 本轮是否实际改过仓位（开/平/反手/击穿平仓）——失败时据此决定是否清档：
+    #   · 改过仓位却失败 = 半吊子回滚 → 必须清档，绝不留一个对不上的档；
+    #   · 没改过仓位、仅止损挂失败 = 原建档仍成立 → 保留，下一轮好补挂止损。
+    did_change_pos = {"v": False}
+
+    def _step_size():
+        try:
+            return max(to_float(bnc.rules("futures").get("step"), 0.00001), 1e-12)
+        except Exception:
+            return 1e-12
+
+    def _clear_owned():
+        tst.pop("owned_pos", None)
+        tst.pop("last_manual_guard", None)
+
+    def _sync_owned_registry(cur_snap):
+        """成功结束时登记/清档：有仓且止损就位 → 登记当前真实仓位；空仓 → 清档。"""
+        if not live:
+            return                      # 演练模式绝不改建档
+        st = _step_size()
+        amt = (cur_snap.get("fut_amt") or 0.0) if cur_snap else 0.0
+        if abs(amt) <= st * 0.5:
+            amt = 0.0
+        if amt != 0:
+            tst["owned_pos"] = make_owned_pos(cur_snap, bar_date)
+            tst.pop("last_manual_guard", None)
+        else:
+            _clear_owned()
 
     def _sync_stop(snap):
         """
@@ -2037,6 +2102,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             tst["last_run"] = M.fdt()
             tst["last_bar"] = bar_date
             tst["last_error"] = "第 %d 轮读账户失败：%s" % (rd, e)
+            # 前面轮次若已开/平仓后又读账户失败 = 半吊子回滚 → 清档，避免留对不上的档
+            if did_change_pos["v"]:
+                _clear_owned()
             save_trade_state(tst)
             return False, rounds + [{"round": rd, "actions": [],
                                      "notes": ["第 %d 轮读账户失败：%s" % (rd, e)]}], snap
@@ -2049,6 +2117,8 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             tst["last_run"] = M.fdt()
             tst["last_bar"] = bar_date
             tst["last_error"] = "账户权益为 0"
+            # 账户已空（被强平/划走）→ 必无脚本仓位，清档
+            _clear_owned()
             save_trade_state(tst)
             if live:
                 send_trade_alert(cfg, "equity_zero", "账户权益为 0，无法下单",
@@ -2058,6 +2128,54 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                                  bar_date)
             return False, rounds + [{"round": rd, "actions": [],
                                      "notes": ["账户权益为 0，无法计算目标仓位"]}], snap
+        # ========== 持仓归属守卫：脚本只认自己开出的仓（仅实盘生效）==========
+        # 用户口径：
+        #   ① 真实有仓、建档为空或不符 → 判定为你手动开/改的仓 → 不挂止损、不平仓、
+        #      不反手，只报警（不清建档、不写 last_live_bar，记 last_manual_guard 供后续核对）。
+        #   ② 真实空仓、建档非空 → 说明被手动平了 → 清建档、本轮不动（不会「你平完立刻补回」）。
+        if rd == 1 and live:
+            _step = _step_size()
+            _real = snap["fut_amt"]
+            if abs(_real) <= _step * 0.5:
+                _real = 0.0
+            _owned = tst.get("owned_pos")
+            _guard = None
+            if _real != 0 and not owned_pos_matches(_owned, snap, _step):
+                _guard = "manual_open"
+            elif _real == 0 and _owned:
+                _guard = "manual_close"
+            if _guard:
+                if _guard == "manual_close":
+                    _clear_owned()
+                    tst["last_run"] = M.fdt()
+                    tst["last_bar"] = bar_date
+                    save_trade_state(tst)
+                    msg = ("检测到真实空仓、但脚本建档非空 → 判定为你手动平仓；"
+                           "已清除建档，本轮不补仓、不反手（不会「你平完立刻补回」）。")
+                    title = "检测到手动平仓（已清建档，本轮不动）"
+                    lines = [msg, "建档已清除；如要脚本继续按信号交易，下一轮信号变化时会自动重新建仓。"]
+                else:
+                    tst["last_manual_guard"] = M.fdt()
+                    tst["last_run"] = M.fdt()
+                    tst["last_bar"] = bar_date
+                    save_trade_state(tst)
+                    msg = ("检测到真实有仓、但脚本建档为空或不符 → 判定为你手动开/改的仓；"
+                           "脚本不挂止损、不平仓、不反手，只报警。")
+                    title = "检测到手动开/改仓（脚本不介入，只报警）"
+                    lines = [msg,
+                             "真实持仓：合约 %+.6f @ %.2f"
+                             % (snap["fut_amt"], snap.get("fut_entry") or 0.0),
+                             "脚本建档：%s" % (_owned or "空"),
+                             "→ 请自行核对仓位与止损；若要交回脚本管理，请先恢复仓位/止损与脚本口径一致。"]
+                M.log("")
+                M.log("      ⚠ " + msg)
+                send_trade_alert(cfg, "manual_position", title, lines, bar_date)
+                log_rows.append([M.fdt(), bar_date, sig_label, "manual_guard", "futures", "-",
+                                 "-", "%.2f" % price, "0.00", "-", "WARN", msg])
+                append_trade_log(log_rows)
+                rounds.append({"round": "guard", "actions": [{"text": "⚠ " + msg}],
+                               "notes": lines, "guard": True})
+                return True, rounds, snap
         acts, notes = build_actions(cfg, bnc, snap, target_dir, expo, sig_label,
                                     resize=resize)
 
@@ -2110,6 +2228,8 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                 # 对齐且止损就位 = 本次运行完全成功 → 清掉上一次的 last_error，
                 # 否则失败记录会永远挂着（--status 一直显示旧错误，且自动重试闸会天天触发）。
                 tst.pop("last_error", None)
+                # 持仓归属：仅「仓位已对齐 + 止损挂妥」后才登记建档；空仓则清档。
+                _sync_owned_registry(snap)
                 save_trade_state(tst)
                 return True, rounds, snap
             # 第 2 轮及以后才对齐（典型：第 1 轮刚开完仓）：本轮 snap 已是成交后
@@ -2130,6 +2250,10 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             M.log("      → 执行：" + a["text"])
             ok, oid, detail = run_action(bnc, a, cfg)
             M.log(("        ✔ " if ok else "        ✘ ") + detail)
+            # 记录本轮是否真正改过仓位（供失败路径判定是否清档）
+            if ok and a["kind"] in ("fut_open", "fut_add", "fut_close", "fut_reduce",
+                                    "spot_buy", "spot_sell_all", "spot_reduce"):
+                did_change_pos["v"] = True
             log_rows.append([M.fdt(), bar_date, sig_label, a["kind"],
                              a["market"], a["side"], a["qty_str"],
                              "%.2f" % price, "%.2f" % a["notional"],
@@ -2142,6 +2266,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                 tst["last_run"] = M.fdt()
                 tst["last_bar"] = bar_date
                 tst["last_error"] = "%s 失败：%s" % (a["kind"], detail)
+                # 动作失败 = 可能只做了一半 → 回滚清档（平/反手/开仓都可能留下半吊子仓位）
+                if did_change_pos["v"] or a["kind"] in ("fut_close", "fut_reduce", "fut_open", "fut_add"):
+                    _clear_owned()
                 save_trade_state(tst)
                 # 容错 + 通知：下单/平仓失败一律推邮件（同一天同类只发一封）
                 _is_close = a["kind"] in ("fut_close", "fut_reduce", "blocked",
@@ -2217,6 +2344,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             tst["last_run"] = M.fdt()
             tst["last_bar"] = bar_date
             tst["last_error"] = "下单后读账户失败，止损可能未挂：%s" % e
+            # 仓位可能已开/已平但读不到 → 回滚清档，宁可下一轮重新核对也不留错误建档
+            if did_change_pos["v"]:
+                _clear_owned()
             save_trade_state(tst)
             # 绝不写 last_live_bar —— 这一根没真正搞定，重跑还会继续补挂止损
             return False, rounds + [{"round": "stop", "actions": [],
@@ -2241,15 +2371,21 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         # 本次成功 → 清掉上次失败记录（否则 last_error 永远挂着，--status 误报、
         # 自动重试闸天天触发去查账户）。
         tst.pop("last_error", None)
+        # 只有「开仓成功 + 止损挂妥」后才登记建档；空仓则清档。
+        _sync_owned_registry(snap)
     elif live and converged and not ok_stop:
         # 仓位 OK 但止损没就位：不写 last_live_bar（否则同一天重跑只会提示「已执行过」），
         # 留 last_error 让 --status 和邮件一眼看到「还没真正搞定」。
         tst["last_error"] = "仓位已对齐，但止损单未就位（见日志/邮件）"
+        if did_change_pos["v"]:
+            _clear_owned()
     elif live and not converged:
         # ⚠ 没收敛时**绝不能**记 last_live_bar：否则下次同一天重跑只会提示
         #   「这根之前已经执行过」，用户以为已搞定就不补了 → 仓位长期不对齐。
         #   留 last_error 让人一眼看出「上次没跑完」。
         tst["last_error"] = "跑满 %d 轮未收敛，仓位未完全对齐" % max_rounds
+        if did_change_pos["v"]:
+            _clear_owned()
     tst["last_run"] = M.fdt()
     tst["last_bar"] = bar_date
     tst["last_signal"] = sig_label
@@ -2342,6 +2478,24 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
             _warn = "  ⚠ 空头当前无止损保护！" if (snap["fut_amt"] < 0 and _ss > 0) else ""
             M.log("  已挂止损单：无%s" % _warn)
     M.log("  账户权益 %.2f USDT · 合约可用保证金 %.2f" % (snap["equity"], snap["available"]))
+    # 持仓归属建档：脚本只认自己开出的仓。展示建档与真实仓位是否相符，方便人工验收。
+    _owned = (load_trade_state() or {}).get("owned_pos")
+    _step = _step_size() if hasattr(bnc, "rules") else 1e-12
+    _real = snap["fut_amt"]
+    if abs(_real) <= _step * 0.5:
+        _real = 0.0
+    if _owned:
+        _ok = owned_pos_matches(_owned, snap, _step)
+        M.log("  脚本建档：%+.6f @ %.2f（%s，%s）→ 与真实仓位%s"
+              % (to_float(_owned.get("amt")), to_float(_owned.get("entry")),
+                 _owned.get("bar_date") or "—", _owned.get("at") or "—",
+                 "相符 ✓" if _ok else "不符 ✘（判定为手动开/改仓，脚本不介入）"))
+        if not _ok:
+            M.log("  ⚠ 真实仓位与建档不符 → 下次真实下单时只报警，不挂止损、不平仓、不反手。")
+    elif _real != 0:
+        M.log("  脚本建档：空（真实有仓 %+.6f，未建档 → 判定为手动开仓，脚本不介入）" % _real)
+    else:
+        M.log("  脚本建档：空（真实空仓）")
     M.log("")
     M.log("【策略目标】")
     M.log("  最新已收盘日线 %s · 收盘 %.2f" % (bar_date, price))

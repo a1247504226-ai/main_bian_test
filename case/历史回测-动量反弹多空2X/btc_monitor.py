@@ -1032,6 +1032,11 @@ def execute_plan(pos, cfg, binance, price, live, bar_date=None, sig_label=None):
                                      price, bar_date, sig_label, live=True)
         out = []
         for rd in rounds:
+            # 持仓归属守卫轮只报警、不介入，不叠加 ✔/✘（避免误读成下单成功或失败）
+            if rd.get("guard"):
+                for a in rd["actions"]:
+                    out.append(a["text"])
+                continue
             mark = "✘ " if rd.get("failed") else "✔ "
             for a in rd["actions"]:
                 out.append(mark + a["text"])
@@ -2385,13 +2390,17 @@ def main():
     #   ③ 上次下单有错（trade_state.last_error）→ 需补单/核对
     #   ④ 开了 resize_on_drift（每日再平衡模式）
     #   ⑤ 引擎推演的持仓变了（entry_date 与上次记录不同：典型是空头止损后重进）
+    #   ⑥ 脚本建档非空 / 上次检测到手动仓 → 必须每天核对真实仓位是否被手动平/改，
+    #      否则「只认自己开出的仓」的归属守卫根本不会触发（用户手动平了也发现不了）。
     _need_account = bool(changes) or explicit_live
     if not _need_account and strict_bool(cfg["binance"].get("resize_on_drift"),
                                          "binance.resize_on_drift", default=False):
         _need_account = True
     if not _need_account:
         try:
-            if (T.load_trade_state() or {}).get("last_error"):
+            _tst = T.load_trade_state() or {}
+            if (_tst.get("last_error") or _tst.get("owned_pos")
+                    or _tst.get("last_manual_guard")):
                 _need_account = True
         except Exception:
             pass
