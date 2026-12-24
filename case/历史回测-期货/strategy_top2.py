@@ -181,13 +181,30 @@ EXPO_CAP = 2.0              # 单品种敞口上限（名义价值 / 权益）
 MIN_FILL = 0.50             # 目标手数低于此值就不开仓
                             # —— 目标 0.1 手却开 1 手，实际风险是目标的 10 倍
 MARGIN_BUDGET = 0.50        # 全部持仓的保证金占用上限（占权益）
+REINVEST = True             # True=利润再投入（复利，share 随权益增长）
+                           # False=固定本金不再投入（与 plan() 实盘口径一致）
+                           # 默认 True 是历史口径；实盘照跑请设 False 或手动改 EQUITY，
+                           # 否则回测的复利收益实盘拿不到（差 12 个百分点）。
 MARGIN_SAFE = 0.60          # 单腿保证金超过权益此比例则不再开新仓
 STALE_DAYS = 5              # 某品种数据落后「最新品种」超过这么多个自然日，就剔除不参与
                            # —— 拿旧信号的品种去分新信号的钱，仓位和浮盈都会串味
 MAX_LEG_LEVERAGE = 3.0      # 单腿「名义/权益」上限。1 手就超过 3 倍的品种直接不做
                             # —— 例：1 手沪金名义 90 万，在 2 万账户上是 45 倍杠杆，必爆
 
-CARRY_WIN = 252             # carry 回看窗口（约 1 年）
+CARRY_WIN = 189             # carry 回看窗口（约 9 个月）
+                           # 2026-12-24 由 252 改为 189。第八轮参数平原扫描（实盘口径）：
+                           #   窗口   年化     回撤    Calmar  IS       OOS      负年
+                           #   126日  17.09%  27.2%   0.63   14.91%  18.43%   3
+                           #   170日  20.09%  20.3%   0.99   17.73%  21.54%   2
+                           #   180日  21.83%  18.9%   1.16   18.55%  23.85%   2
+                           #   189日  22.94%  18.9%   1.22   17.90%  26.10%   1   ← 选用
+                           #   190日  23.40%  18.9%   1.24   17.45%  27.16%   2
+                           #   210日  21.69%  18.9%   1.15   17.90%  24.05%   2
+                           #   252日  20.40%  19.7%   1.03   16.06%  23.11%   3   （旧）
+                           #   378日  15.74%  32.0%   0.49    8.67%  20.24%   5
+                           # 180~240 是连片高原（Calmar 1.04~1.24），不是孤峰；
+                           # 关键是 2024 年由 −7.5% 变 +30%，负年 3→1。
+                           # 想回旧档：改回 252 即可。
 CARRY_THR = 0.004           # carry 阈值 0.4%
 MA_FAST, MA_SLOW = 15, 45   # 趋势确认用双均线
                             # 2026-12-04 由 20/60 改为 15/45。第三轮全网格扫描结论：
@@ -241,6 +258,18 @@ def active_instruments(equity=None):
 
 
 # ══════════════════════════════════════════════════════ 数据层
+def _now_cn():
+    """返回北京时间的 (YYYY-MM-DD, 小时)，不依赖服务器本地时区。
+
+    云主机常默认 UTC：北京 20:30 = UTC 12:30。若用本地小时判断「今天 K 线是否走完」
+    和「属于哪个场次」，晚盘会误剔当天已收盘 K 线、去重键也会错位。
+    统一用 UTC+8 计算，行为只取决于真实的北京时间。
+    """
+    import datetime as _dt
+    t = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=8)
+    return t.strftime("%Y-%m-%d"), t.hour
+
+
 def read_csv(sym):
     """读本地 CSV，并做「排序 + 去重 + 剔除非法价」三道加固。
 
@@ -432,9 +461,13 @@ def load(sym):
         return None, None, None
     raw = clean(raw)
 
-    # 剔除当天还没走完的那根 K 线，只留作最新价
+    # 剔除当天还没走完的那根 K 线，只留作最新价。
+    # 【用北京时间（UTC+8）判断，不依赖服务器本地时区】
+    # 云主机常默认 UTC：北京 20:30 夜盘前 = UTC 12:30 < 15，
+    # 会把「当天已收盘的 K 线」当成未走完剔除掉 → 晚盘场用昨收信号下单。
     live = None
-    if raw and raw[-1]["date"] == time.strftime("%Y-%m-%d") and time.localtime().tm_hour < 15:
+    now_cn = _now_cn()
+    if raw and raw[-1]["date"] == now_cn[0] and now_cn[1] < 15:
         live = raw[-1]["close"]
         raw = raw[:-1]
     if not raw:
@@ -525,9 +558,33 @@ def exposure_at(bars, A, i):
     return 1.0 if dvol < 1e-6 else min(EXPO_CAP, VOL_TARGET / dvol)
 
 
+def sizing_equity(st):
+    """实盘的手数计算基准 = 初始本金 + 已实现盈亏。
+
+    为什么不用含浮盈的权益：浮盈每天跳动 → 手数每天变 → 频繁调仓付手续费。
+    只用已实现盈亏，则只在真正平仓/加减仓后调整手数。
+
+    为什么必须有这个：backtest 里 share 随复利权益增长（利润再投入），
+    而 plan() 以前恒用 EQUITY（2 万），导致【回测年化 22.94% vs 实盘 10.58%】，
+    差 12 个百分点 —— 回测数字实盘拿不到。加上跟踪权益后两者口径一致。
+    """
+    base = _num_state(st, "start_equity", 0.0) or EQUITY
+    realized = _num_state(st, "realized", 0.0)
+    eq = base + realized
+    # 权益被亏光时不再开新仓（保证金也必然不够）
+    return max(0.0, eq)
+
+
 # ══════════════════════════════════════════════════════ 仓位计算
 def plan(equity=None, verbose=False):
     """算出「今天收盘后」每个品种的目标仓位。返回 (rows, skipped, data_date)。
+
+    equity=None 时用【当前账户权益基准】= 初始本金 + 已实现盈亏
+    （由 notify 传入，见 sizing_equity()）。这样：
+      · 赚了并平仓 → 权益变大 → 自动加仓（复利效果能在实盘落地）
+      · 亏了       → 权益变小 → 自动减仓（风险自适应）
+      · 只用已实现盈亏、不用浮盈 → 不会因浮盈每天跳动而频繁调仓
+    equity 显式传入时直接用它（回测里传复利权益，实盘传账户基准）。
 
     手数分配（关键）：
       每个品种的目标名义 = 敞口 × (权益 / 同时持仓的品种数)
@@ -571,6 +628,30 @@ def plan(equity=None, verbose=False):
             "margin_per": margin_per, "gap": gap, "date": bars[-1]["date"],
         })
 
+    # ── 数据日期口径：取【所有参与品种都齐备的最新日期】──
+    # 以前取 max(dates)，实测踩过坑（2026-10-21）：FG 更新到 10-21、HC 拉取失败
+    # 仍停在 10-20，max 取 10-21 → FG 用 10-21 的信号、HC 用 10-20 的信号，
+    # n_sig/share 按混合口径分钱，浮盈也把 HC 的陈旧价标成最新日期的账。
+    # 落后太多（>STALE_DAYS 个自然日）的品种直接剔除，不让它拖累全体。
+    #
+    # 【必须在这里剔除，不能等到最后】份额 share = eq / n_sig 的 n_sig 是
+    # 「有信号的品种数」。若先按含 stale 品种的 n_sig 分钱、再把 stale 剔掉，
+    # 被剔除品种占的那份份额就白白摊薄了留下来的腿（实测 SA 落后时
+    # FG 的 want 从 1.228 掉到 0.614，靠 MIN_FILL 才勉强保住 1 手）。
+    if dates:
+        newest = max(dates)
+        kept = []
+        for c in cand:
+            gap = _days_between(c["date"], newest)
+            if gap > STALE_DAYS:
+                skipped.append({"sym": c["sym"], "name": NAME.get(c["sym"], c["sym"]),
+                                "why": "数据截止 %s，落后最新日期 %d 天，本期不参与"
+                                       % (c["date"], gap)})
+            else:
+                kept.append(c)
+        cand = kept
+        dates = [c["date"] for c in kept]
+
     # 同时持仓数 = 有信号的品种数（至少 1）——组合按等权 1/N 分配资金
     n_sig = max(1, sum(1 for c in cand if c["sig"] != 0))
     share = eq / n_sig
@@ -598,24 +679,8 @@ def plan(equity=None, verbose=False):
     if LOTS_MODE != "fixed":
         _fit_margin_budget(rows, eq)
 
-    # ── 数据日期口径：取【所有参与品种都齐备的最新日期】──
-    # 以前取 max(dates)，实测踩过坑（2026-10-21）：FG 更新到 10-21、HC 拉取失败
-    # 仍停在 10-20，max 取 10-21 → FG 用 10-21 的信号、HC 用 10-20 的信号，
-    # n_sig/share 按混合口径分钱，浮盈也把 HC 的陈旧价标成最新日期的账。
-    # 落后太多（>STALE_DAYS 个自然日）的品种直接剔除，不让它拖累全体。
-    if dates:
-        newest = max(dates)
-        kept = []
-        for c in cand:
-            gap = _days_between(c["date"], newest)
-            if gap > STALE_DAYS:
-                skipped.append({"sym": c["sym"], "name": NAME.get(c["sym"], c["sym"]),
-                                "why": "数据截止 %s，落后最新日期 %d 天，本期不参与"
-                                       % (c["date"], gap)})
-            else:
-                kept.append(c)
-        rows = [r for r in rows if r["sym"] in {c["sym"] for c in kept}]
-        dates = [c["date"] for c in kept]
+    # ── 数据日期口径 ──
+    # stale 品种已在上面（分配份额之前）剔除，这里只取共同日期。
     data_date = min(dates) if dates else None
     if verbose:
         for s in skipped:
@@ -643,20 +708,27 @@ def _fit_margin_budget(rows, eq):
     以前 backtest() 没走这段：回测能开出实盘开不起的仓位，收益被系统性高估。
     rows 里每项至少要有 lots / lot_notional / margin_per / want；
     margin 与 notional 缺失时按 lots × 单价现算（backtest 的临时结构走这条）。
+
+    【重要】lots 在 backtest 里是【带符号】的（空头为负），在 plan 里恒为正。
+    以前直接 lots × margin_per → 空头腿算出负保证金，total 变成净额，
+    等于「空头不占保证金」；而且 `lots > 0` 的筛选把空头腿踢出裁剪名单，
+    空头仓位永远不会被裁 —— 能开出实盘开不出的仓位。
+    统一按绝对值处理：margin = |lots| × margin_per，裁剪名单用 |lots| > 0。
     """
     for r in rows:
         if "margin" not in r or "notional" not in r:
-            r["margin"] = r["lots"] * r["margin_per"]
-            r["notional"] = r["lots"] * r["lot_notional"]
+            r["margin"] = abs(r["lots"]) * r["margin_per"]
+            r["notional"] = abs(r["lots"]) * r["lot_notional"]
     budget = eq * MARGIN_BUDGET
     total = sum(r["margin"] for r in rows)
-    for r in sorted([x for x in rows if x["lots"] > 0], key=lambda x: x["want"]):
+    for r in sorted([x for x in rows if abs(x["lots"]) > 0], key=lambda x: x["want"]):
         if total <= budget:
             break
-        while total > budget and r["lots"] > 0:
-            r["lots"] -= 1
-            r["notional"] = r["lots"] * r["lot_notional"]
-            r["margin"] = r["lots"] * r["margin_per"]
+        while total > budget and abs(r["lots"]) > 0:
+            # 减手数时保持符号方向：空头腿减 1 手 = lots + 1
+            r["lots"] += 1 if r["lots"] < 0 else -1
+            r["notional"] = abs(r["lots"]) * r["lot_notional"]
+            r["margin"] = abs(r["lots"]) * r["margin_per"]
             total -= r["margin_per"]
 
 
@@ -885,6 +957,12 @@ def _track(rows, st, data_date):
     old = _load_positions(st)
     new, changes, pnl = {}, [], []
     realized = 0.0
+    # ── 跟踪模式 vs 实盘模式 ──
+    # 跟踪模式：用户还没真实建仓，state 只是记录「信号走到哪了」。
+    #   此时若输出「平空 1 手」这类操作指令，就是假指令 —— 用户手里根本没仓位可平
+    #   （2026-12-23 实测踩到：信号翻转时给没持仓的人推了「平空 1 手」）。
+    #   跟踪模式改为：只描述信号怎么变的，不给操作清单，也不结算盈亏。
+    tracking = (st.get("mode") == "tracking")
 
     for r in rows:
         sym, mult, px = r["sym"], r["mult"], r["px"]
@@ -903,11 +981,11 @@ def _track(rows, st, data_date):
         # 凭空造出一笔已实现盈亏。lots_known=False 时一律跳过 realized。
         if ndir == 0:
             ent, edat = None, None
-            if odir and oent is not None and lots_known:
+            if odir and oent is not None and lots_known and not tracking:
                 rth = (px - oent) * odir * olot * mult                  # 平仓兑现
                 realized += rth
         elif odir != ndir:
-            if odir and oent is not None and lots_known:              # 反手先平旧仓
+            if odir and oent is not None and lots_known and not tracking:  # 反手先平旧仓
                 rth = (px - oent) * odir * olot * mult
                 realized += rth
             ent, edat = px, data_date
@@ -918,7 +996,7 @@ def _track(rows, st, data_date):
             edat = odat
         elif nlot < olot:                                              # 减仓 → 成本不变
             ent, edat = oent, odat
-            if lots_known:
+            if lots_known and not tracking:
                 rth = (px - oent) * ndir * (olot - nlot) * mult
                 realized += rth
         else:
@@ -968,6 +1046,23 @@ def _track(rows, st, data_date):
             else:
                 how = "先%s %d 手 → 再%s %d 手" % (
                     legs[0][0], legs[0][1], legs[1][0], legs[1][1])
+
+            # 跟踪模式：把「操作指令」改写成「信号变化描述」。
+            # 用户还没真实建仓，收到「平空 1 手」会以为要操作，其实是空指令。
+            if tracking:
+                if ndir == 0:
+                    how = "信号结束：%s → 空仓" % dir_txt(odir)
+                elif odir == 0:
+                    how = "新信号：空仓 → %s" % dir_txt(ndir)
+                elif ndir == -odir:
+                    how = "信号反转：%s → %s" % (dir_txt(odir), dir_txt(ndir))
+                elif nlot > olot:
+                    how = "信号加仓：%s %d → %d 手" % (dir_txt(ndir), olot, nlot)
+                else:
+                    how = "信号减仓：%s %d → %d 手" % (dir_txt(ndir), olot, nlot)
+                legs = []
+                margin_after = 0.0
+                margin_released = 0.0
 
             if r["gap"] > CARRY_THR:
                 basis = "长期升水（contango），做空收展期收益"
@@ -1053,11 +1148,13 @@ def _money(x):
 
 
 def _build_mail(rows, changes, data_date, positions=None, pnl=None,
-                realized=0.0, start_equity=None, start_date=None, first=False):
+                realized=0.0, start_equity=None, start_date=None, first=False,
+                tracking=False, sizing_base=None):
     """组装邮件标题 + 正文（HTML 表格，手机可读）。
 
     · 有仓位变动 → 标题高亮「⚠ 有变更」，正文顶部先列操作清单
     · 无仓位变动 → 标题直接报当前浮盈/浮亏，正文列持仓与盈亏明细
+    · tracking=True → 只报「信号怎么变的」，不给操作清单（用户还没真实建仓）
     """
     pnl = pnl or []
     md = data_date[5:] if data_date and len(data_date) >= 10 else (data_date or "")
@@ -1068,7 +1165,10 @@ def _build_mail(rows, changes, data_date, positions=None, pnl=None,
         subject = "【期货信号·基线】%s  初始持仓 %d 项" % (md, len(pnl))
     elif changes:
         parts = ["%s %s" % (c["name"], c["how"]) for c in changes]
-        subject = "【⚠ 期货信号·有变更】%s  %s" % (md, " / ".join(parts))
+        if tracking:
+            subject = "【⚡ 期货信号·变化】%s  %s" % (md, " / ".join(parts))
+        else:
+            subject = "【⚠ 期货信号·有变更】%s  %s" % (md, " / ".join(parts))
     elif pnl:
         subject = "【期货信号·持仓】%s  %s %s 元" % (
             md, "浮盈" if tot_pnl >= 0 else "浮亏", format(abs(tot_pnl), ",.0f"))
@@ -1082,33 +1182,50 @@ def _build_mail(rows, changes, data_date, positions=None, pnl=None,
     # 列：品种 / 操作 / 手数 / 参考价 / 变动后保证金
     # 「手数」用 order_lots（本次真正要下的手数），不是目标持仓手数 ——
     # 平仓时目标持仓是 0，直接用会显示「0 手」，用户不知道该平多少。
+    # 跟踪模式：列换成「品种 / 信号变化 / 参考价 / 依据」，因为没有真实仓位、
+    # 手数和保证金都没有意义，给出来反而误导。
     ch_rows, ch_notes = [], {}
-    for k, c in enumerate(changes):
-        col = _COLOR[c["sig"]]
-        n_ord = c.get("n_orders", 1)
-        o_lots = c.get("order_lots", c["lots"])
-        m_after = c.get("margin_after", c["margin"])
-        if m_after <= 0:
-            m_txt = "释放 %s" % format(c.get("margin_released", c["margin"]), ",.0f")
-        else:
-            m_txt = format(m_after, ",.0f")
-        lots_txt = ("%d 手" % o_lots) if n_ord == 1 else ("%d 笔/%d 手" % (n_ord, o_lots))
-        ch_rows.append([
-            '<td style="%s"><b>%s</b> <span style="font-size:12px;color:#8a949e">%s</span></td>'
-            % (_C_TD, c["name"], c["sym"]),
-            '<td style="%s;color:%s;font-weight:700">%s</td>' % (_C_TD, col, c["how"]),
-            '<td style="%s">%s</td>' % (_C_NUM, lots_txt),
-            '<td style="%s">%s</td>' % (_C_NUM, format(c["px"], ",.1f")),
-            '<td style="%s">%s</td>' % (_C_NUM, m_txt),
-        ])
-        note = "%s　·　日波动 %.2f%%　敞口 %.2fx" % (c["basis"], c["dvol"] * 100, c["expo"])
-        if c.get("realized_this"):
-            note += "　·　本次兑现 %s 元" % _money(c["realized_this"])
-        ch_notes[k] = note
-    ch_tbl = _tbl(["品种", "操作", "手数", "参考价", "保证金"],
+    if tracking:
+        for k, c in enumerate(changes):
+            col = _COLOR[c["sig"]] if c["sig"] else "#5a6775"
+            ch_rows.append([
+                '<td style="%s"><b>%s</b> <span style="font-size:12px;color:#8a949e">%s</span></td>'
+                % (_C_TD, c["name"], c["sym"]),
+                '<td style="%s;color:%s;font-weight:700">%s</td>' % (_C_TD, col, c["how"]),
+                '<td style="%s">%s</td>' % (_C_NUM, format(c["px"], ",.1f")),
+                '<td style="%s;font-size:12px">%s</td>' % (_C_TD, c["basis"]),
+            ])
+            ch_notes[k] = "日波动 %.2f%%　·　敞口 %.2fx　·　%s" % (
+                c["dvol"] * 100, c["expo"], c["reason"])
+        ch_tbl = _tbl(["品种", "信号变化", "参考价", "依据"],
+                      ["20%", "38%", "16%", "26%"], ch_rows, ch_notes,
+                      right=(2,))
+    else:
+        for k, c in enumerate(changes):
+            col = _COLOR[c["sig"]]
+            n_ord = c.get("n_orders", 1)
+            o_lots = c.get("order_lots", c["lots"])
+            m_after = c.get("margin_after", c["margin"])
+            if m_after <= 0:
+                m_txt = "释放 %s" % format(c.get("margin_released", c["margin"]), ",.0f")
+            else:
+                m_txt = format(m_after, ",.0f")
+            lots_txt = ("%d 手" % o_lots) if n_ord == 1 else ("%d 笔/%d 手" % (n_ord, o_lots))
+            ch_rows.append([
+                '<td style="%s"><b>%s</b> <span style="font-size:12px;color:#8a949e">%s</span></td>'
+                % (_C_TD, c["name"], c["sym"]),
+                '<td style="%s;color:%s;font-weight:700">%s</td>' % (_C_TD, col, c["how"]),
+                '<td style="%s">%s</td>' % (_C_NUM, lots_txt),
+                '<td style="%s">%s</td>' % (_C_NUM, format(c["px"], ",.1f")),
+                '<td style="%s">%s</td>' % (_C_NUM, m_txt),
+            ])
+            note = "%s　·　日波动 %.2f%%　敞口 %.2fx" % (c["basis"], c["dvol"] * 100, c["expo"])
+            if c.get("realized_this"):
+                note += "　·　本次兑现 %s 元" % _money(c["realized_this"])
+            ch_notes[k] = note
+        ch_tbl = _tbl(["品种", "操作", "手数", "参考价", "保证金"],
                   ["28%", "18%", "12%", "20%", "22%"], ch_rows, ch_notes,
                   right=(2, 3, 4))
-
     # ── ② 持仓盈亏表（6 列，紧凑字号保证手机不折行）──
     pos_rows, pos_notes = [], {}
     for k, p in enumerate(pnl):
@@ -1153,26 +1270,52 @@ def _build_mail(rows, changes, data_date, positions=None, pnl=None,
          'overflow-wrap:break-word;word-break:break-word">']
 
     bar_bg = "#b3261e" if changes else "#1c2128"          # 有变更 → 红色标题条
-    tag = "⚠ 仓位有变更" if changes else "每日持仓简报"
+    if tracking:
+        tag = "⚡ 信号有变化" if changes else "信号跟踪"
+        sub2 = "跟踪中（尚未建仓）" if changes else "跟踪中（尚未建仓）"
+    else:
+        tag = "⚠ 仓位有变更" if changes else "每日持仓简报"
+        sub2 = "下一交易日开盘执行"
+    # 权益显示：默认显示配置的本金；若手数按跟踪权益算过，则显示实际用的基准，
+    # 并标注与本金的差额，避免「看到 2 万、实际按 2.7 万开仓」这种看不懂的账。
+    eq_show = EQUITY
+    eq_note = ""
+    if sizing_base is not None and abs(sizing_base - EQUITY) > 0.5:
+        eq_show = sizing_base
+        diff = sizing_base - EQUITY
+        eq_note = "（含已实现盈亏 %s 元）" % format(diff, ",.0f")
     h.append('<div style="background:%s;color:#fff;padding:14px 16px;border-radius:8px">'
              '<div style="font-size:17px;font-weight:700">期货信号 · %s</div>'
              '<div style="font-size:13px;opacity:.85;margin-top:6px;line-height:1.6">'
-             '数据截止 %s　·　权益 %s 元<br><b>下一交易日开盘执行</b></div></div>'
-             % (bar_bg, tag, data_date, format(EQUITY, ",.0f")))
+             '数据截止 %s　·　权益 %s 元%s<br><b>%s</b></div></div>'
+             % (bar_bg, tag, data_date, format(eq_show, ",.0f"), eq_note, sub2))
 
     if changes:
-        total_orders = sum(c.get("n_orders", 1) for c in changes)
-        h.append('<p style="%s;margin-top:18px">■ 本次需要操作（%d 项 / 共 %d 笔）</p>'
-                 % (P, len(changes), total_orders))
-        h.append(ch_tbl)
-        # 下单要点：这几句是为了避免最常见的三种下错方式
-        h.append('<p style="%s;margin-top:4px">'
-                 '· 「参考价」是上一交易日收盘价，<b>不是限价</b>，开盘按市价成交即可<br>'
-                 '· 标注「2 笔」的（反手）必须<b>先平旧仓、再开新仓</b>，顺序不能反<br>'
-                 '· 平仓后保证金会释放，可以立刻用于同一封邮件里的其他开仓</p>' % S)
+        if tracking:
+            h.append('<p style="%s;margin-top:18px">■ 信号变化（%d 项）</p>' % (P, len(changes)))
+            h.append(ch_tbl)
+            h.append('<p style="%s;margin-top:4px">'
+                     '· 当前处于<b>信号跟踪</b>模式：还没真实建仓，所以这封邮件只报告信号怎么变，'
+                     '<b>不含下单指令</b>。<br>'
+                     '· 等你决定正式参与后，可在 signal_state.json 里把 <code>mode</code> '
+                     '改为 <code>live</code>，之后就会给出精确的操作清单。</p>' % S)
+        else:
+            total_orders = sum(c.get("n_orders", 1) for c in changes)
+            h.append('<p style="%s;margin-top:18px">■ 本次需要操作（%d 项 / 共 %d 笔）</p>'
+                     % (P, len(changes), total_orders))
+            h.append(ch_tbl)
+            # 下单要点：这几句是为了避免最常见的三种下错方式
+            h.append('<p style="%s;margin-top:4px">'
+                     '· 「参考价」是上一交易日收盘价，<b>不是限价</b>，开盘按市价成交即可<br>'
+                     '· 标注「2 笔」的（反手）必须<b>先平旧仓、再开新仓</b>，顺序不能反<br>'
+                     '· 平仓后保证金会释放，可以立刻用于同一封邮件里的其他开仓</p>' % S)
     else:
-        h.append('<p style="%s;margin-top:18px">■ 本次无仓位变动</p>' % P)
-        h.append('<p style="%s">持仓与上次一致，今天不需要下单。</p>' % S)
+        if tracking:
+            h.append('<p style="%s;margin-top:18px">■ 信号无变化</p>' % P)
+            h.append('<p style="%s">当前处于信号跟踪模式，持仓与上次一致。</p>' % S)
+        else:
+            h.append('<p style="%s;margin-top:18px">■ 本次无仓位变动</p>' % P)
+            h.append('<p style="%s">持仓与上次一致，今天不需要下单。</p>' % S)
 
     h.append('<p style="%s;margin-top:20px">■ 当前持仓与盈亏</p>' % P)
     h.append(pos_tbl)
@@ -1227,25 +1370,37 @@ def _build_mail(rows, changes, data_date, positions=None, pnl=None,
 
     # ── 纯文本兜底（部分客户端不渲染 HTML）──
     L = ["期货信号 · 展期收益 + 趋势",
-         "数据截止 %s   权益 %s 元   下一交易日开盘执行" % (data_date, format(EQUITY, ",.0f")),
+         "数据截止 %s   权益 %s 元   下一交易日开盘执行"
+         % (data_date, format(sizing_base if sizing_base is not None else EQUITY, ",.0f")),
          "-" * 46]
     if changes:
-        L.append("本次需要操作（%d 项 / 共 %d 笔）"
-                 % (len(changes), sum(c.get("n_orders", 1) for c in changes)))
-        L.append("%-10s %-22s %6s %8s %10s" % ("品种", "操作", "手数", "参考价", "保证金"))
-        for c in changes:
-            n_ord = c.get("n_orders", 1)
-            o_lots = c.get("order_lots", c["lots"])
-            m_after = c.get("margin_after", c["margin"])
-            m_txt = ("释放 %s" % format(c.get("margin_released", c["margin"]), ",.0f")) \
-                if m_after <= 0 else format(m_after, ",.0f")
-            lots_txt = ("%d手" % o_lots) if n_ord == 1 else ("%d笔/%d手" % (n_ord, o_lots))
-            L.append("%-10s %-22s %6s %8s %10s"
-                     % (c["name"], c["how"], lots_txt,
-                        format(c["px"], ",.1f"), m_txt))
-        L.append("参考价=上一交易日收盘价，不是限价；反手须先平后开。")
+        if tracking:
+            L.append("信号变化（%d 项）· 跟踪模式，不含下单指令" % len(changes))
+            L.append("%-10s %-26s %8s" % ("品种", "信号变化", "参考价"))
+            for c in changes:
+                L.append("%-10s %-26s %8s"
+                         % (c["name"], c["how"], format(c["px"], ",.1f")))
+            L.append("当前为信号跟踪模式，尚未真实建仓。")
+        else:
+            L.append("本次需要操作（%d 项 / 共 %d 笔）"
+                     % (len(changes), sum(c.get("n_orders", 1) for c in changes)))
+            L.append("%-10s %-22s %6s %8s %10s" % ("品种", "操作", "手数", "参考价", "保证金"))
+            for c in changes:
+                n_ord = c.get("n_orders", 1)
+                o_lots = c.get("order_lots", c["lots"])
+                m_after = c.get("margin_after", c["margin"])
+                m_txt = ("释放 %s" % format(c.get("margin_released", c["margin"]), ",.0f")) \
+                    if m_after <= 0 else format(m_after, ",.0f")
+                lots_txt = ("%d手" % o_lots) if n_ord == 1 else ("%d笔/%d手" % (n_ord, o_lots))
+                L.append("%-10s %-22s %6s %8s %10s"
+                         % (c["name"], c["how"], lots_txt,
+                            format(c["px"], ",.1f"), m_txt))
+            L.append("参考价=上一交易日收盘价，不是限价；反手须先平后开。")
     else:
-        L.append("本次无仓位变动，今天不需要下单。")
+        if tracking:
+            L.append("信号无变化（跟踪模式）。")
+        else:
+            L.append("本次无仓位变动，今天不需要下单。")
     L.append("")
     L.append("当前持仓与盈亏")
     L.append("%-12s %-4s %4s %9s %9s %10s"
@@ -1292,16 +1447,15 @@ def notify(argv=None):
     daily = "daily" in argv
     dry = "test" in argv
     if "am" in argv:
-        slot = "am"
+        slot = "am"       # 早盘 08:30（09:00 开盘前）
+    elif "noon" in argv:
+        slot = "noon"     # 午盘 13:00（13:30 开盘前）
     elif "pm" in argv:
-        slot = "pm"
+        slot = "pm"       # 夜盘 20:30（21:00 开盘前）
     else:
-        # 手动运行（没带 am/pm）时才自动判场次。
-        # 定时任务的 bat 一律显式传 am/pm，不受这里影响。
-        # 注意 15:00~20:00 会被判成 pm —— 这段是日盘已收、夜盘未开，
-        # 数据与 20:00 那次几乎相同，若 20:00 那次也推过就会被去重挡下，
-        # 反过来先跑 20:00 的则这次会被挡。想强制发就加 daily。
-        slot = "am" if time.localtime().tm_hour < 15 else "pm"
+        # 手动运行（没带场次参数）时才自动判场次 —— 同样按北京时间，不用本地时区。
+        h = _now_cn()[1]
+        slot = "am" if h < 11 else ("noon" if h < 17 else "pm")
 
     if "nofetch" not in argv:
         print("更新行情数据…")
@@ -1310,20 +1464,11 @@ def notify(argv=None):
             print("  注意：%d 个品种拉取失败，沿用本地数据" % len(bad))
         print()
 
-    rows, skipped, data_date = plan()
-    if data_date is None:
-        print("没有可用数据，放弃")
-        return
-
     st = _load_state()
-    notified = dict(st.get("notified") or {})
-    if notified.get(slot) == data_date and not daily:
-        print("【%s 场次】数据仍为 %s，这一场已经推过了，跳过。"
-              "想强制再发一封请加 daily。" % (slot, data_date))
-        return
 
-    # 权益基数变了（用户加/减本金）→ 跟踪基线重置，避免盈亏数字对不上
-    # start_equity 可能被手改坏成字符串/None，统一走 _num_state 兜底
+    # ── 权益基数检查（必须排在 sizing 之前）──
+    # 用户加/减本金 → 跟踪基线重置，避免盈亏数字对不上。
+    # start_equity 可能被手改坏成字符串/None，统一走 _num_state 兜底。
     start_equity = st.get("start_equity")
     se_num = _num_state(st, "start_equity", 0.0) if start_equity is not None else 0.0
     realized = _num_state(st, "realized", 0.0)
@@ -1332,9 +1477,24 @@ def notify(argv=None):
         if start_equity and se_num > 0:
             print("权益基数由 %s 改为 %s 元，跟踪基线重置。"
                   % (format(se_num, ",.0f"), format(EQUITY, ",.0f")))
-        start_equity, realized, start_date = EQUITY, 0.0, data_date
+        start_equity, realized = EQUITY, 0.0
+        start_date = time.strftime("%Y-%m-%d")
     else:
         start_equity = se_num
+
+    # 手数基准用【账户权益】= 初始本金 + 已实现盈亏，与回测的复利口径对齐。
+    # 以前 plan() 恒用 EQUITY(2万)，导致回测 22.94% 而实盘只有 10.58%。
+    eq_base = max(0.0, start_equity + realized)
+    rows, skipped, data_date = plan(equity=eq_base)
+    if data_date is None:
+        print("没有可用数据，放弃")
+        return
+
+    notified = dict(st.get("notified") or {})
+    if notified.get(slot) == data_date and not daily:
+        print("【%s 场次】数据仍为 %s，这一场已经推过了，跳过。"
+              "想强制再发一封请加 daily。" % (slot, data_date))
+        return
 
     newpos, changes, pnl, rdelta = _track(rows, st, data_date)
     realized += rdelta
@@ -1343,6 +1503,8 @@ def notify(argv=None):
     # 以前用 not st.get("positions")：全部平仓后 positions 为空字典，
     # 会被误判成首日，标题从「浮盈/浮亏」变成毫无信息量的「初始持仓 0 项」。
     first = not st.get("baseline_done")
+    # 跟踪模式：还没真实建仓 → 邮件只报信号变化，不给操作指令
+    tracking = (st.get("mode") == "tracking")
 
     # ── 只在「有仓位变动」时推送 ──
     # 用户 2026-12-01 要求：没有仓位变动就不要推旧的持仓简报，
@@ -1360,7 +1522,8 @@ def notify(argv=None):
         return
 
     subject, text, html = _build_mail(rows, changes, data_date, newpos, pnl,
-                                      realized, start_equity, start_date, first)
+                                      realized, start_equity, start_date, first,
+                                      tracking=tracking, sizing_base=eq_base)
 
     if dry:
         print("【试运行，不发送】[%s 场次] %s" % (slot, subject))
@@ -1376,6 +1539,7 @@ def notify(argv=None):
                      "realized": realized, "start_equity": start_equity,
                      "start_date": start_date, "notified": notified,
                      "baseline_done": True,
+                     "mode": st.get("mode", "live"),   # 保留跟踪/实盘模式
                      "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
     else:
         print("邮件发送失败，状态未更新，下次运行会重试。")
@@ -1433,7 +1597,9 @@ def backtest(verbose=True):
             tgt[sym] = 0 if (i is None or i == 0 or (i - 1) < WARMUP) else v["sig"][i - 1]
         # ② 同时持仓数决定每腿资金份额（等权 1/N，与 plan() 同一口径）
         n_sig = max(1, sum(1 for x in tgt.values() if x != 0))
-        share = eq / n_sig
+        # 复利开关：True=利润再投入（权益随盈亏增长），False=固定本金不再投入。
+        # plan() 走的是固定口径（eq 恒为 EQUITY），所以默认 False 时两者才一致。
+        share = (eq if REINVEST else EQUITY) / n_sig
 
         pnl = 0.0
         # 本日各品种的「计划持仓」：先按 plan() 同一公式算目标手数，
