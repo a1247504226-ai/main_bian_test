@@ -487,23 +487,32 @@ class Executor:
         # 兜底仓只有 provisional_sl/tp，真实止损止盈为空时用它
         sl = sl or provisional_sl
         tp = tp or provisional_tp
+        dir_cn = ("做多(LONG)" if str(direction).upper() == "LONG" else
+                  "做空(SHORT)" if str(direction).upper() == "SHORT" else
+                  (direction.upper() if direction else "-"))
         if pnl is None:
             kind = "止盈/止损"
-            pnl_txt = "未取到（income 查询失败，请手动核对）"
+            verdict = "本笔盈亏未取到（income 查询失败，请手动核对交易所流水）"
+            pct_txt = ""
+            pnl_txt = "未取到（请手动核对）"
             subj_pnl = ""
         else:
             kind = "止盈" if pnl > 0 else ("止损" if pnl < 0 else "止盈/止损")
-            pnl_txt = f"{pnl:+.2f} USDT（含手续费/资金费）"
+            verdict = f"本笔{('盈利' if pnl > 0 else '亏损' if pnl < 0 else '持平')} {abs(pnl):.2f} USDT"
+            pct = (pnl / (equity - pnl) * 100) if (equity - pnl) > 0 else None
+            pct_txt = (f"（占平仓前权益 {pct:+.2f}%）" if pct is not None else "")
+            pnl_txt = f"{pnl:+.2f} USDT（已含手续费/资金费）"
             subj_pnl = f" {pnl:+.2f}U"
         body = (
+            f"结论：{verdict}{pct_txt}\n"
             f"币种：{sym}\n"
-            f"方向：{direction.upper() if direction else '-'}\n"
-            f"平仓类型：交易所{kind}单触发\n"
+            f"方向：{dir_cn}\n"
+            f"平仓方式：交易所{kind}条件单自动触发（非机器人手动平仓）\n"
             f"开仓价：{entry if entry else '-'}\n"
             f"止损价：{sl if sl else '-'}\n"
             f"止盈价：{tp if tp else '-'}\n"
-            f"本笔净盈亏：{pnl_txt}\n"
-            f"当前权益：{equity:.2f} USDT\n\n"
+            f"净盈亏：{pnl_txt}\n"
+            f"当前账户权益：{equity:.2f} USDT\n\n"
             f"—— 交易机器人自动通知"
         )
         try:
@@ -511,20 +520,46 @@ class Executor:
         except Exception as e:
             log.warning("止盈/止损平仓邮件发送失败: %s", e)
 
-    def _notify_close(self, sym, side, pnl, reason, equity):
-        """平仓后推邮件"""
+    # 平仓原因中文对照：reason 是内部英文/缩写，邮件里翻成人话（未知原样显示）
+    _CLOSE_REASON_CN = {
+        "manual": "手动平仓",
+        "AME": "改单后止损挂不上，紧急平仓防裸仓",
+        "EM": "保护单异常，紧急平仓",
+        "slip": "成交滑点超限，紧急平仓",
+        "SLIP": "成交滑点超限，紧急平仓",
+        "close": "按频道离场信号平仓",
+        "CLOSE": "按频道离场信号平仓",
+        "stop": "触发停用开关，平仓",
+        "cost_exit": "成本损保本离场",
+    }
+
+    def _notify_close(self, sym, side, pnl, reason, equity, entry=None, fill_px=None):
+        """平仓后推邮件：明确结论、方向、价格、原因、权益（2026-12-24 细化）。"""
         if not self.mailer:
             return
+        verdict = ("盈利" if pnl > 0 else "亏损" if pnl < 0 else "持平")
+        reason_cn = self._CLOSE_REASON_CN.get(str(reason), str(reason))
+        dir_cn = "做多(LONG)" if str(side).upper() == "LONG" else (
+            "做空(SHORT)" if str(side).upper() == "SHORT" else str(side))
+        pct = (pnl / (equity - pnl) * 100) if (equity - pnl) > 0 else None
+        pct_txt = (f"（占平仓前权益 {pct:+.2f}%）" if pct is not None else "")
+        price_lines = ""
+        if entry is not None:
+            price_lines += f"开仓价：{entry:.6g}\n"
+        if fill_px is not None:
+            price_lines += f"平仓价：{fill_px:.6g}\n"
         body = (
+            f"结论：本笔{verdict} {abs(pnl):.2f} USDT{pct_txt}\n"
             f"币种：{sym}\n"
-            f"方向：{side}\n"
-            f"盈亏：{pnl:+.2f} USDT\n"
-            f"平仓原因：{reason}\n"
-            f"当前权益：{equity:.2f} USDT\n\n"
+            f"方向：{dir_cn}\n"
+            f"{price_lines}"
+            f"净盈亏：{pnl:+.2f} USDT（已含手续费/资金费）\n"
+            f"平仓原因：{reason_cn}\n"
+            f"当前账户权益：{equity:.2f} USDT\n\n"
             f"—— 交易机器人自动通知"
         )
         try:
-            self.mailer.send(f"【平仓】{sym} {pnl:+.2f}U", body)
+            self.mailer.send(f"【{verdict}平仓】{sym} {pnl:+.2f}U｜{reason_cn}", body)
         except Exception as e:
             log.warning("平仓邮件发送失败: %s", e)
 
@@ -968,9 +1003,12 @@ class Executor:
                 if _fill_slip > _max_slip:
                     log.error("🚫 %s 成交滑点超限：信号价 %.6g → 成交价 %.6g（%.2f%% > %.1f%%），"
                               "立即平仓", sym, sig.entry, avg, _fill_slip, _max_slip)
+                    _slip_dir = "做多" if direction == "long" else "做空"
                     self._critical(
-                        f"🚫 {sym} 成交滑点 {_fill_slip:.2f}% > {_max_slip:.1f}% 上限，"
-                        f"信号价 {sig.entry:.6g} 成交价 {avg:.6g}，正在平仓",
+                        f"🚫 {sym} 开仓滑点超限，正在平掉这一笔\n"
+                        f"   原因：成交价偏离信号价 {_fill_slip:.2f}%，超过 {_max_slip:.1f}% 上限（防追高）\n"
+                        f"   方向：{_slip_dir}｜信号价 {sig.entry:.6g} → 实际成交价 {avg:.6g}\n"
+                        f"   处理：自动市价平仓，不保留该仓位",
                         key=f"slip_exit_{sym}")
                     try:
                         self.c.cancel_all(sym)
@@ -980,7 +1018,9 @@ class Executor:
                         if not _em or not _em.get("orderId"):
                             raise RuntimeError(f"滑点超限平仓未返回有效 orderId: {_em}")
                         self._critical(
-                            f"✅ {sym} 因成交滑点 {_fill_slip:.2f}% 超限已紧急平仓（请核对盈亏）",
+                            f"✅ {sym} 滑点超限已平仓完毕，无需人工处理\n"
+                            f"   本笔已全部平掉、不留持仓；仅有少量手续费/买卖价差损耗，"
+                            f"不影响后续开仓",
                             key=f"slip_exit_ok_{sym}")
                     except Exception as e2:
                         self._critical(
@@ -1805,7 +1845,8 @@ class Executor:
                 f"   订单 {close_order.get('orderId')} | 权益 {bal['total']:.2f}U\n"
                 f"   {self.risk.summary()}"
             )
-            self._notify_close(sym, p["side"], pnl, reason, bal["total"])
+            self._notify_close(sym, p["side"], pnl, reason, bal["total"],
+                               entry=p["entry"], fill_px=fill_px)
             # 平仓后余额可能跨档，检查一次
             if self.balance_watcher:
                 try:

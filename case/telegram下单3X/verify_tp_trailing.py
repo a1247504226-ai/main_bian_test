@@ -1850,6 +1850,16 @@ async def main():
     check("止盈用CONTRACT_PRICE",
           'working_type: str = "CONTRACT_PRICE"' in _tp_blk)
 
+    # 2026-12-24：平仓邮件细化——结论/方向/原因中文/开仓平仓价/权益
+    _ex_src = open(os.path.join(BOT, "executor.py"),
+                   encoding="utf-8").read()
+    _nc_blk = _ex_src.split("def _notify_close(")[1].split("def _check_balance(")[0]
+    check("平仓邮件有结论行", "结论：本笔" in _nc_blk)
+    check("平仓原因中文对照", "_CLOSE_REASON_CN" in _ex_src)
+    check("平仓邮件带开仓平仓价", "entry=p[\"entry\"], fill_px=fill_px" in _ex_src)
+    check("滑点平仓告警说清无需人工处理",
+          "滑点超限已平仓完毕，无需人工处理" in _ex_src)
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1
