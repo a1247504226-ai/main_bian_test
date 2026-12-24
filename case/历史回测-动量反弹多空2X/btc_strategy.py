@@ -862,7 +862,12 @@ def audit_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
             sp = epx * (1 - long_stop)
             fp = o * (1 - slip) if o <= sp else (sp * (1 - slip) if l <= sp else None)
             if fp is not None:
-                eq = eq + units * fp * (1 - spot_fee)
+                # 与引擎 close_pos 对齐：合约多头按合约手续费+资金费结算差额，
+                # 现货多头才按「卖出到手」结算（旧代码对合约多头也用现货公式，少算本金）。
+                if long_on_fut:
+                    eq = eq + units * (fp - epx) - units * fp * fut_fee - fund
+                else:
+                    eq = eq + units * fp * (1 - spot_fee)
                 tr.append((ei, i, pos, epx, fp))
                 pos, units, epx, margin, fund, ei = 0, 0.0, 0.0, 0.0, 0.0, -1
         if pos < 0 or (pos > 0 and long_on_fut):

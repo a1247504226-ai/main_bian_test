@@ -703,6 +703,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     op = res.get("open")
     entry_date = None
     entry_today = False          # 是否「今天建仓」（信号在最后一根已收盘 K 线才确认）
+    px_now = cur_px              # 浮盈/市值参考价：持仓中=昨收；今天开盘才建仓=今开（见下）
     if op and op["dir"] == cur_sig and 0 <= op["entry_i"] < n:
         entry_i = op["entry_i"]
         entry_px = op["entry_px"]          # 引擎里已含滑点
@@ -716,6 +717,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
         #   （实测 2026-10-25：邮件 81148.85 vs 应 80847.70，止损价跟着错 316 点）；
         #   情况②更糟——会翻出历史上信号段起点那根的价格，成本价/开户日期全错。
         nb_px = (next_bar or {}).get("open") or cur_px
+        px_now = nb_px
         entry_px = nb_px * (1 + E.SLIP) if cur_sig > 0 else nb_px * (1 - E.SLIP)
         entry_date = fdate(next_bar["t"]) if next_bar else fdate(bars[-1]["t"] + E.DAY_MS)
         entry_i = n - 1          # 仅供下方索引；今天建仓的权益/敞口按 n 取（见下方特判）
@@ -729,16 +731,16 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     days = max(n - 1 - entry_i, 0) if not entry_today else 0
 
     def _upnl(q, s):
-        """净浮盈：现在平掉能拿到多少（扣手续费 / 资金费）"""
+        """净浮盈：现在平掉能拿到多少（扣手续费 / 资金费）。今天建仓按今开价计，不吃隔夜跳空伪浮盈。"""
         if s > 0 and not E.LONG_ON_FUT:
             # 现货多头：买卖各 0.1% 手续费，不付资金费
-            return q * cur_px * (1 - E.SPOT_FEE) - q * entry_px * (1 + E.SPOT_FEE)
-        fg = q * cur_px * E.FUNDING_D * days
+            return q * px_now * (1 - E.SPOT_FEE) - q * entry_px * (1 + E.SPOT_FEE)
+        fg = q * px_now * E.FUNDING_D * days
         if s > 0:
             # 合约多头：付资金费（−fg）
-            return q * (cur_px - entry_px) - q * cur_px * E.FUT_FEE - fg
+            return q * (px_now - entry_px) - q * px_now * E.FUT_FEE - fg
         # 合约空头：收资金费（+fg）
-        return q * (entry_px - cur_px) - q * cur_px * E.FUT_FEE + fg
+        return q * (entry_px - px_now) - q * px_now * E.FUT_FEE + fg
 
     # ---- 当前持仓的仓位尺寸：滚仓口径 ----
     # 这笔开仓时的可用权益 = 本金 + 参与后已平仓的累计盈亏（acc），
@@ -768,7 +770,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
         "qty": qty, "notional": notional, "expo": expo,
         # 占用保证金：合约腿 = 名义/杠杆；现货多头不占保证金
         "margin": (notional / lev) if (cur_sig < 0 or E.LONG_ON_FUT) else 0.0,
-        "mkt_value": qty * cur_px, "upnl": upnl,
+        "mkt_value": qty * px_now, "upnl": upnl,
         "upnl_pct": (upnl / notional) if notional > 0 else 0.0,
         "hold_days": days,
         "equity": base + realized + upnl_base,
@@ -779,7 +781,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
                      ((base + realized_since + upnl) / base if base else 0.0)),
         # 滚仓口径
         "comp_qty": comp_qty, "comp_notional": comp_notional,
-        "comp_mkt_value": comp_qty * cur_px, "comp_upnl": comp_upnl,
+        "comp_mkt_value": comp_qty * px_now, "comp_upnl": comp_upnl,
     })
     # 已实现用反推，保证「本金 + 已实现 + 浮盈 = 账户现值」三行能精确对上
     # （引擎的净值已含开仓手续费，而浮盈是「现在平掉能拿到多少」，两者差一个平仓成本）
@@ -792,7 +794,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     out["short_stop"] = _ss
     if cur_sig < 0 and _ss > 0 and entry_px > 0:
         out["stop_px"] = entry_px * (1.0 + _ss)
-        out["stop_pct"] = (out["stop_px"] / cur_px - 1.0) if cur_px > 0 else 0.0
+        out["stop_pct"] = (out["stop_px"] / px_now - 1.0) if px_now > 0 else 0.0
 
     # ---- 爆仓线（只有合约腿才有；现货多头不存在爆仓）----
     if cur_sig != 0 and entry_px > 0:
@@ -939,6 +941,15 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
         # 非必要不查账户（省 API 权重）：没有信号变化时只按回测推演给说明，
         # 不调用 snapshot / openOrders 等账户接口。
         notes.append("本轮无信号变化，未查询币安账户（省 API 权重）；以下为按回测推演的参考。")
+        try:
+            import btc_trade as _T
+            _mfd = (_T.load_trade_state() or {}).get("manual_flat_dir")
+        except Exception:
+            _mfd = None
+        if _mfd and int(_T.to_float(_mfd)) == sig and sig != 0:
+            actions.append("⏸ 你此前手动平掉了%s仓位：当前保持空仓、不自动买回，等信号翻转后恢复。"
+                           % ("空头" if sig < 0 else "多头"))
+            return actions, notes
         if sig == 0:
             actions.append("当前空仓（信号 0），本轮无需操作。")
         else:
@@ -1029,7 +1040,8 @@ def execute_plan(pos, cfg, binance, price, live, bar_date=None, sig_label=None):
         # 同 build_order_plan：敞口用「今天该用的」expo_now，和 btc_trade.main() 一致
         ok, rounds, snap = T.execute(cfg, binance, pos["dir"],
                                      pos.get("expo_now") or pos["expo"] or 0.0,
-                                     price, bar_date, sig_label, live=True)
+                                     price, bar_date, sig_label, live=True,
+                                     allow_stop_reentry=bool(pos.get("entry_today")))
         out = []
         for rd in rounds:
             # 持仓归属守卫轮只报警、不介入，不叠加 ✔/✘（避免误读成下单成功或失败）
@@ -2400,7 +2412,7 @@ def main():
         try:
             _tst = T.load_trade_state() or {}
             if (_tst.get("last_error") or _tst.get("owned_pos")
-                    or _tst.get("last_manual_guard")):
+                    or _tst.get("last_manual_guard") or _tst.get("reentry_due")):
                 _need_account = True
         except Exception:
             pass

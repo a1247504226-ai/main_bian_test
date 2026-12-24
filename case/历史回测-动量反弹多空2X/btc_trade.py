@@ -259,7 +259,8 @@ def load_trade_state():
 def save_trade_state(st):
     """原子写，避免写一半被强杀留下半个 JSON（下次读不出来会丢 last_live_bar）。"""
     try:
-        tmp = TRADE_STATE + ".tmp"
+        # tmp 名带 pid：手动 --status/预览 与定时进程并发时不会互踩同一个 .tmp 文件
+        tmp = "%s.%d.tmp" % (TRADE_STATE, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, ensure_ascii=False, indent=2)
             f.flush()
@@ -270,6 +271,14 @@ def save_trade_state(st):
         os.replace(tmp, TRADE_STATE)
     except Exception as e:
         M.log("      ⚠ 写 trade_state.json 失败：%s" % e)
+
+
+def fut_step_size(bnc):
+    """合约 stepSize（读缓存规则；失败回退 1e-12）。模块级，供 _execute 与 --status 共用。"""
+    try:
+        return max(to_float(bnc.rules("futures").get("step"), 0.00001), 1e-12)
+    except Exception:
+        return 1e-12
 
 
 def owned_pos_matches(owned, snap, step):
@@ -305,7 +314,99 @@ def make_owned_pos(snap, bar_date):
     return {"amt": amt,
             "entry": snap.get("fut_entry") or 0.0,
             "dir": 1 if amt > 0 else (-1 if amt < 0 else 0),
-            "bar_date": bar_date, "at": M.fdt()}
+            "bar_date": bar_date, "at": M.fdt(),
+            "ts": int(time.time() * 1000)}
+
+
+def _owned_ts_ms(owned):
+    """建档时间（epoch 毫秒，无时区歧义）；兼容旧档只有字符串 at 的情况。"""
+    ts = to_float((owned or {}).get("ts"))
+    if ts > 0:
+        return ts
+    s = str((owned or {}).get("at") or "")[:19]
+    try:
+        import datetime as _dt
+        dt = _dt.datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+        return int(time.mktime(dt.timetuple()) * 1000)
+    except Exception:
+        return int(time.time() * 1000) - 86400000
+
+
+def fut_external_close_evidence(bnc, owned, cfg):
+    """
+    真实已空仓、但脚本建档还在时：查交易所历史，判断是不是「止损条件单触发 / 强平」
+    导致的平仓，而不是用户手动平仓。返回 (是否外部止损/强平, 证据说明列表)。
+
+    为什么必须查：币安 closePosition 条件单触发后会把空头市价买回平光，仓位同样变成 0。
+    若只看「仓位为 0 + 建档非空」就判手动平仓，会把策略自己的止损单当成用户手动平仓，
+    既漏掉 stop_reentry="immediate" 的重进，又白白报警误导用户。
+    只在这个罕见分支调用（正常持仓日一次都不跑），不增加日常 API 权重。
+    """
+    o_amt = to_float((owned or {}).get("amt"))
+    odir = 1 if o_amt > 0 else (-1 if o_amt < 0 else int(to_float(owned.get("dir"))))
+    if not odir:
+        return False, []
+    close_side = "SELL" if odir > 0 else "BUY"
+    t0 = _owned_ts_ms(owned) - 120000      # 建档前 2 分钟容差（时钟/落盘延迟）
+    since_q = _owned_ts_ms(owned) - 3600000
+    found, notes = [], []
+    # ① Algo 条件单历史（2025-12 迁移后的主路径）：allAlgoOrders。
+    #    触发后 algoStatus 为 TRIGGERING/TRIGGERED/FINISHED，并带 actualOrderId（撮合侧子订单号）。
+    #    注意 REJECTED / CANCELED 不算 —— 那代表没成交，若仓位为 0 则不是这张单平的。
+    try:
+        arows = bnc._request("GET", bnc.fut, "/fapi/v1/allAlgoOrders",
+                             {"symbol": bnc.symbol, "startTime": int(since_q),
+                              "limit": 100}, signed=True)
+        if isinstance(arows, list):
+            for o in arows:
+                _st = str(o.get("algoStatus") or "").upper()
+                _aid = str(o.get("actualOrderId") or "")
+                if (str(o.get("orderType") or o.get("type") or "") in ("STOP_MARKET", "STOP")
+                        and str(o.get("side") or "").upper() == close_side
+                        and (_st in ("TRIGGERING", "TRIGGERED", "FINISHED") or _aid not in ("", "0", "None"))
+                        and to_float(o.get("triggerTime") or o.get("updateTime")) >= t0):
+                    _ms = to_float(o.get("triggerTime") or o.get("updateTime"))
+                    found.append("止损条件单 #%s 已触发（algoStatus=%s，子订单 %s，%s）"
+                                 % (o.get("algoId") or o.get("orderId"), _st or "—", _aid or "—",
+                                    M.fdt(_ms) if _ms else "时间未知"))
+                    break
+    except Exception as e:
+        notes.append("查 allAlgoOrders 失败（继续查 allOrders）：%s" % e)
+    # ② 旧接口兼容路径：若环境退回普通 /order 挂的 STOP_MARKET，触发后在 allOrders 为 FILLED
+    if not found:
+        try:
+            rows = bnc._request("GET", bnc.fut, "/fapi/v1/allOrders",
+                                {"symbol": bnc.symbol, "startTime": int(since_q),
+                                 "limit": 100}, signed=True)
+            if isinstance(rows, list):
+                for o in rows:
+                    if (str(o.get("type")) in ("STOP_MARKET", "STOP")
+                            and str(o.get("status") or "").upper() == "FILLED"
+                            and str(o.get("side") or "").upper() == close_side
+                            and to_float(o.get("updateTime") or o.get("time")) >= t0):
+                        _ms = to_float(o.get("updateTime") or o.get("time"))
+                        found.append("止损条件单 #%s 已触发成交（%s）"
+                                     % (o.get("orderId"), M.fdt(_ms) if _ms else "时间未知"))
+                        break
+        except Exception as e:
+            notes.append("查 allOrders 失败（不影响其他判据）：%s" % e)
+    # ③ 强平记录（多头无止损，若被强平也属于外部风控平仓而非手动平仓）。字段按容错读取。
+    if not found:
+        try:
+            frows = bnc._request("GET", bnc.fut, "/fapi/v1/allForceOrders",
+                                 {"symbol": bnc.symbol, "startTime": int(since_q),
+                                  "limit": 50}, signed=True)
+            if isinstance(frows, list):
+                for o in frows:
+                    _s = str(o.get("side") or "").upper()
+                    _t = to_float(o.get("time") or o.get("updateTime"))
+                    if (_s in ("", close_side)) and (_t <= 0 or _t >= t0):
+                        found.append("检测到强平单 #%s（强制平仓，非手动平仓）"
+                                     % (o.get("orderId") or o.get("clientOrderId") or "?"))
+                        break
+        except Exception as e:
+            notes.append("查 allForceOrders 失败（可忽略）：%s" % e)
+    return bool(found), (found + notes)
 
 
 def append_trade_log(rows):
@@ -733,8 +834,13 @@ class Binance:
                     "liq": finite_float(p.get("liquidationPrice"))[0],
                     "mark": mark,
                     "isolated": isolated}
+        # 空仓时 positionRisk 同样返回 markPrice（已在响应里，不额外花请求）——
+        # 取出来供 build_actions 按「当前标记价」换算开仓数量，而不是用昨日收盘价。
+        _m_flat = 0.0
+        if parsed and isinstance(parsed[0], tuple) and isinstance(parsed[0][0], dict):
+            _m_flat = max(to_float(parsed[0][0].get("markPrice")), 0.0)
         return {"amt": 0.0, "entry": 0.0, "upnl": 0.0, "lev": None,
-                "margin": 0.0, "liq": 0.0, "mark": 0.0, "isolated": None}
+                "margin": 0.0, "liq": 0.0, "mark": _m_flat, "isolated": None}
 
     def order_status(self, market, order_id):
         base = self.spot if market == "spot" else self.fut
@@ -1125,7 +1231,8 @@ def target_of(cfg, bars, sig):
 # ==============================================================================
 # 3. 生成动作计划（不执行）
 # ==============================================================================
-def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
+def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None,
+                  manual_flat_dir=None):
     """
     对比「目标」和「实际」，返回结构化动作列表。
     每条：{kind, market, side, qty(float), qty_str, notional, text}
@@ -1142,7 +1249,11 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
           10 年里 9 年负贡献。所以默认必须是 false，否则实盘跑出来的不是回测的那个策略。
     """
     b = cfg["binance"]
-    price = snap["price"]
+    # ⚠ 下单是市价单，数量必须与回测「units = 名义 / 实际成交价」同口径。
+    # 以前直接用调用方传的 price（= 昨日收盘价 bars[-1].close），隔夜跳空 3~5% 时，
+    # 目标名义按权益×敞口算对了，BTC 数量却按昨日价换算 → 实际开出名义整体偏大/偏小。
+    # 优先用 positionRisk 里现成的当前标记价（零额外请求），读不到再回退参考价。
+    price = to_float(snap.get("fut_mark")) or to_float(snap.get("price"))
     tol = float(b.get("rebalance_tolerance", 0.02))
     min_notional_cfg = float(b.get("min_notional_usdt", 20.0))
     fee_buffer = float(b.get("fee_buffer", 0.002))
@@ -1195,6 +1306,13 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None):
     have_spot = snap["spot_qty"]
     if abs(have_spot) <= float(r_spot["step"]) * 0.5:
         have_spot = 0.0
+
+    # ---- 用户手动平仓后的静默期（manual_flat_dir）：本段信号保持空仓、不自动买回 ----
+    # 信号一旦变成 0 或反方向（下一轮翻转），由 _execute 清除 manual_flat_dir 自动恢复。
+    if manual_flat_dir and int(manual_flat_dir) != 0 and target_dir == int(manual_flat_dir):
+        notes.append("⏸ 你手动平掉了该方向仓位：信号翻转前脚本保持空仓、不自动买回"
+                     "（下次信号变化自动恢复；要立即按当前信号进场，手动跑 --live --force）。")
+        return acts, notes
 
     # ---- 持仓期间不调仓（回测口径）----
     # 回测引擎只在「进场那根」按 权益×敞口 定名义，之后整段持有不再动。
@@ -1679,7 +1797,8 @@ def run_action(bnc, act, cfg):
 
 
 def execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
-            live, force=False, max_rounds=3, lock=True, resize=None):
+            live, force=False, max_rounds=3, lock=True, resize=None,
+            allow_stop_reentry=False):
     """对外入口：真实下单时先抢机器级锁，防止「定时任务 + 手动双击」并发下双倍单。
 
     btc_trade 自己的 main() 已经先抢了锁，那里传 lock=False；
@@ -1688,13 +1807,15 @@ def execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
     """
     if not (live and lock):
         return _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
-                        live, force=force, max_rounds=max_rounds, resize=resize)
+                        live, force=force, max_rounds=max_rounds, resize=resize,
+                        allow_stop_reentry=allow_stop_reentry)
     got, owner = claim_lock()
     if not got:
         raise TradeLockBusy(owner)
     try:
         return _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
-                        live, force=force, max_rounds=max_rounds, resize=resize)
+                        live, force=force, max_rounds=max_rounds, resize=resize,
+                        allow_stop_reentry=allow_stop_reentry)
     finally:
         release_lock()
 
@@ -1915,7 +2036,7 @@ def sync_stop_order(cfg, bnc, snap, price):
                 #   用户以为干净了，实际留着一张孤儿单（同挂单失败/击穿平仓失败都写 errors）。
                 errors.append("残留止损单 #%s 撤销失败（%s），请立即到币安手动撤销！"
                               % (o["orderId"], e))
-        notes.append("这等价于止损单触发。若下一根日线信号仍为空，会按新的成本价重新挂止损。")
+        notes.append("这等价于止损单触发。若信号仍为空，程序按 immediate 口径在本开盘窗口立即重进并按新成本价挂止损。")
         return acts, notes, errors
 
     # ⚠ 顺序必须是「先挂新、后撤旧」。
@@ -1956,12 +2077,20 @@ def sync_stop_order(cfg, bnc, snap, price):
 
 
 def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
-             live, force=False, max_rounds=3, resize=None):
+             live, force=False, max_rounds=3, resize=None,
+             allow_stop_reentry=False):
     """
     对账 → 下单 → 再对账，最多 max_rounds 轮，直到没有动作。
     返回 (ok, rounds_detail, final_snapshot)
     """
     tst = load_trade_state()
+    # 用户手动平仓后的静默方向：只有「信号仍等于该方向」且非显式 force 时才拦截开仓；
+    # 信号一旦变 0 / 反向（或手动 --live --force），立即清掉并在下次 save 落盘。
+    _mfd_raw = tst.get("manual_flat_dir")
+    _mfd_num = int(to_float(_mfd_raw, 0)) if _mfd_raw is not None else 0
+    eff_mfd = _mfd_num if (_mfd_num and not force and _mfd_num == int(target_dir)) else None
+    if _mfd_raw is not None and eff_mfd is None and live:
+        tst.pop("manual_flat_dir", None)
     last_live_bar = tst.get("last_live_bar")
     log_rows = []
     rounds = []
@@ -1984,10 +2113,7 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
     did_change_pos = {"v": False}
 
     def _step_size():
-        try:
-            return max(to_float(bnc.rules("futures").get("step"), 0.00001), 1e-12)
-        except Exception:
-            return 1e-12
+        return fut_step_size(bnc)
 
     def _clear_owned():
         tst.pop("owned_pos", None)
@@ -2004,8 +2130,11 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         if amt != 0:
             tst["owned_pos"] = make_owned_pos(cur_snap, bar_date)
             tst.pop("last_manual_guard", None)
+            tst.pop("reentry_due", None)
+            tst.pop("manual_flat_dir", None)
         else:
             _clear_owned()
+            tst.pop("reentry_due", None)
 
     def _sync_stop(snap):
         """
@@ -2132,7 +2261,10 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         # 用户口径：
         #   ① 真实有仓、建档为空或不符 → 判定为你手动开/改的仓 → 不挂止损、不平仓、
         #      不反手，只报警（不清建档、不写 last_live_bar，记 last_manual_guard 供后续核对）。
-        #   ② 真实空仓、建档非空 → 说明被手动平了 → 清建档、本轮不动（不会「你平完立刻补回」）。
+        #   ② 真实空仓、且非止损/强平 → 判定为你手动平：清建档 + 记 manual_flat_dir，
+        #      本段信号保持空仓不自动买回，等信号翻转自动恢复（或手动 --live --force 立即恢复）。
+        #      ⚠ 例外：币安止损条件单触发 / 强平同样会让仓位变 0 —— 那是策略自己的风控离场，
+        #      按 stop_reentry="immediate" 必须在本开盘窗口立即重进，绝不能误判成手动平仓后停摆。
         if rd == 1 and live:
             _step = _step_size()
             _real = snap["fut_amt"]
@@ -2142,20 +2274,55 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             _guard = None
             if _real != 0 and not owned_pos_matches(_owned, snap, _step):
                 _guard = "manual_open"
-            elif _real == 0 and _owned:
+            elif _real == 0 and (_owned or tst.get("last_manual_guard")):
                 _guard = "manual_close"
-            if _guard:
+            _external_close, _ext_lines = False, []
+            if _guard == "manual_close" and _owned:
+                try:
+                    _external_close, _ext_lines = fut_external_close_evidence(bnc, _owned, cfg)
+                except Exception as _e:
+                    _ext_lines = ["外部平仓证据查询异常：%s" % _e]
+                _od = int(to_float(_owned.get("dir"), 0))
+                if (not _external_close and allow_stop_reentry and _od
+                        and int(target_dir) == _od):
+                    _external_close = True
+                    _ext_lines.append("回测引擎该腿已在上一根触发止损、今日开盘重进（immediate 口径）")
+            if _guard == "manual_close" and _external_close:
+                # 止损/强平触发：清旧档，不 return —— 继续走下面的正常对账立即建仓+挂止损+登记。
+                _clear_owned()
+                tst.pop("manual_flat_dir", None)
+                msg = ("脚本的止损单触发/强平已平仓（非手动平仓）→ 按策略 immediate 口径在本开盘窗口立即重进")
+                M.log("")
+                M.log("      ↻ " + msg)
+                for _x in _ext_lines:
+                    M.log("         " + _x)
+                send_trade_alert(cfg, "stop_reentry", "止损触发平仓，按策略立即重进",
+                                 [msg] + list(_ext_lines), bar_date, level="warn")
+                log_rows.append([M.fdt(), bar_date, sig_label, "stop_reentry", "futures",
+                                 "-", "-", "%.2f" % price, "0.00", "-", "WARN", msg])
+                rounds.append({"round": "reentry",
+                               "actions": [{"text": "↻ " + msg}], "notes": list(_ext_lines)})
+            elif _guard:
                 if _guard == "manual_close":
                     _clear_owned()
+                    eff_mfd = int(target_dir) if target_dir else None
+                    if eff_mfd:
+                        tst["manual_flat_dir"] = eff_mfd
+                    else:
+                        tst.pop("manual_flat_dir", None)
                     tst["last_run"] = M.fdt()
                     tst["last_bar"] = bar_date
+                    tst["last_fut_amt"] = 0.0
                     save_trade_state(tst)
-                    msg = ("检测到真实空仓、但脚本建档非空 → 判定为你手动平仓；"
-                           "已清除建档，本轮不补仓、不反手（不会「你平完立刻补回」）。")
-                    title = "检测到手动平仓（已清建档，本轮不动）"
-                    lines = [msg, "建档已清除；如要脚本继续按信号交易，下一轮信号变化时会自动重新建仓。"]
+                    msg = ("检测到真实空仓、且非止损/强平触发 → 判定为你手动平仓；"
+                           "已清除建档，本段信号保持空仓不自动买回（信号翻转后自动恢复）。")
+                    title = "检测到手动平仓（已清建档，信号翻转前不自动补回）"
+                    lines = [msg,
+                             "想立即按当前信号恢复：手动跑 python btc_trade.py --live --force",
+                             "（日常 cron 在下次信号方向变化时会自动重新建仓）"]
                 else:
                     tst["last_manual_guard"] = M.fdt()
+                    tst.pop("reentry_due", None)
                     tst["last_run"] = M.fdt()
                     tst["last_bar"] = bar_date
                     save_trade_state(tst)
@@ -2177,7 +2344,7 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                                "notes": lines, "guard": True})
                 return True, rounds, snap
         acts, notes = build_actions(cfg, bnc, snap, target_dir, expo, sig_label,
-                                    resize=resize)
+                                    resize=resize, manual_flat_dir=eff_mfd)
 
         M.log("")
         M.log("      ── 第 %d 轮对账 ──" % rd)
@@ -2199,43 +2366,77 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             rounds.append({"round": rd, "actions": [], "notes": notes})
             if rd == 1:
                 ok_stop = _sync_stop(snap)
+                _need_re = False
                 if stop_closed["v"]:
+                    # _sync_stop 刚把「已击穿止损价」的仓位市价平掉。stop_reentry="immediate"
+                    # 要求在本开盘窗口立即重进（信号仍非空时）——以前这里直接返回空仓并清档，
+                    # 而引擎在已收盘 K 线上未必记了这笔止损 → entry_date 不变 → 之后再也不会重进。
+                    stop_closed["v"] = False
+                    did_change_pos["v"] = True
                     try:
                         snap = snapshot(bnc, price)
                     except Exception as e:
-                        M.log("      ⚠ 止损平仓后补读账户失败：%s（继续用旧快照）" % e)
-                # 即使没有任何动作也要刷新状态：否则「每天持仓不动」时
-                # last_run / last_bar 永远停在很久以前，--status 会误报成「很久没跑」。
-                tst["last_run"] = M.fdt()
-                tst["last_bar"] = bar_date
-                tst["last_signal"] = sig_label
-                tst["last_target_dir"] = target_dir
-                tst["last_expo"] = expo
-                tst["last_equity"] = snap["equity"]
-                tst["last_spot_qty"] = snap["spot_qty"]
-                tst["last_fut_amt"] = snap["fut_amt"]
-                tst["last_rounds"] = len(rounds)
-                if not ok_stop:
-                    # 仓位对齐了，但止损没挂上 → 不能报成功，否则用户以为有保护。
-                    tst["last_error"] = "仓位已对齐，但止损单未就位（见日志/邮件）"
-                    log_rows.append([M.fdt(), bar_date, sig_label, "stop_alert",
-                                     "futures", "-", "-", "%.2f" % price, "0.00",
-                                     "-", "FAIL",
-                                     "止损单未就位（详见邮件 / trade_run.log）"])
-                    append_trade_log(log_rows)
+                        M.log("      ✘ 止损击穿平仓后补读账户失败：%s" % e)
+                        snap["fut_amt"] = 0.0
+                        tst["last_run"] = M.fdt()
+                        tst["last_bar"] = bar_date
+                        tst["last_error"] = "止损击穿平仓后补读账户失败：%s" % e
+                        _clear_owned()
+                        tst["reentry_due"] = True
+                        save_trade_state(tst)
+                        append_trade_log(log_rows)
+                        send_trade_alert(cfg, "stop_fail", "止损击穿平仓后补读账户失败，待补重进",
+                                         ["异常：%s" % e,
+                                          "旧仓已按止损平掉；已记 reentry_due，下次运行会补开"],
+                                         bar_date)
+                        return False, rounds, snap
+                    if ok_stop and target_dir != 0:
+                        acts, notes = build_actions(cfg, bnc, snap, target_dir, expo,
+                                                    sig_label, resize=resize,
+                                                    manual_flat_dir=eff_mfd)
+                        if acts:
+                            _need_re = True
+                            M.log("      ↻ 止损击穿平仓后信号仍为非空，按 immediate 口径立即重进：")
+                            rounds.append({"round": "reentry",
+                                           "actions": [{"text": "↻ 止损击穿平仓后按信号立即重进"}],
+                                           "notes": []})
+                        else:
+                            # 想重进但本轮没生成动作（如保证金不足）→ 挂 reentry_due 下轮补开
+                            tst["reentry_due"] = True
+                if not _need_re:
+                    # 即使没有任何动作也要刷新状态：否则「每天持仓不动」时
+                    # last_run / last_bar 永远停在很久以前，--status 会误报成「很久没跑」。
+                    tst["last_run"] = M.fdt()
+                    tst["last_bar"] = bar_date
+                    tst["last_signal"] = sig_label
+                    tst["last_target_dir"] = target_dir
+                    tst["last_expo"] = expo
+                    tst["last_equity"] = snap["equity"]
+                    tst["last_spot_qty"] = snap["spot_qty"]
+                    tst["last_fut_amt"] = snap["fut_amt"]
+                    tst["last_rounds"] = len(rounds)
+                    if not ok_stop:
+                        # 仓位对齐了，但止损没挂上 → 不能报成功，否则用户以为有保护。
+                        tst["last_error"] = "仓位已对齐，但止损单未就位（见日志/邮件）"
+                        log_rows.append([M.fdt(), bar_date, sig_label, "stop_alert",
+                                         "futures", "-", "-", "%.2f" % price, "0.00",
+                                         "-", "FAIL",
+                                         "止损单未就位（详见邮件 / trade_run.log）"])
+                        append_trade_log(log_rows)
+                        save_trade_state(tst)
+                        return False, rounds, snap
+                    # 对齐且止损就位 = 本次运行完全成功 → 清掉上一次的 last_error，
+                    # 否则失败记录会永远挂着（--status 一直显示旧错误，且自动重试闸会天天触发）。
+                    tst.pop("last_error", None)
+                    # 持仓归属：仅「仓位已对齐 + 止损挂妥」后才登记建档；空仓则清档。
+                    _sync_owned_registry(snap)
                     save_trade_state(tst)
-                    return False, rounds, snap
-                # 对齐且止损就位 = 本次运行完全成功 → 清掉上一次的 last_error，
-                # 否则失败记录会永远挂着（--status 一直显示旧错误，且自动重试闸会天天触发）。
-                tst.pop("last_error", None)
-                # 持仓归属：仅「仓位已对齐 + 止损挂妥」后才登记建档；空仓则清档。
-                _sync_owned_registry(snap)
-                save_trade_state(tst)
-                return True, rounds, snap
-            # 第 2 轮及以后才对齐（典型：第 1 轮刚开完仓）：本轮 snap 已是成交后
-            # 的最新状态（含成本价），标记一下让循环外直接复用，不再多读账户。
-            aligned_break["v"] = True
-            break
+                    return True, rounds, snap
+            else:
+                # 第 2 轮及以后才对齐（典型：第 1 轮刚开完仓）：本轮 snap 已是成交后
+                # 的最新状态（含成本价），标记一下让循环外直接复用，不再多读账户。
+                aligned_break["v"] = True
+                break
 
         M.log("      待执行 %d 个动作：" % len(acts))
         for a in acts:
@@ -2299,7 +2500,7 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         try:
             snap_chk = snapshot(bnc, price)
             acts_chk, _ = build_actions(cfg, bnc, snap_chk, target_dir, expo,
-                                        sig_label, resize=resize)
+                                        sig_label, resize=resize, manual_flat_dir=eff_mfd)
             if not acts_chk:
                 acts = []
         except Exception:
@@ -2359,11 +2560,14 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                          "-", "%.2f" % price, "0.00", "-", "FAIL",
                          "止损单未就位（详见邮件 / trade_run.log）"])
     append_trade_log(log_rows)
+    _post_stop_flat = False
     if stop_closed["v"]:
+        _post_stop_flat = True
         try:
             snap = snapshot(bnc, price)
         except Exception as e:
             M.log("      ⚠ 止损平仓后补读账户失败：%s（继续用旧快照）" % e)
+            snap["fut_amt"] = 0.0
 
     if live and converged and ok_stop:
         tst["last_live_bar"] = bar_date
@@ -2373,6 +2577,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         tst.pop("last_error", None)
         # 只有「开仓成功 + 止损挂妥」后才登记建档；空仓则清档。
         _sync_owned_registry(snap)
+        if _post_stop_flat and target_dir != 0 and abs(snap.get("fut_amt") or 0.0) < 1e-6:
+            # 循环外止损击穿平仓后尚未重进 → 挂 reentry_due，让 monitor 下次必查账户补开
+            tst["reentry_due"] = True
     elif live and converged and not ok_stop:
         # 仓位 OK 但止损没就位：不写 last_live_bar（否则同一天重跑只会提示「已执行过」），
         # 留 last_error 让 --status 和邮件一眼看到「还没真正搞定」。
@@ -2408,7 +2615,11 @@ def preview(cfg, bnc, target_dir, expo, price, sig_label, resize=None, snap=None
     """
     if snap is None:
         snap = snapshot(bnc, price)
-    acts, notes = build_actions(cfg, bnc, snap, target_dir, expo, sig_label, resize=resize)
+    _mfd = (load_trade_state() or {}).get("manual_flat_dir")
+    if _mfd and int(to_float(_mfd)) != int(target_dir):
+        _mfd = None
+    acts, notes = build_actions(cfg, bnc, snap, target_dir, expo, sig_label, resize=resize,
+                                manual_flat_dir=_mfd)
     return snap, acts, notes
 
 
@@ -2479,8 +2690,9 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
             M.log("  已挂止损单：无%s" % _warn)
     M.log("  账户权益 %.2f USDT · 合约可用保证金 %.2f" % (snap["equity"], snap["available"]))
     # 持仓归属建档：脚本只认自己开出的仓。展示建档与真实仓位是否相符，方便人工验收。
-    _owned = (load_trade_state() or {}).get("owned_pos")
-    _step = _step_size() if hasattr(bnc, "rules") else 1e-12
+    _tst_s = load_trade_state() or {}
+    _owned = _tst_s.get("owned_pos")
+    _step = fut_step_size(bnc)
     _real = snap["fut_amt"]
     if abs(_real) <= _step * 0.5:
         _real = 0.0
@@ -2496,6 +2708,11 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
         M.log("  脚本建档：空（真实有仓 %+.6f，未建档 → 判定为手动开仓，脚本不介入）" % _real)
     else:
         M.log("  脚本建档：空（真实空仓）")
+    if _tst_s.get("manual_flat_dir"):
+        M.log("  ⏸ 手动平仓静默中（方向 %s）：信号翻转前不自动买回，或手动 --live --force 恢复"
+              % ("空" if to_float(_tst_s.get("manual_flat_dir")) < 0 else "多"))
+    if _tst_s.get("reentry_due"):
+        M.log("  ↻ 有待执行的止损重进（reentry_due）：下次运行将按当前信号补开")
     M.log("")
     M.log("【策略目标】")
     M.log("  最新已收盘日线 %s · 收盘 %.2f" % (bar_date, price))
