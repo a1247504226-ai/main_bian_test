@@ -69,6 +69,7 @@ BTC 日线趋势策略 · 每日检测（邮件推送 + 可选币安下单）
 import hashlib
 import hmac
 import json
+import math
 import os
 import smtplib
 import ssl
@@ -880,6 +881,70 @@ def long_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
 # （btc_trade 在运行时 import 本模块复用信号/敞口，所以只能延迟 import，避免循环）
 
 
+def _trade_state_needs_account(tst):
+    """建档/异常标志里，哪些状态【必须查真实账户】才能继续。
+
+    2026-12-25 第21轮修：补上 manual_flat_dir。它是「owned_pos 已被清掉、
+    脚本判定你手动平了仓」的唯一标记 —— 漏掉它，手动平仓之后 monitor 就不再查账户：
+    真实仓位被改过（手动重开 / 手动加仓 / 手动撤掉止损单）完全看不见，
+    止损单也没人核对 → 仓位裸奔；邮件里的「真实账户」卡还会停留在上一次的缓存。
+    """
+    t = tst or {}
+    return bool(t.get("last_error") or t.get("owned_pos") or t.get("last_manual_guard")
+                or t.get("reentry_due") or t.get("manual_flat_dir"))
+
+
+def _merge_state_for_skip(state, disk, bar_date):
+    """本机另一副本已就这根日线发过信时的 state 合并（2026-12-25 第21轮修）。
+
+    旧代码「整份跳过保存」：本副本的 participating / participate_from / position /
+    acct_cache 永远不落盘 → 参与起点每天被重新推导（账户现值停在本金附近、不滚仓），
+    而且 last_mailed_bar 不落盘 → 稍后重跑会把这根日线再发一遍（重复邮件）。
+    但直接落盘又会用「启动时加载的旧 state」盖掉对方刚写的 last_mailed_bar。
+    现在：重新读磁盘上的 state 合并，发信标记以磁盘上的为准，其余字段用本次结果覆盖。
+    """
+    merged = dict(disk or {})
+    for k, v in (state or {}).items():
+        if k not in ("last_mailed_bar", "last_mail_at"):
+            merged[k] = v
+    merged["last_mailed_bar"] = bar_date
+    merged["last_mail_at"] = (disk or {}).get("last_mail_at") or fdt()
+    return merged
+
+
+def _stop_trigger_price(entry, ss, tick=0.0):
+    """止损触发价：**与 btc_trade.sync_stop_order 完全同一算法**
+    （实盘成本价 × (1 + 止损比例)，再向上取整到 tickSize —— 差一档就挂不上）。
+    邮件里写的价格必须和交易所真正挂着的那张单是同一个数，否则手动挂单会挂错价。"""
+    try:
+        e = float(entry or 0.0)
+        if e <= 0:
+            return 0.0
+        want = e * (1.0 + float(ss or 0.0))
+        t = float(tick or 0.0)
+        if t > 0:
+            want = math.ceil(want / t) * t
+        return want
+    except Exception:
+        return 0.0
+
+
+def _fut_tick(cfg):
+    """合约价格档位 tick：读本地 24h 规则缓存，不额外请求交易所（省 API 权重）。"""
+    try:
+        import btc_trade as T           # 延迟 import，避免循环依赖（与本文件其它函数一致）
+        b = cfg.get("binance") or {}
+        tk = "test" if strict_bool(b.get("use_testnet"), "binance.use_testnet",
+                                   default=False) else "live"
+        ck = "%s:futures:%s" % (tk, b.get("symbol") or "BTCUSDT")
+        with open(T.RULES_CACHE, encoding="utf-8") as f:
+            cache = json.load(f)
+        tick = T.to_float((cache.get(ck) or {}).get("tick"), 0.0)
+        return tick if tick > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
 def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
     """
     根据目标持仓生成「要做什么」的计划（不执行），供邮件和日志展示。
@@ -994,23 +1059,34 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
     #   而 derive_position 只知道引擎推演的入场价。按引擎价挂止损，
     #   实际止损幅度会从 5% 变成 9.2% —— 风控等于失效。
     _real_entry = T.to_float(snap.get("fut_entry"))
-    if (sig < 0 and pos.get("stop_px") and _real_entry > 0 and pos.get("entry_px")
-            and abs(_real_entry / pos["entry_px"] - 1.0) > 0.005):
+    if sig < 0 and pos.get("stop_px"):
         _ss = float(cfg["strategy"].get("short_stop") or 0.0)
         _old_stop = pos["stop_px"]
-        pos["stop_px"] = _real_entry * (1.0 + _ss)
+        # ⚠ 止损触发价必须与 btc_trade.sync_stop_order 真正挂单的算法完全一致：
+        #   ① 用【实盘成本价】（交易所 entryPrice），不是引擎推演价；
+        #   ② 向上取整到 tickSize（差一档就挂不上，或挂到错误档位）。
+        #   旧代码只有偏差 >0.5% 才重算 —— 0.5% 的成本价偏差 = 5% 止损距离的 10%，
+        #   邮件上写的「逆行 5%」其实不是 5%；而且重算后也没取整到 tick。
+        _disp_entry = pos.get("entry_px")
+        _want = _old_stop
+        if _real_entry > 0:
+            _want = _stop_trigger_price(_real_entry, _ss, _fut_tick(cfg))
+            _disp_entry = _real_entry
+        pos["stop_px"] = _want
         # 距现价的百分比也要跟着重算，否则详情卡会显示旧的「距现价 -12%」
         pos["stop_pct"] = ((pos["stop_px"] / price - 1.0) if price > 0 else 0.0)
         pos["entry_px_real"] = _real_entry
-        notes.append("⚠ 止损价已按【实盘成本价】%.2f 重算为 %.2f"
-                     "（若按引擎推演价 %.2f 会算成 %.2f，偏差 %.1f%%）→ 请按 %.2f 挂单。"
-                     % (_real_entry, pos["stop_px"], pos["entry_px"], _old_stop,
-                        (_old_stop / pos["stop_px"] - 1.0) * 100.0, pos["stop_px"]))
+        if _real_entry > 0 and abs(_real_entry / (pos.get("entry_px") or _real_entry) - 1.0) > 0.0001:
+            notes.append("⚠ 止损价已按【实盘成本价】%.2f 重算为 %.2f"
+                         "（若按引擎推演价 %.2f 会算成 %.2f，偏差 %.1f%%）→ 请按 %.2f 挂单。"
+                         % (_real_entry, pos["stop_px"], pos.get("entry_px") or 0.0, _old_stop,
+                            (_old_stop / pos["stop_px"] - 1.0) * 100.0, pos["stop_px"]))
 
     if sig < 0 and pos.get("stop_px"):
+        _disp_entry2 = pos.get("entry_px_real") or pos.get("entry_px")
         actions.append("【要挂的止损单】方向：买入平空 · 触发价 %.2f · 类型：止损市价单"
                        "（成本价 %.2f × %.2f，即逆行 %.0f%%）"
-                       % (pos["stop_px"], pos["entry_px"], 1.0 + pos["short_stop"],
+                       % (pos["stop_px"], _disp_entry2, 1.0 + pos["short_stop"],
                           pos["short_stop"] * 100.0))
     return actions, notes
 
@@ -1377,9 +1453,11 @@ def build_mail_html(res):
                 '%s'
                 '<tr><td style="padding:4px 0;color:%s">最新收盘价</td>'
                 '<td style="padding:4px 0">%.2f USDT</td></tr>'
-                '<tr><td style="padding:4px 0;color:%s">持仓数量</td>'
-                '<td style="padding:4px 0">%.6f %s</td></tr>'
-                '<tr><td style="padding:4px 0;color:%s">入场名义（权益×敞口）</td>'
+                '<tr><td style="padding:4px 0;color:%s">推演持仓数量</td>'
+                '<td style="padding:4px 0">%.6f %s'
+                '<span style="font-weight:400;color:#8a9aab;font-size:11.5px">'
+                '　模拟滚仓口径，真实数量见「真实账户」卡</span></td></tr>'
+                '<tr><td style="padding:4px 0;color:%s">推演入场名义（模拟权益×敞口）</td>'
                 '<td style="padding:4px 0">%.2f USDT（%.0f × %.2f× 仓位比例）</td></tr>'
                 '<tr><td style="padding:4px 0;color:%s">当前市值</td>'
                 '<td style="padding:4px 0">%.2f USDT</td></tr>'
@@ -2411,8 +2489,7 @@ def main():
     if not _need_account:
         try:
             _tst = T.load_trade_state() or {}
-            if (_tst.get("last_error") or _tst.get("owned_pos")
-                    or _tst.get("last_manual_guard") or _tst.get("reentry_due")):
+            if _trade_state_needs_account(_tst):
                 _need_account = True
         except Exception:
             pass
@@ -2584,10 +2661,21 @@ def main():
             "fut_upnl": _acct_snap.get("fut_upnl"),
             "available": _acct_snap.get("available"),
         }
-    # ⚠ 被本机其他副本抢先发信时，本进程的 state 是启动时加载的旧值，
-    #   落盘会把人家刚写的 last_mailed_bar 覆盖回去 → 后续重跑重复发信。跳过。
+    # ⚠ 被本机其他副本抢先发信时，本进程启动时加载的 state 是旧值，
+    #   直接落盘会把人家刚写的 last_mailed_bar 覆盖回去 → 后续重跑重复发信。
+    #   但**整份跳过保存**更糟（2026-12-25 第21轮修）：本副本的
+    #   participating / participate_from / position / acct_cache 永远不落盘 →
+    #   参与起点每天被「当前持仓 entry_date」重新推导（账户现值永远停在本金附近、
+    #   不滚仓），而且 last_mailed_bar 不落盘 → 稍后重跑会把这根日线再发一遍（重复邮件）。
+    #   现在：重新读磁盘上的 state，保留对方写的发信标记，其余字段用本次结果合并后落盘。
     if not skip_state_save:
         save_state(state)
+    else:
+        try:
+            disk = load_state() or {}
+            save_state(_merge_state_for_skip(state, disk, res["bar_date"]))
+        except Exception as e:
+            log("      ⚠ 合并写入 state 失败（%s）—— 本次参与进度未落盘" % e)
 
     _flush_log()
 

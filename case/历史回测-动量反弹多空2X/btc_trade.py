@@ -2272,6 +2272,7 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                 _real = 0.0
             _owned = tst.get("owned_pos")
             _guard = None
+            _od = 0                 # 被手动平掉的那个方向（0 = 未知，见下方赋值）
             if _real != 0 and not owned_pos_matches(_owned, snap, _step):
                 _guard = "manual_open"
             elif _real == 0 and (_owned or tst.get("last_manual_guard")):
@@ -2305,7 +2306,14 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             elif _guard:
                 if _guard == "manual_close":
                     _clear_owned()
-                    eff_mfd = int(target_dir) if target_dir else None
+                    # ⚠ 静默方向必须是「被手动平掉的那个方向」(_od)，不是新的目标方向。
+                    #   旧代码写 target_dir：如果你平掉的是空头、而信号当天已经翻成多头，
+                    #   它会把 manual_flat_dir 写成 +1 → build_actions 看到「信号仍等于该方向」
+                    #   → 整整一段多头趋势都不开仓（要等信号再翻一次才恢复），白丢一整段行情；
+                    #   而且「本段信号保持空仓」的语义应该是「不把刚被你平掉的那个方向买回来」。
+                    #   正确语义：静默期只覆盖被手动平掉的方向；信号已翻到别的方向 → 正常建新仓。
+                    #   _od 未知（建档没有 dir）时退回旧行为（拦当前目标方向），宁可保守。
+                    eff_mfd = int(_od) if _od else (int(target_dir) if target_dir else None)
                     if eff_mfd:
                         tst["manual_flat_dir"] = eff_mfd
                     else:
