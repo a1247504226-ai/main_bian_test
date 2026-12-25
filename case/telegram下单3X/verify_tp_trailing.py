@@ -1913,6 +1913,14 @@ async def main():
           and abs(_bf.get_funding_rate("BTCUSDT") - 0.0001) < 1e-9
           and _bf.get_rsi("BTCUSDT") == 100.0
           and not _calls, f"calls={_calls}")
+    # 粘包：一次 recv 读到多帧时，余下字节必须留在持久缓冲里
+    _f1, _f2 = b'{"a":1}', b'{"b":2}'
+    _ws._buf = bytearray(bytes([0x81, len(_f1)]) + _f1 + bytes([0x81, len(_f2)]) + _f2)
+    _op1, _pl1 = _ws._read_frame(None)
+    _op2, _pl2 = _ws._read_frame(None)
+    check("WS持久帧缓冲处理粘包",
+          _op1 == 1 and _op2 == 1 and _pl1 == _f1 and _pl2 == _f2
+          and len(_ws._buf) == 0)
 
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")

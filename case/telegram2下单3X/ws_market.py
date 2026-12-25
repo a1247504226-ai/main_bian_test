@@ -38,6 +38,8 @@ class WsMarket:
         self.host = override or host or (WS_TESTNET if testnet else WS_MAINNET)
         self._stop = threading.Event()
         self._sock = None
+        # 持久帧缓冲：一次 recv 可能读到多帧，必须跨次 _read_frame 保留余下字节
+        self._buf = bytearray()
         self._lock = threading.Lock()
         # {symbol: (mark_price, funding_rate, recv_ts)}
         self._mark: Dict[str, Tuple[float, Optional[float], float]] = {}
@@ -148,14 +150,13 @@ class WsMarket:
                            bytes(b ^ mask[i % 4] for i, b in enumerate(pl)))
 
     def _take(self, s, n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
+        while len(self._buf) < n:
             d = s.recv(262144)
             if not d:
                 raise EOFError("socket closed")
-            buf += d
-        out = bytes(buf[:n])
-        del buf[:n]
+            self._buf += d
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
         return out
 
     def _read_frame(self, s) -> Tuple[int, bytes]:
@@ -189,10 +190,11 @@ class WsMarket:
         if b"101" not in head.split(b"\r\n")[0]:
             raise RuntimeError("WS handshake failed: " + head[:120].decode(errors="replace"))
         self._sock = s
+        self._buf = bytearray(rest)
         # 全市场标记价 + 资金费率 + 已动态请求的 K 线流
         streams = ["!markPrice@arr@1s"] + sorted(self._subs)
         self._send_subscribe(streams)
-        return s, bytearray(rest)
+        return s
 
     def _handle(self, payload: bytes):
         data = json.loads(payload.decode("utf-8"))
@@ -235,7 +237,7 @@ class WsMarket:
         while not self._stop.is_set():
             s = None
             try:
-                s, buf = self._connect()
+                s = self._connect()
                 backoff = 2.0
                 last_ping = time.time()
                 while not self._stop.is_set():
