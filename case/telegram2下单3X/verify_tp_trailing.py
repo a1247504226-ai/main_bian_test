@@ -1875,6 +1875,45 @@ async def main():
           _rmc.stats.consecutive_losses == 1 and _rmc.stats.losses == 1,
           f"cl={_rmc.stats.consecutive_losses}")
 
+    # 2026-12-26：WebSocket 行情缓存（K线/标记价/资金费率零 REST 权重）
+    import json as _jsonWS
+    from ws_market import WsMarket, WS_MAINNET
+    _ws = WsMarket(testnet=False)
+    check("WS端点用fstream.binancefuture.com",
+          WS_MAINNET == "fstream.binancefuture.com" and _ws.host == WS_MAINNET)
+    _ws._handle(_jsonWS.dumps([{"e": "markPriceUpdate", "s": "BTCUSDT",
+                             "p": "50000.5", "r": "0.0001"}]).encode())
+    _ws._handle(_jsonWS.dumps([{"e": "markPriceUpdate", "s": "ETHUSDT",
+                             "p": "3000.25", "r": "-0.0002"}]).encode())
+    check("WS标记价与资金费率解析",
+          abs(_ws.mark_price("BTCUSDT") - 50000.5) < 1e-6
+          and abs(_ws.funding_rate("ETHUSDT") + 0.0002) < 1e-9)
+    check("WS缓存过期返回None（回退REST）",
+          _ws.mark_price("BTCUSDT", max_age=-1) is None
+          and _ws.funding_rate("ETHUSDT", max_age=-1) is None)
+    for _i in range(20):
+        _ws._handle(_jsonWS.dumps({"e": "kline", "s": "BTCUSDT",
+                                "k": {"t": 1000 + _i * 900, "i": "4h",
+                                      "c": str(100 + _i), "x": True}}).encode())
+    _ws._handle(_jsonWS.dumps({"e": "kline", "s": "BTCUSDT",
+                            "k": {"t": 1000 + 20 * 900, "i": "4h",
+                                  "c": "999", "x": False}}).encode())
+    _cl = _ws.kline_closes("BTCUSDT", "4h", 17)
+    check("WS只取已收盘K线且不取未收盘",
+          _cl is not None and len(_cl) == 17 and _cl[-1] == 119.0,
+          f"last={_cl[-1] if _cl else None}")
+    from binance_futures import BinanceFutures as _BF
+    check("Wilder RSI单调上涨=100", _BF._wilder_rsi([100 + i for i in range(20)]) == 100.0)
+    _bf = _BF("k", "s", offline=True)
+    _bf.ws_market = _ws
+    _calls = []
+    _bf._request = lambda *a, **kw: _calls.append(a) or {}
+    check("WS命中时零REST请求",
+          abs(_bf.get_mark_price("BTCUSDT") - 50000.5) < 1e-6
+          and abs(_bf.get_funding_rate("BTCUSDT") - 0.0001) < 1e-9
+          and _bf.get_rsi("BTCUSDT") == 100.0
+          and not _calls, f"calls={_calls}")
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1

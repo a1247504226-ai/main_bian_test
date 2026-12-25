@@ -316,6 +316,18 @@ class BinanceFutures:
         # markPrice 短缓存 {symbol: (价格, 时间戳)}，避免同一币反复请求
         self._price_cache: Dict[str, tuple] = {}
         self._price_ttl = 3.0
+        # 2026-12-26：WebSocket 行情缓存（标记价/资金费率/K线，零 REST 权重）。
+        # 任何缓存过期或 WS 断线都自动回退 REST，绝不用旧价下单。
+        # 设 BINANCE_MARKET_WS=0 可一键关闭 WS，全量回退 REST。
+        self.ws_market = None
+        if not offline and os.environ.get("BINANCE_MARKET_WS", "1").strip() != "0":
+            try:
+                from ws_market import WsMarket
+                self.ws_market = WsMarket(testnet=testnet)
+                self.ws_market.start()
+            except Exception as e:
+                log.warning("WebSocket 行情启动失败，回退 REST：%s", e)
+                self.ws_market = None
         # exchangeInfo 是否已全量加载（只拉一次）；新上币种可强制重载（60s 节流）
         self._info_loaded = False
         self._info_reload_at = 0.0
@@ -880,47 +892,62 @@ class BinanceFutures:
         self._info_loaded = True
         log.info("已加载 %d 个交易对的精度规则", len(self._filters))
 
+    @staticmethod
+    def _wilder_rsi(closes: list, period: int = 14) -> Optional[float]:
+        """标准 Wilder RSI：SMA 初始化 + 逐根平滑。
+
+        2026-12-04：真正的 Wilder RSI(14) 需要 period+1 个价格变化才能做
+        1 次平滑；旧版 limit=period+2 去掉未收盘一根后只有 period 个变化，
+        平滑循环为空，名为 Wilder、实为 SMA。改为 period+3 根 K 线 →
+        period+2 个变化 → 平滑 2 次。
+        """
+        if len(closes) < period + 2:
+            return None
+        gains, losses = [], []
+        for i in range(1, len(closes)):
+            ch = closes[i] - closes[i - 1]
+            gains.append(max(ch, 0.0))
+            losses.append(max(-ch, 0.0))
+        avg_gain = sum(gains[:period]) / period
+        avg_loss = sum(losses[:period]) / period
+        for i in range(period, len(gains)):
+            avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+            avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        if avg_loss == 0:
+            return 100.0 if avg_gain > 0 else 50.0
+        return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+
     def get_rsi(self, symbol: str, period: int = 14,
                 interval: str = "4h") -> Optional[float]:
         """RSI(period) —— 默认 4 小时 K 线，14 周期。
 
         用于开仓前的极端行情过滤（RSI>90/<10 不做，>80 不做空，<20 不做多）。
-        取最近 period+1 根已收盘 K 线的收盘价，标准 Wilder 平滑。
+        2026-12-26：优先读 WebSocket 的 <sym>@kline_<interval> 缓存（零 REST 权重）；
+        WS 未就绪时 REST 拉 period+3 根作种子并喂回 WS 缓存，后续同币零权重。
         查询失败返回 None，让调用方放行（RSI 只是补充过滤，不能因它丢单）。
         """
+        if self.ws_market is not None:
+            try:
+                closes = self.ws_market.kline_closes(symbol, interval, period + 3)
+                r = self._wilder_rsi(closes or [], period)
+                if r is not None:
+                    return r
+            except Exception as e:
+                log.debug("WS RSI 读取失败 %s: %s", symbol, e)
         try:
-            # 2026-12-04：真正的 Wilder RSI(14) 需要【period+1 个价格变化】
-            # 才能做 1 次平滑：前 period 个变化算初始 SMA，第 period+1 个变化
-            # 做第一次 Wilder 平滑。旧版 limit=period+2 → 去掉未收盘一根后
-            # 只有 period 个变化，平滑循环 range(period, period) 是空的 —— 
-            # 名为 Wilder、实为 SMA，过滤阈值（>90/<10）判断会失真。
-            # 改为 period+3 根 K 线 → period+2 个变化 → 平滑 2 次。
             data = self._request("GET", "/fapi/v1/klines", {
                 "symbol": symbol.upper(),
                 "interval": interval,
                 "limit": period + 3,
             }, signed=False)
             # 最后一根可能未收盘，去掉；只取已收盘的
-            closes = []
-            for k in data[:-1]:
-                closes.append(float(k[4]))     # k[4] = close
-            if len(closes) < period + 2:
-                return None
-            # Wilder RSI（标准实现：SMA 初始化 + 逐根平滑）
-            gains, losses = [], []
-            for i in range(1, len(closes)):
-                ch = closes[i] - closes[i - 1]
-                gains.append(max(ch, 0.0))
-                losses.append(max(-ch, 0.0))
-            avg_gain = sum(gains[:period]) / period
-            avg_loss = sum(losses[:period]) / period
-            for i in range(period, len(gains)):
-                avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-                avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-            if avg_loss == 0:
-                return 100.0 if avg_gain > 0 else 50.0
-            rs = avg_gain / avg_loss
-            return 100.0 - 100.0 / (1.0 + rs)
+            closes = [float(k[4]) for k in data[:-1]]
+            if self.ws_market is not None:
+                try:
+                    self.ws_market.seed_klines(symbol, interval, data)
+                except Exception:
+                    pass
+            return self._wilder_rsi(closes, period)
         except Exception as e:
             log.debug("RSI 查询失败 %s: %s", symbol, e)
             return None
@@ -1589,6 +1616,14 @@ class BinanceFutures:
         与「读取失败」。
         """
         sym = symbol.upper()
+        # 2026-12-26：!markPrice@arr@1s 自带 lastFundingRate，零 REST 权重
+        if self.ws_market is not None:
+            try:
+                fr = self.ws_market.funding_rate(sym)
+                if fr is not None:
+                    return fr
+            except Exception:
+                pass
         try:
             data = self._request("GET", "/fapi/v1/premiumIndex",
                                  {"symbol": sym}, signed=False)
@@ -1600,9 +1635,18 @@ class BinanceFutures:
 
     def get_mark_price(self, symbol: str, force: bool = False) -> float:
         """标记价，带 3 秒缓存：同一币短时间反复查（开仓+挂单校验）不重复打 API。
-        force=True 跳过缓存强制拉取——移损预检必须用最新价，旧价会误判
-        「止损会立即触发」而退到成本保本，白丢已到手的 TP 利润。"""
+        2026-12-26：优先读 WS 的 !markPrice@arr@1s（零 REST 权重），缓存过期
+        自动回退 REST。force=True 要求 1.5 秒内新鲜价（移损预检/滑点校验必须
+        用最新价，旧价会误判「止损会立即触发」而退到成本保本、白丢 TP 利润），
+        WS 不够新鲜就强制走 REST，不读旧缓存。"""
         sym = symbol.upper()
+        if self.ws_market is not None:
+            try:
+                px = self.ws_market.mark_price(sym, max_age=1.5 if force else 3.0)
+                if px is not None:
+                    return px
+            except Exception:
+                pass
         now = time.time()
         hit = self._price_cache.get(sym)
         if not force and hit and now - hit[1] < self._price_ttl:
