@@ -54,6 +54,11 @@ class DailyStats:
 
 
 class RiskManager:
+    # 2026-12-25 用户口径：成本附近小亏不算亏损熔断（不计连亏/胜场，
+    # 但 realized_pnl/trades 照记，日亏熔断仍按权益口径照常检查）。
+    # 按「亏损占平仓后权益 ≤0.5%」判定，与成本损保本 0.5% 同口径；
+    # 三处记账路径统一走 record_trade，无需各自传参。
+    NEAR_COST_LOSS_PCT = 0.5
     def __init__(self, limits: RiskLimits, state_file: str = "state/daily_stats.json"):
         self.limits = limits
         self.state_file = state_file
@@ -225,6 +230,10 @@ class RiskManager:
 
         2026-12-11：count_as_loss=False 用于「频道发过成本损信号」的仓位——
         用户口径：成本损（保本离场）不算亏损，不进连亏计数。
+        2026-12-25：补「成本附近小亏」按实际亏损幅度判定——
+        亏损占平仓后权益 ≤ NEAR_COST_LOSS_PCT(0.5%) 时，即使频道没发过
+        成本损词，也算成本附近保本离场，不进连亏/胜场（如 ONDOUSDT
+        开仓 0.1665→平仓 0.1657，亏 0.16U/103U=0.16%，不该触发熔断）。
         注意 realized_pnl / trades 仍然照记，只是不动连亏计数，
         避免日亏统计失真；也不清零已有连亏（平局不改变连亏状态）。
         """
@@ -237,8 +246,14 @@ class RiskManager:
             self.stats.start_equity = max(0.0, equity_after - pnl)
         self.stats.trades += 1
         self.stats.realized_pnl += pnl
-        if not count_as_loss:
-            log.info("成本损平仓 %+.2fU：记入盈亏但不计入连亏/胜场", pnl)
+        # 成本附近小亏：按实际亏损占权益比例判定，与频道是否发过成本损词无关
+        _near_cost = (pnl < 0 and equity_after > 0
+                      and abs(pnl) / equity_after * 100
+                      <= self.NEAR_COST_LOSS_PCT)
+        if not count_as_loss or _near_cost:
+            log.info("成本附近/成本损平仓 %+.2fU（占权益 %.2f%%）："
+                     "记入盈亏但不计入连亏/胜场",
+                     pnl, (abs(pnl) / equity_after * 100) if equity_after > 0 else 0.0)
         elif pnl > 0:
             self.stats.wins += 1
             self.stats.consecutive_losses = 0

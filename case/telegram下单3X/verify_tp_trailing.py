@@ -1860,6 +1860,21 @@ async def main():
     check("滑点平仓告警说清无需人工处理",
           "滑点超限已平仓完毕，无需人工处理" in _ex_src)
 
+    # 2026-12-25：成本附近小亏不计连亏（按实际亏损占权益 ≤0.5% 判定）
+    import tempfile as _tfC
+    from risk import RiskManager as _RMC, RiskLimits as _RLC
+    _fc = _tfC.mktemp(suffix=".json")
+    _rmc = _RMC(_RLC(), _fc)
+    _rmc.record_trade(-0.16, 103.28)   # 0.155% 权益，成本附近小亏
+    check("成本附近小亏不计连亏",
+          _rmc.stats.consecutive_losses == 0 and _rmc.stats.losses == 0
+          and abs(_rmc.stats.realized_pnl + 0.16) < 1e-9,
+          f"cl={_rmc.stats.consecutive_losses} pnl={_rmc.stats.realized_pnl}")
+    _rmc.record_trade(-8.5, 94.78)     # 8.97% 权益，真亏损必须计入
+    check("真亏损仍计连亏",
+          _rmc.stats.consecutive_losses == 1 and _rmc.stats.losses == 1,
+          f"cl={_rmc.stats.consecutive_losses}")
+
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")
     return 0 if ok == len(results) else 1
