@@ -44,7 +44,7 @@
     "vt": 0.06,
     "exposure_cap": 2.5,
     "long_leg": "fut",
-    "atr_n": 14,
+    "atr_n": 10,
     "short_stop": 0.05,
     "long_stop": 0.0,
     "regime_ma": 50,
