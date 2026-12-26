@@ -123,6 +123,8 @@ class SharedWeightBook:
                 if not fn.endswith(".jsonl"):
                     continue
                 p = os.path.join(self.d, fn)
+                if p == self.me:
+                    continue   # 与两 bot 对齐：只清理其他进程文件，不删自己
                 try:
                     # 与两 bot 的 binance_futures.SharedWeightBook 对齐：
                     # 清理超过 5 分钟的旧进程文件（窗口只有 60 秒），避免堆积

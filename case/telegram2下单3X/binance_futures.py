@@ -243,6 +243,7 @@ class _FileLock:
                     __import__("time").sleep(0.05)
             f.close()
             log.warning("文件锁 %s 争用 0.5 秒仍拿不到，本次退化为无锁写入", lock_path)
+            return None
         except Exception:
             pass
         # Linux / macOS：非阻塞 + 短重试，和 Windows 分支口径一致。
@@ -944,7 +945,9 @@ class BinanceFutures:
             closes = [float(k[4]) for k in data[:-1]]
             if self.ws_market is not None:
                 try:
-                    self.ws_market.seed_klines(symbol, interval, data)
+                    # 只喂已收盘 K 线：data[-1] 可能未收盘，若当已收盘入缓存，
+                    # 在 WS 下一帧覆盖前会让 RSI 多算一根、与 REST 口径短暂不一致。
+                    self.ws_market.seed_klines(symbol, interval, data[:-1])
                 except Exception:
                     pass
             return self._wilder_rsi(closes, period)
