@@ -1874,6 +1874,26 @@ async def main():
     check("真亏损仍计连亏",
           _rmc.stats.consecutive_losses == 1 and _rmc.stats.losses == 1,
           f"cl={_rmc.stats.consecutive_losses}")
+    # 2026-12-26：连亏按当日统计，跨日清零，不把历史亏损累积到今天
+    import json as _jsonCL, datetime as _dtCL
+    _fc2 = _tfC.mktemp(suffix=".json")
+    _jsonCL.dump({"day": "2026-12-20", "halted": False, "halt_reason": "",
+                  "consecutive_losses": 1, "halt_date": "",
+                  "realized_pnl": -11.26, "trades": 1, "losses": 1,
+                  "wins": 0, "start_equity": 100.0}, open(_fc2, "w"))
+    _rmc2 = _RMC(_RLC(), _fc2)
+    check("跨日连亏清零（不累积历史亏损）",
+          _rmc2.stats.day == _dtCL.date.today().isoformat()
+          and _rmc2.stats.consecutive_losses == 0,
+          f"day={_rmc2.stats.day} cl={_rmc2.stats.consecutive_losses}")
+    _y2 = (_dtCL.date.today() - _dtCL.timedelta(days=1)).isoformat()
+    _jsonCL.dump({"day": "2026-12-24", "halted": True, "halt_reason": "连亏 2 笔",
+                  "consecutive_losses": 2, "halt_date": _y2}, open(_fc2, "w"))
+    _rmc3 = _RMC(_RLC(), _fc2)
+    check("隔天熔断保留但连亏清零",
+          _rmc3.stats.halted is True and _rmc3.stats.consecutive_losses == 0,
+          f"halted={_rmc3.stats.halted} cl={_rmc3.stats.consecutive_losses}")
+    os.remove(_fc2)
 
     # 2026-12-26：WebSocket 行情缓存（K线/标记价/资金费率零 REST 权重）
     import json as _jsonWS

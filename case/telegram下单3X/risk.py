@@ -175,7 +175,6 @@ class RiskManager:
         if self.stats.day != today:
             was_halted = self.stats.halted
             reason = self.stats.halt_reason
-            consec = self.stats.consecutive_losses
             hd = getattr(self.stats, "halt_date", "") or ""
             if was_halted and self._rest_days_passed(hd, today):
                 log.info("✅ 熔断休整期已满（触发日 %s，今日 %s），"
@@ -185,14 +184,18 @@ class RiskManager:
                 self._halt_logged = False
                 self._save()
                 return
-            log.info("跨日重置日内统计：%s → %s（熔断状态%s保留，触发日 %s）",
+            log.info("跨日重置日内统计：%s → %s（熔断状态%s保留，连亏清零，触发日 %s）",
                      self.stats.day or "-", today,
                      "继续" if was_halted else "正常", hd or "-")
             self.stats = DailyStats(day=today)
-            # 连亏/熔断是账户级状态，休整期未满时保留；含触发日
+            # 2026-12-26：连亏计数按【当日】统计，跨日清零，不把几天前的
+            # 历史亏损累积到今天触发熔断。实际案例：tg1 12-20 OUSDT -11.26U
+            # 连亏1，12-21~23 无真亏损，12-24 仅一笔 ONDOUSDT -0.16U 成本附近
+            # 小亏，旧逻辑跨日保留 consec=1 → 误判「连亏2笔」熔断停摆一天。
+            # 熔断状态本身仍是账户级保护，休整期未满时照常保留（含触发日），
+            # 不被跨日绕过；只是连亏计数重新从 0 开始。
             self.stats.halted = was_halted
             self.stats.halt_reason = reason
-            self.stats.consecutive_losses = consec
             self.stats.halt_date = hd
             self._save()
 
