@@ -493,6 +493,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     base = float(st.get("base_capital_usdt", 1000.0))
     lev = float(cfg["binance"]["leverage"])
     sig = regime_long(bars, sig, st.get("regime_ma", E.REGIME_MA))   # 幂等：调用方已过滤也无妨
+    sig = E.halving_blackout(bars, sig)                              # 减半周期禁多，与回测同口径
     res = E.backtest_hybrid(bars, sig, E.CAPITAL, L=lev,
                             exposure_cap=st["exposure_cap"], vt=st["vt"],
                             atr_n=st["atr_n"], warmup=st["warmup"],
@@ -821,6 +822,7 @@ def short_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     """
     lev = float(cfg["binance"]["leverage"])
     sig = regime_long(bars, sig, cfg["strategy"].get("regime_ma", E.REGIME_MA))
+    sig = E.halving_blackout(bars, sig)
     line = 1.0 / lev
     if sig[-1] >= 0:
         return None
@@ -854,6 +856,7 @@ def long_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     """
     lev = float(cfg["binance"]["leverage"])
     sig = regime_long(bars, sig, cfg["strategy"].get("regime_ma", E.REGIME_MA))
+    sig = E.halving_blackout(bars, sig)
     line = 1.0 / lev
     if sig[-1] <= 0:
         return None
@@ -2304,9 +2307,14 @@ def main():
         _flush_log()
         return 1
     sig = regime_long(bars, E.sig_ema_cross(bars, fast, slow), rma)
+    sig = E.halving_blackout(bars, sig)
     log("      参数：双均线 EMA %d/%d" % (fast, slow))
     if rma:
         log("      趋势过滤：SMA%d 只约束多头（收盘价在均线下方时不开多、空头照做）" % int(rma))
+    if E.HALVING_BLACKOUT_START and E.HALVING_BLACKOUT_END:
+        _hm = E.halving_months_since(bars[-1]["t"])
+        log("      减半周期：距最近减半 %.1f 个月（%d–%d 月禁多，空头照做）"
+            % (_hm, E.HALVING_BLACKOUT_START, E.HALVING_BLACKOUT_END))
     log("")
 
     # ---- 持仓与盈亏 ----

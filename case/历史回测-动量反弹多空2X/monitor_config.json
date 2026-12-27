@@ -45,6 +45,8 @@
     "exposure_cap": 2.5,
     "long_leg": "fut",
     "atr_n": 10,
+    "halving_long_blackout_start": 17,
+    "halving_long_blackout_end": 30,
     "short_stop": 0.05,
     "long_stop": 0.0,
     "regime_ma": 50,

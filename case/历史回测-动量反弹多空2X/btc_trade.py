@@ -2872,6 +2872,7 @@ def main():
     # 否则配置缺 regime_ma 时实盘无过滤、回测仍 SMA50 过滤，信号静默分叉。
     sig = M.regime_long(bars, E.sig_ema_cross(bars, fast, slow),
                         st.get("regime_ma", E.REGIME_MA))
+    sig = E.halving_blackout(bars, sig)
     bar_date = M.fdate(bars[-1]["t"])
     price = bars[-1]["close"]
     # 价格必须是个正数：下面 target_notional / price 会除零，NaN/Inf 会算出垃圾数量。

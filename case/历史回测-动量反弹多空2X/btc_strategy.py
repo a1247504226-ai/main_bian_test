@@ -70,6 +70,19 @@ MARGIN_CN = "全仓"          # 报告/邮件里显示的中文名，跟着 MARG
 REGIME_MA = 50              # 只约束多头的趋势过滤：收盘价 > SMA(50) 才允许做多；0 = 关闭
 PRIMARY_SET = (10, 30)      # 双均线参数（快线, 慢线）
 ATR_N = 14                  # ATR 窗口（波动率目标的输入）
+# 减半周期禁多窗口（距最近一次减半的月数，[start, end)）；0/0 = 关闭。
+# 第29轮实测：减半后第 15~30 月是「牛市见顶→熊市初」，多头假突破最密集；
+# 取 17~30 月取得最佳 Calmar 4.067 / DD −45.8% / 块自助 P=98.8%，且 walk-forward 通过。
+HALVING_BLACKOUT_START = 17
+HALVING_BLACKOUT_END = 30
+# 已发生的 BTC 减半时间（UTC 毫秒）。未来周期按 1421 天（近两次均值）外推，
+# 实际减半日确定后可更新此表；只影响「距最近减半月数」的计算。
+HALVING_DATES_UTC = (
+    1468022400000,   # 2016-07-09 00:00 UTC
+    1589155200000,   # 2020-05-11 00:00 UTC
+    1713571200000,   # 2024-04-20 00:00 UTC
+)
+HALVING_EXTRAPOLATE_DAYS = 1421
 SHORT_STOP = None           # 空头固定止损（None = 关闭；0.05 = 逆行 5% 平仓）
 # 多头腿的载体：False = 现货（不付资金费，但买不了超过本金的量）；
 #                  True  = 合约（付资金费，但敞口可以 >1，代价是有爆仓线）。
@@ -145,7 +158,7 @@ def _apply_monitor_config():
     """
     global VT, EXPOSURE_CAP, WARMUP, REGIME_MA, LEVERAGE, CAPITAL
     global PRIMARY_SET, ATR_N, CFG_SOURCE, SHORT_STOP, LONG_STOP, LONG_ON_FUT
-    global MARGIN_TYPE, MARGIN_CN
+    global MARGIN_TYPE, MARGIN_CN, HALVING_BLACKOUT_START, HALVING_BLACKOUT_END
     if not os.path.exists(CFG_PATH):
         return
     try:
@@ -173,6 +186,10 @@ def _apply_monitor_config():
     ATR_N = int(_f(s, "atr_n", ATR_N))
     if ATR_N < 1:                    # atr() 里要除以窗口，0 会直接除零
         ATR_N = 14
+    _h0 = int(_f(s, "halving_long_blackout_start", HALVING_BLACKOUT_START))
+    _h1 = int(_f(s, "halving_long_blackout_end", HALVING_BLACKOUT_END))
+    if (_h0 == 0 and _h1 == 0) or (0 <= _h0 < _h1 <= 60):
+        HALVING_BLACKOUT_START, HALVING_BLACKOUT_END = _h0, _h1
     # 下面三个当分母用过，必须挡住 0 和负数，否则会除零或算出负的名义仓位
     _cap = _f(s, "base_capital_usdt", CAPITAL)
     CAPITAL = _cap if _cap > 0 else CAPITAL
@@ -477,6 +494,38 @@ def regime_long(bars, sig, ma=None):
         if sig[i] <= 0:
             continue                       # 空仓/做空原样保留，不受均线过滤
         if m[i] != m[i] or c[i] <= m[i]:    # NaN 自检 + 多头在均线下方 → 置 0
+            out[i] = 0
+    return out
+
+
+def halving_months_since(ts_ms):
+    """距最近一次 BTC 减半的月数（按 30.44 天/月）；未来周期按近两次均值 1421 天外推。"""
+    dates = list(HALVING_DATES_UTC)
+    step = HALVING_EXTRAPOLATE_DAYS * DAY_MS
+    while ts_ms >= dates[-1] + step:
+        dates.append(dates[-1] + step)
+    h = max(x for x in dates if x <= ts_ms)
+    return (ts_ms - h) / float(DAY_MS) / 30.44
+
+
+def halving_blackout(bars, sig, start_m=None, end_m=None):
+    """四年减半周期过滤：减半后 [start_m, end_m) 个月禁做多，空头照做、原样保留。
+
+    第29轮实测（截至 2026-12-24，3417 根）：默认 17~30 月把 2022 从 0.61× 修到 1.32×、
+    2025 从 0.78× 修到 0.99×，全期 3831×→18660×、DD −55.4%→−45.8%、Calmar 2.556→4.067，
+    块自助 P(Calmar>基线)=98.8%，且 walk-forward 第1周期拟合→第2+3周期验证通过。
+    当前（2026-12，距 2024-04-20 减半 32.1 月）不在窗口内，不影响当下实盘。
+    配置 strategy.halving_long_blackout_start/end 填 0/0 可关闭。
+    """
+    s0 = HALVING_BLACKOUT_START if start_m is None else start_m
+    s1 = HALVING_BLACKOUT_END if end_m is None else end_m
+    if not s0 and not s1:
+        return list(sig)
+    if not (0 <= s0 < s1 <= 60):
+        return list(sig)
+    out = list(sig)
+    for i, b in enumerate(bars):
+        if sig[i] > 0 and s0 <= halving_months_since(b["t"]) < s1:
             out[i] = 0
     return out
 
@@ -1057,6 +1106,7 @@ def main():
     # ---------------- 当前方案 ----------------
     sig_raw = sig_ema_cross(bars, PRIMARY_SET[0], PRIMARY_SET[1])
     sig = regime_long(bars, sig_raw, REGIME_MA)
+    sig = halving_blackout(bars, sig)
     r = backtest_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE)
     ts = trade_stats(r["trades"])
     st = r["stats"]
