@@ -1907,6 +1907,12 @@ async def main():
     _ws = WsMarket(testnet=False)
     check("WS端点用fstream.binancefuture.com",
           WS_MAINNET == "fstream.binancefuture.com" and _ws.host == WS_MAINNET)
+    _wsSrc28 = open(os.path.join(BOT, "ws_market.py"), encoding="utf-8").read()
+    check("WS按需单币订阅（不订阅全市场广播省流量）",
+          'streams = ["!markPrice@arr@1s"]' not in _wsSrc28
+          and "@markPrice@1s" in _wsSrc28 and "UNSUBSCRIBE" in _wsSrc28)
+    _ws.mark_price("BTCUSDT")
+    check("WS首次读价触发按需订阅", "btcusdt@markPrice@1s" in _ws._subs)
     _ws._handle(_jsonWS.dumps([{"e": "markPriceUpdate", "s": "BTCUSDT",
                              "p": "50000.5", "r": "0.0001"}]).encode())
     _ws._handle(_jsonWS.dumps([{"e": "markPriceUpdate", "s": "ETHUSDT",

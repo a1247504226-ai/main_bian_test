@@ -1,10 +1,13 @@
 """币安 U 本位合约 WebSocket 行情缓存（零第三方依赖，零 REST 权重）。
 
 2026-12-26：实测 VPS 上 `fstream.binance.com` 只推 @trade，而
-`fstream.binancefuture.com` 完整推送 !markPrice@arr@1s 与 @kline_*。
-本模块用标准库 socket + ssl 实现最小 RFC6455 客户端，后台常驻单连接：
-  - 全市场标记价 + 资金费率：订阅 !markPrice@arr@1s（1 秒一推，覆盖所有币种）
-  - 4h K 线：按需动态 SUBSCRIBE <sym>@kline_<interval>
+`fstream.binancefuture.com` 完整推送 @markPrice 与 @kline_*。
+2026-12-28：流量优化——全市场 !markPrice@arr@1s 实测 122KB/s ≈ 10.8GB/天/进程，
+两个 bot 合计 ~21.6GB/天。改为【按需单币订阅】：
+  - 标记价 + 资金费率：<sym>@markPrice@1s（0.2KB/s，约 0.02GB/天/币，降 500 倍）
+  - 4h K 线：<sym>@kline_<interval>（首次 REST 种子，之后零权重）
+  - 只订阅当前关心的币种，长期未访问的流自动 UNSUBSCRIBE，防订阅膨胀。
+本模块用标准库 socket + ssl 实现最小 RFC6455 客户端，后台常驻单连接。
 
 设计原则（实盘安全）：
   1. 只提供「带新鲜度校验」的读接口；缓存过期/断线一律返回 None，
@@ -45,8 +48,11 @@ class WsMarket:
         self._mark: Dict[str, Tuple[float, Optional[float], float]] = {}
         # {(symbol, interval): {open_time_ms: (close, is_closed)}}
         self._klines: Dict[Tuple[str, str], Dict[int, Tuple[float, bool]]] = {}
-        # 已请求的动态订阅流名（重连后恢复）
+        # 已请求的动态订阅流名（重连后恢复）+ 最后访问时间（用于淘汰闲置流）
         self._subs: set = set()
+        self._sub_at: Dict[str, float] = {}
+        self.MAX_STREAMS = 12
+        self.IDLE_UNSUB_SEC = 1800
         self._last_frame = 0.0
         self._last_warn = 0.0
         self._thread = threading.Thread(target=self._run, name="ws-market", daemon=True)
@@ -54,7 +60,7 @@ class WsMarket:
     # ---------------- 对外读接口（非阻塞） ----------------
     def start(self):
         self._thread.start()
-        log.info("WebSocket 行情已启动：wss://%s（!markPrice@arr@1s）", self.host)
+        log.info("WebSocket 行情已启动：wss://%s（按需单币 @markPrice@1s / @kline_*）", self.host)
 
     def stop(self):
         self._stop.set()
@@ -69,12 +75,15 @@ class WsMarket:
         return bool(self._last_frame and time.time() - self._last_frame <= max_age)
 
     def mark_price(self, symbol: str, max_age: float = 2.5) -> Optional[float]:
+        # 按需订阅该币标记价；首帧未到时返回 None，调用方回退 REST（权重 1）
+        self._ensure_stream(f"{symbol.lower()}@markPrice@1s")
         hit = self._mark.get(symbol.upper())
         if hit and time.time() - hit[2] <= max_age:
             return hit[0]
         return None
 
     def funding_rate(self, symbol: str, max_age: float = 15.0) -> Optional[float]:
+        self._ensure_stream(f"{symbol.lower()}@markPrice@1s")
         hit = self._mark.get(symbol.upper())
         if hit and hit[1] is not None and time.time() - hit[2] <= max_age:
             return hit[1]
@@ -89,11 +98,8 @@ class WsMarket:
         """
         sym = symbol.upper()
         key = (sym, interval)
-        stream = f"{sym.lower()}@kline_{interval}"
+        self._ensure_stream(f"{sym.lower()}@kline_{interval}")
         with self._lock:
-            self._subs.add(stream)
-            if not self._stop.is_set():
-                self._send_subscribe([stream])
             bars = self._klines.get(key)
             if not bars:
                 return None
@@ -102,6 +108,27 @@ class WsMarket:
                 return None
             closes = [c for _t, (c, closed) in sorted(bars.items()) if closed]
         return closes[-need:] if len(closes) >= need else None
+
+    def _ensure_stream(self, stream: str):
+        """按需订阅并刷新访问时间；闲置过久且流数超上限时 UNSUBSCRIBE。"""
+        now = time.time()
+        with self._lock:
+            self._sub_at[stream] = now
+            if stream not in self._subs:
+                self._subs.add(stream)
+                if not self._stop.is_set():
+                    self._send_subscribe([stream])
+            if len(self._subs) > self.MAX_STREAMS:
+                stale = [s for s, t in self._sub_at.items()
+                         if s in self._subs and now - t > self.IDLE_UNSUB_SEC]
+                stale.sort(key=lambda s: self._sub_at[s])
+                drop = stale[:len(self._subs) - self.MAX_STREAMS]
+                if drop:
+                    for s in drop:
+                        self._subs.discard(s)
+                        self._sub_at.pop(s, None)
+                    if not self._stop.is_set():
+                        self._send_unsubscribe(drop)
 
     def seed_klines(self, symbol: str, interval: str, rows: list):
         """把 REST 拉到的种子 K 线喂进缓存，让后续同币 RSI 零权重。"""
@@ -130,6 +157,11 @@ class WsMarket:
         if not streams or self._sock is None:
             return
         self._send_text(json.dumps({"method": "SUBSCRIBE", "params": streams, "id": int(time.time())}))
+
+    def _send_unsubscribe(self, streams: List[str]):
+        if not streams or self._sock is None:
+            return
+        self._send_text(json.dumps({"method": "UNSUBSCRIBE", "params": streams, "id": int(time.time())}))
 
     def _send_text(self, text: str):
         pl = text.encode("utf-8")
@@ -191,9 +223,10 @@ class WsMarket:
             raise RuntimeError("WS handshake failed: " + head[:120].decode(errors="replace"))
         self._sock = s
         self._buf = bytearray(rest)
-        # 全市场标记价 + 资金费率 + 已动态请求的 K 线流
-        streams = ["!markPrice@arr@1s"] + sorted(self._subs)
-        self._send_subscribe(streams)
+        # 只恢复已按需订阅的流（不再订阅全市场广播，省 ~21GB/天流量）
+        streams = sorted(self._subs)
+        if streams:
+            self._send_subscribe(streams)
         return s
 
     def _handle(self, payload: bytes):
