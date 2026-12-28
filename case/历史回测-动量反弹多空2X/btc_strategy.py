@@ -8,8 +8,9 @@
    2) 用唯一一套规则跑完整回测：
         · 信号  双均线 EMA 10/30，收盘确认、次日开盘成交
         · 过滤  SMA50 只约束多头（收盘价在均线下方时不开多，空头照做）
-        · 载体  双腿均走合约 2×（默认全仓，见 binance.margin_type；付资金费）；long_leg="spot" 则多头走现货（旧方案）
-        · 仓位  波动率目标 3%/日，敞口上限 1.0×
+                + 减半周期 17–30 月禁多（只禁多不反手，空头照做；以 monitor_config.json 为准）
+        · 载体  双腿均走合约 2.5×（默认全仓，见 binance.margin_type；付资金费）；long_leg="spot" 则多头走现货（旧方案）
+        · 仓位  波动率目标 6%/日，敞口上限 2.5×，ATR 窗口 10（均以 monitor_config.json 为准）
    3) 输出回测数据到 ./回测结果/ 目录（CSV，Excel 可直接打开）
       并在控制台打印可读汇总
 
@@ -1051,9 +1052,13 @@ def main():
     refresh = "--refresh" in sys.argv
     hr()
     log(" BTC 日线趋势策略 · 当前方案回测")
-    log(" 载体：%s" % ("双腿均走合约 %d× %s" % (int(LEVERAGE), MARGIN_CN) if LONG_ON_FUT
-                       else "多头走现货 · 空头走合约 %d× %s" % (int(LEVERAGE), MARGIN_CN)))
-    log(" 过滤：SMA%d 只约束多头（收盘价在均线下方时不开多，空头照做）" % REGIME_MA)
+    log(" 载体：%s" % ("双腿均走合约 %g× %s" % (LEVERAGE, MARGIN_CN) if LONG_ON_FUT
+                       else "多头走现货 · 空头走合约 %g× %s" % (LEVERAGE, MARGIN_CN)))
+    log(" 过滤：SMA%d 只约束多头（收盘价在均线下方时不开多，空头照做）%s"
+        % (REGIME_MA,
+           ("；减半后 %d–%d 月禁多（只禁多不反手，空头照做）"
+            % (HALVING_BLACKOUT_START, HALVING_BLACKOUT_END))
+           if (HALVING_BLACKOUT_START and HALVING_BLACKOUT_END) else ""))
     log(" 本金 %.0f USDT | 波动率目标 %.0f%%/日 | 敞口上限 %.1f× | 滑点 %.2f%%"
         % (CAPITAL, VT * 100, EXPOSURE_CAP, SLIP * 100))
     log(" 双均线 EMA %d/%d | ATR 窗口 %d | 预热 %d 根"
@@ -1141,7 +1146,7 @@ def main():
                  (("%.1f%%" % (rl2["min"] * 100)) if rl2.get("min") is not None else "—",
                   11, "right")]))
 
-    _sumline("当前方案（SMA%d 多头 + 空头 %d×）★" % (REGIME_MA, int(LEVERAGE)), r)
+    _sumline("当前方案（SMA%d 多头 + 空头 %g×）★" % (REGIME_MA, LEVERAGE), r)
     _sumline("  ├ 只做多腿（EMA 择时 + 仓位管理）", r_l)
     _sumline("  ├ 只做空腿（SMA%d 不管空头）" % REGIME_MA, r_s)
     _sumline("  └ 全程做多（不择时，只做仓位管理）", r_b)
@@ -1161,7 +1166,7 @@ def main():
     write_csv("01_当前方案总览.csv",
               ["方案", "终值倍数", "年化", "最大回撤", "Calmar", "最长水下(天)",
                "滚365最差", "成交笔数", "爆仓次数"],
-              [["当前方案（SMA%d + 空头 %d×）" % (REGIME_MA, int(LEVERAGE)),
+              [["当前方案（SMA%d + 空头 %g×）" % (REGIME_MA, LEVERAGE),
                 "%.4f" % st["final"], "%.4f" % st["cagr"], "%.4f" % st["mdd"],
                 "%.4f" % st["calmar"], st["max_underwater"],
                 "" if roll.get("min") is None else "%.4f" % roll["min"],
@@ -1599,18 +1604,21 @@ def main():
     log("")
     log(" 一句话总结：")
     log("   1) 信号：双均线 EMA %d/%d，收盘确认、次日开盘成交，无未来函数" % PRIMARY_SET)
-    log("   2) 过滤：SMA%d 只约束多头 —— 价格在均线下方时不开多，空头照做" % REGIME_MA)
-    log("   3) 载体：%s" % ("双腿均走合约 %d× %s（付资金费）" % (int(LEVERAGE), MARGIN_CN)
+    log("   2) 过滤：SMA%d 只约束多头 —— 价格在均线下方时不开多，空头照做%s"
+        % (REGIME_MA,
+           ("；减半后 %d–%d 月禁多（空头照做）" % (HALVING_BLACKOUT_START, HALVING_BLACKOUT_END))
+           if (HALVING_BLACKOUT_START and HALVING_BLACKOUT_END) else ""))
+    log("   3) 载体：%s" % ("双腿均走合约 %g× %s（付资金费）" % (LEVERAGE, MARGIN_CN)
                             if LONG_ON_FUT else
-                            "多头走现货（省资金费）、空头走合约 %d× %s" % (int(LEVERAGE), MARGIN_CN)))
+                            "多头走现货（省资金费）、空头走合约 %g× %s" % (LEVERAGE, MARGIN_CN)))
     log("   4) 结果：%.2f×（年化 %+.1f%%），最大回撤 %.1f%%，Calmar %.3f"
         % (st["final"], st["cagr"] * 100, st["mdd"] * 100, st["calmar"]))
     log("   5) 胜率仅 %.1f%%，靠盈亏比 %.2f 赚钱，必须能扛住连续 %d 笔亏损"
         % (ts["all"]["win_rate"] * 100,
            (ts["all"]["avg_win"] / abs(ts["all"]["avg_loss"])) if ts["all"]["avg_loss"] else 0.0,
            ts["all"]["max_consec_loss"]))
-    log("   6) 爆仓：%.2f 年 %d 次；空头腿 %d× 需价格逆行 +%.0f%% 才爆，历史最深逆行 %.1f%%"
-        % (years, n_liq, int(LEVERAGE), 100.0 / LEVERAGE,
+    log("   6) 爆仓：%.2f 年 %d 次；空头腿 %g× 需价格逆行 +%.0f%% 才爆，历史最深逆行 %.1f%%"
+        % (years, n_liq, LEVERAGE, 100.0 / LEVERAGE,
            st.get("short_adverse", 0.0) * 100))
     log("   7) 资金：%.0f U 起步 → 固定本金口径 %.0f U（%.2f×），滚仓口径 %.0f U（%.2f×）"
         % (CAPITAL, fixed + cur_upnl, (fixed + cur_upnl) / CAPITAL,
