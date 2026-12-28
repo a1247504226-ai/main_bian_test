@@ -1020,3 +1020,25 @@ carry 腿是方向来源，但窗口从第一轮起就没扫过。实盘口径�
 - 完整数据与图表：`期货策略第三轮研究报告.html`
 - 复现脚本：`研究3_趋势优化.py`（27 个趋势腿 + 全品种）、`研究3_稳健性.py`（平原/逐年/bootstrap/实盘口径）
 
+---
+
+## 远程部署与快照回滚恢复
+
+远程机 `/home/botuser/futures_signal/`（botuser 免密 SSH，cron 服务已 enabled）。
+
+**开机自启与定时任务**（由 `bootstrap.sh` 幂等维护，共 5 条 futures cron）：
+
+| cron | 作用 |
+|---|---|
+| `@reboot` | 开机自愈：补 venv / 补 cron / 强制 `mode=tracking` / 拉行情 |
+| `0 7-23 * * 1-5` | 每小时整点独立拉取行情（`refresh`） |
+| `30 8 * * 1-5` | 日盘前 `notify am` |
+| `0 13 * * 1-5` | 午盘前 `notify noon` |
+| `30 20 * * 1-5` | 夜盘前 `notify pm` |
+
+三场 notify 内部也会先拉行情；`notify` 只在有信号变动时发邮件。
+原有 3 条 tradebot cron 原样保留。
+
+**快照回滚后一键恢复**：双击本地交付目录的 `远程重部署.bat`（上传代码/state/43 CSV
+→ 远程执行 `bootstrap.sh` → 自动补 venv、tracking 模式、5 条 cron、拉最新行情）。
+恢复后确认 `signal_state.json` 含 `"mode": "tracking"`，避免出现假下单指令。
