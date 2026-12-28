@@ -227,6 +227,8 @@ class WsMarket:
         streams = sorted(self._subs)
         if streams:
             self._send_subscribe(streams)
+        # 连接建立即算活跃（空订阅时没有行情帧，但连接本身健康）
+        self._last_frame = time.time()
         return s
 
     def _handle(self, payload: bytes):
@@ -280,7 +282,10 @@ class WsMarket:
                         if time.time() - last_ping >= 15:
                             self._send_ping()
                             last_ping = time.time()
-                        if not self.healthy(20.0):
+                        # 2026-12-29：按需订阅后空仓时没有任何流，本来就收不到行情帧，
+                        # 不能判成断线（否则每 30 秒重连刷告警、白耗连接）。
+                        # 只有确实有订阅在等数据时，20 秒无帧才重连。
+                        if self._subs and not self.healthy(20.0):
                             self._warn("超过 20 秒无行情帧，准备重连")
                             break
                         continue

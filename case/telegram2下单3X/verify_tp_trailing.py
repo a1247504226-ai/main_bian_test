@@ -1913,6 +1913,8 @@ async def main():
           and "@markPrice@1s" in _wsSrc28 and "UNSUBSCRIBE" in _wsSrc28)
     _ws.mark_price("BTCUSDT")
     check("WS首次读价触发按需订阅", "btcusdt@markPrice@1s" in _ws._subs)
+    check("WS空订阅不误判断线重连",
+          "if self._subs and not self.healthy(20.0):" in _wsSrc28)
     _ws._handle(_jsonWS.dumps([{"e": "markPriceUpdate", "s": "BTCUSDT",
                              "p": "50000.5", "r": "0.0001"}]).encode())
     _ws._handle(_jsonWS.dumps([{"e": "markPriceUpdate", "s": "ETHUSDT",
