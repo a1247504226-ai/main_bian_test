@@ -971,9 +971,9 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
                 actions.append("上一笔（%s 开的%s）已在 %s 开盘平仓，你没有实际持仓，"
                                "这笔盈亏不计入账户。"
                                % (jc["entry_date"], sig_text(jc["dir"]), jc["exit_date"]))
-            actions.append("当前空仓，本轮无需操作。下一笔信号出现时按本金 %.0f USDT "
-                           "× 届时敞口（现在算约 %.2f×，上限 %.2f×）进场，从那一笔开始计入账户，"
-                           "之后每笔按当时账户权益滚仓。"
+            actions.append("当前空仓，本轮无需操作。邮件推演从下一笔信号起按本金 %.0f USDT "
+                           "× 届时敞口（现在算约 %.2f×，上限 %.2f×）开始滚仓；"
+                           "真实下单按币安账户实际权益 × 敞口计算，与推演本金无关。"
                            % (pos["base"], pos.get("ref_expo") or 0.0, cap))
             if pos.get("short_stop"):
                 actions.append("若下一笔是做空，止损价 = 届时成本价 × %.2f（逆行 %.0f%% 市价买回）；"
@@ -982,7 +982,8 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
         else:
             actions.append("本轮不参与：当前这笔（%s 开的%s）你没有实际持仓，不计入账户。"
                            % (pos.get("entry_date") or "—", sig_text(sig)))
-            actions.append("等信号翻转后，按本金 %.0f USDT × 届时敞口（现在算约 %.2f×）进场。"
+            actions.append("等信号翻转后，邮件推演按本金 %.0f USDT × 届时敞口（现在算约 %.2f×）起算；"
+                           "真实下单按币安账户实际权益 × 敞口计算，与推演本金无关。"
                            % (pos["base"], pos.get("expo_now") or pos["expo"] or 0.0))
         if not binance.has_keys():
             notes.append("未配置币安 API Key → 跳过仓位核对，只给目标方向。")
@@ -1364,9 +1365,9 @@ def build_mail_html(res):
             # 空仓 + 未参与：说清「上一笔今天平掉了」和「下一笔才计入」，
             # 否则用户会以为持仓记录丢了（旧版这里会写「上面的浮盈」，可空仓根本没有浮盈）
             _head = "空仓中 · 本轮无需操作"
-            _body = ("%s你没有实际持仓，这笔盈亏<b>不计入账户</b> —— 账户现值就是本金 "
-                     "<b>%.0f USDT</b>。等下一笔信号出现时按本金 %.0f USDT 进场，从那一笔开始计入，"
-                     "之后每笔按当时账户权益滚仓。"
+            _body = ("%s你没有实际持仓，这笔盈亏<b>不计入账户</b> —— 邮件推演账户现值就是本金 "
+                     "<b>%.0f USDT</b>。下一笔信号出现时推演按本金 %.0f USDT 起算滚仓；"
+                     "<b>真实下单按币安账户实际权益 × 敞口</b>，与该推演本金无关。"
                      % (("上一笔（%s 开的%s）已在 %s 开盘平仓，"
                          % (_jc["entry_date"], sig_text(_jc["dir"]), _jc["exit_date"]))
                         if _jc else "当前空仓，",
@@ -1374,8 +1375,8 @@ def build_mail_html(res):
         else:
             _head = "尚未开始参与 · 本轮无需操作"
             _body = ("当前这笔（%s 开的%s）你还没有实际持仓，<b>不计入账户</b> —— "
-                     "账户现值就是本金 <b>%.0f USDT</b>。等信号翻转后按本金 %.0f USDT × 敞口进场，"
-                     "从那一笔开始计入，之后每笔按当时账户权益滚仓。"
+                     "邮件推演账户现值就是本金 <b>%.0f USDT</b>。信号翻转后推演按本金 %.0f USDT × 敞口起算；"
+                     "<b>真实下单按币安账户实际权益 × 敞口</b>，与该推演本金无关。"
                      % (pos.get("entry_date") or "—", sig_text(pos["dir"]),
                         pos["base"], pos["base"]))
         banner = ('<div class="banner" style="background:#eef3f8;border-left:5px solid #2471a3;'
@@ -1489,7 +1490,8 @@ def build_mail_html(res):
 
     extra = ""
     if pos.get("pending"):
-        _sub = ("当前空仓，没有持仓可算；账户现值 = 本金 %.0f USDT，下一笔信号起计入，之后滚仓"
+        _sub = ("当前空仓，没有持仓可算；邮件推演账户现值 = 本金 %.0f USDT，下一笔信号起计入滚仓"
+                "（真实下单仍按币安实际权益 × 敞口）"
                 % pos["base"] if pos["dir"] == 0 else
                 "这笔你没有实际持仓，上面的浮盈只是信号推演，不计入账户；从下一笔开始计入")
         extra += ('<tr><td style="padding:4px 0;color:%s">参与状态</td>'
@@ -1695,6 +1697,9 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
   参与之前的历史回测盈亏<b>不计入</b>这个数字 —— 那是回测数据，不是你的实盘。<br>
   · %(_pos_rule)s。<br>
   %(pending_note)s
+  · <b>真实下单口径（重要）</b>：定时任务自动下单、平仓、补挂止损时，下单数量一律按<b>币安账户实际权益 × 当时敞口</b>计算
+  （实际权益 = 现货 USDT + 现货 BTC 市值 + 合约钱包余额 + 合约未实现盈亏），
+  <b>与上面推演的 %(base).0f USDT 本金无关</b>；上面「按本金进场」说的都是邮件推演账户，不是真实下单金额。<br>
   · <b>「回测全程参考」</b>（仅供了解这套策略长期跑下来什么水平）：
   若从 %(first_month)s 就用 %(base).0f U 一路跟着做 ——
   <b>固定本金</b>（每笔都按 %(base).0f U 开仓）终值 %(fix).0f USDT（%(fix_mult).1f 倍）；
@@ -1730,13 +1735,14 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
         # 这封邮件是哪个版本生成的（多台机器跑同一策略时分不清就会扯皮）
         "ver": _code_version(),
         "pending_note": (
-            ("<b>⚠ 当前这笔你还没有参与</b>（%s 开的%s），所以它的浮盈<b>不计入</b>账户现值，"
-             "账户就是本金 <b>%.0f USDT</b>；等信号翻转后按本金进场，从那一笔开始计入，"
-             "之后每笔按当时账户权益滚仓。<br>"
+            ("<b>⚠ 当前这笔你还没有参与</b>（%s 开的%s），所以它的浮盈<b>不计入</b>邮件推演账户现值，"
+             "推演账户就是本金 <b>%.0f USDT</b>；信号翻转后推演按本金起算滚仓，"
+             "<b>真实下单仍按币安账户实际权益 × 敞口</b>。<br>"
              % (pos.get("entry_date") or "—", sig_text(pos["dir"]), pos["base"]))
             if (pending and pos["dir"]) else
-            ("<b>⚠ 你还没有参与</b>：当前空仓，账户就是本金 <b>%.0f USDT</b>；"
-             "下一笔信号出现时按本金进场，从那一笔开始计入，之后每笔按当时账户权益滚仓。<br>"
+            ("<b>⚠ 你还没有参与</b>：当前空仓，推演账户就是本金 <b>%.0f USDT</b>；"
+             "下一笔信号出现时推演按本金起算滚仓，"
+             "<b>真实下单仍按币安账户实际权益 × 敞口</b>。<br>"
              % pos["base"])
             if pending else ""),
         "base": pos["base"],
