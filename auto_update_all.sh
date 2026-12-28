@@ -232,6 +232,12 @@ else
                 btc_log "已更新 $_btc_n 个文件（monitor_config.json / data / state / csv / log 均未动）"
             fi
             btc_log "保护校验：config mtime=$(stat -c %y "$BTC_APP/monitor_config.json" 2>/dev/null) K线=$(wc -l < "$BTC_APP/data/BTCUSDT_1d.csv" 2>/dev/null)行"
+            # 快照打回时补回守卫脚本自身（单源：仓库根目录）
+            if [ ! -f /home/botuser/btc_strategy_config_guard.py ] && [ -f "$TMP/repo/btc_strategy_config_guard.py" ]; then
+                cp "$TMP/repo/btc_strategy_config_guard.py" /home/botuser/btc_strategy_config_guard.py
+                chmod 755 /home/botuser/btc_strategy_config_guard.py
+                btc_log "已从 master 补回 btc_strategy_config_guard.py"
+            fi
             # 防快照回滚自愈：只同步白名单参数，绝不触碰主网密钥/邮箱/数据
             python3 /home/botuser/btc_strategy_config_guard.py "$BTC_APP/monitor_config.json" "$BTC_SRC/monitor_config.json" >>"$BTC_LOG" 2>&1 \
                 && btc_log "配置自愈校验完成" || btc_log "⚠ 配置自愈校验异常，请人工检查"
