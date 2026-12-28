@@ -87,7 +87,9 @@ def load_data(path: str):
     return ts, o, h, l, c, v
 
 
-def run_backtest(cfg: Config, ts, o, h, l, c, v, compound: bool = False, resample: int = 1):
+def run_backtest(cfg: Config, ts, o, h, l, c, v, compound: bool = False, resample: int = 1, parts: int = 3):
+    if parts < 1:
+        parts = 1
     if resample > 1:
         ts, h, l, c, v = resample_k(ts, o, h, l, c, v, resample)
         o = c  # 聚合后开盘价不再使用
@@ -158,6 +160,7 @@ def run_backtest(cfg: Config, ts, o, h, l, c, v, compound: bool = False, resampl
     mom_ok &= ~winter
 
     # 大级别过滤（4h / 日线）：大级别 EMA20 在 EMA60 上方且向上才允许开仓
+    htf_ok = np.ones(n, dtype=bool)
     if cfg.htf > 0:
         htf_bars = max(1, cfg.htf // resample)
         _, _, _, c_h, _ = resample_k(ts, o, h, l, c, v, htf_bars)
@@ -170,15 +173,82 @@ def run_backtest(cfg: Config, ts, o, h, l, c, v, compound: bool = False, resampl
         mom_ok &= htf_ok
         print(f"[long] 大级别过滤 HTF={cfg.htf}min，允许开仓占比 {htf_ok.mean():.1%}")
 
+    # ---- 牛熊周期过滤（事前可观测，挡掉熊市反弹）----
+    _, _, _, c_d, _ = resample_k(ts, o, h, l, c, v, 1440)
+    ma200_d = pd.Series(c_d).rolling(200).mean().to_numpy()
+    hi365_d = pd.Series(c_d).rolling(365).max().to_numpy()
+    idx_d = np.clip(np.minimum(np.arange(n) // 1440 - 1, len(c_d) - 1), 0, len(c_d) - 1)
+    ma200_at = np.where(np.arange(n) // 1440 - 1 >= 0, ma200_d[idx_d], np.nan)
+    hi365_at = np.where(np.arange(n) // 1440 - 1 >= 0, hi365_d[idx_d], np.nan)
+    if cfg.cycle_filter != "off" or cfg.cycle_dd_max > 0:
+        macro_ok = np.ones(n, dtype=bool)
+        if cfg.cycle_filter in ("ma200", "both"):
+            macro_ok &= np.where(np.isnan(ma200_at), True, c > ma200_at)
+        if cfg.cycle_filter in ("weekly", "both"):
+            _, _, _, c_w, _ = resample_k(ts, o, h, l, c, v, 10080)
+            we20, we60 = ema_np(c_w, 20), ema_np(c_w, 60)
+            idx_w = np.clip(np.minimum(np.arange(n) // 10080 - 1, len(c_w) - 1), 0, len(c_w) - 1)
+            w20_at = np.where(np.arange(n) // 10080 - 1 >= 0, we20[idx_w], np.nan)
+            w60_at = np.where(np.arange(n) // 10080 - 1 >= 0, we60[idx_w], np.nan)
+            macro_ok &= np.where(np.isnan(w20_at) | np.isnan(w60_at), True, w20_at > w60_at)
+        if cfg.cycle_dd_max > 0:
+            dd_at = c / hi365_at - 1
+            macro_ok &= np.where(np.isnan(dd_at), True, dd_at >= -cfg.cycle_dd_max)
+        box_ok &= macro_ok
+        mom_ok &= macro_ok
+        print(f"[long] 牛熊周期过滤 {cfg.cycle_filter} dd<={cfg.cycle_dd_max}：允许开仓占比 {macro_ok.mean():.1%}")
+
+    # ---- BTC 四年减半周期屏蔽（外生日历，事前可观测）----
+    if cfg.halving_skip:
+        halvings = sorted([
+            int(datetime(2012, 11, 28, tzinfo=timezone.utc).timestamp() * 1000),
+            int(datetime(2016, 7, 9, tzinfo=timezone.utc).timestamp() * 1000),
+            int(datetime(2020, 5, 11, tzinfo=timezone.utc).timestamp() * 1000),
+            int(datetime(2024, 4, 20, tzinfo=timezone.utc).timestamp() * 1000),
+            int(datetime(2028, 4, 20, tzinfo=timezone.utc).timestamp() * 1000),
+        ])
+        h_idx = np.searchsorted(halvings, ts, side="right") - 1
+        h_ms = np.array([halvings[max(0, k)] for k in h_idx])
+        age_m = (ts - h_ms) / (30.4375 * 86_400_000)
+        skip = (age_m >= cfg.halving_skip_start) & (age_m < cfg.halving_skip_end)
+        box_ok &= ~skip
+        mom_ok &= ~skip
+        print(f"[long] 减半周期屏蔽 {cfg.halving_skip_start}~{cfg.halving_skip_end} 月：屏蔽占比 {skip.mean():.1%}")
+
     patterns = [p.strip() for p in cfg.patterns.split(",") if p.strip()]
-    order = [p for p in patterns if p in ("box_breakout", "momentum_launch")]
+    order = [p for p in patterns if p in ("box_breakout", "momentum_launch", "pullback")]
+
+    # ---- 形态三：大级别回踩（1m 看着像追高，切到日线才发现是回踩）----
+    pullback_ok = np.zeros(n, dtype=bool)
+    if "pullback" in order:
+        ts_d, h_d, l_d, c_d, v_d = resample_k(ts, o, h, l, c, v, 1440)
+        e20_d = ema_np(c_d, cfg.pullback_ema)
+        low3_d = pd.Series(l_d).rolling(3).min().shift(1).to_numpy()
+        idx_d = np.minimum(np.arange(n) // 1440 - 1, len(c_d) - 1)
+        clip_d = np.clip(idx_d, 0, len(c_d) - 1)
+        e20_at = np.where(idx_d >= 0, e20_d[clip_d], np.nan)
+        low3_at = np.where(idx_d >= 0, low3_d[clip_d], np.nan)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            dist_ema = np.abs(c - e20_at) / e20_at
+        micro_high = df["high"].rolling(cfg.swing_lookback).max().shift(1).to_numpy()
+        with np.errstate(invalid="ignore"):
+            pullback_ok = (
+                (dist_ema <= cfg.pullback_max)
+                & (c >= low3_at * (1 + cfg.pullback_max))
+                & (c > micro_high)
+                & (v >= box_vol * cfg.vol_mult)
+            )
+        pullback_ok[:1440 + 60] = False
+        pullback_ok &= ~winter
+        pullback_ok &= htf_ok
+        print(f"[long] 回踩形态信号 {int(pullback_ok.sum())} 个")
 
     print(f"[long] 预计算完成：box 信号 {int(box_ok.sum())} 个，momentum 信号 {int(mom_ok.sum())} 个，"
           f"winter 占比 {winter.mean():.1%}")
 
     # ---- 主循环 ----
     capital = cfg.total_capital
-    margin = cfg.position_size if cfg.position_size > 0 else capital / 3.0
+    margin = cfg.position_size if cfg.position_size > 0 else capital / parts
     risk_cap = capital * cfg.max_risk_per_trade
     cooldown_ms = cfg.cooldown_sec * 1000
     trades: List[dict] = []
@@ -215,6 +285,19 @@ def run_backtest(cfg: Config, ts, o, h, l, c, v, compound: bool = False, resampl
                                "pattern": pos["pattern"], "reason": pos["reason"]})
                 pos = None
                 last_close_ts = ts_i
+            elif cfg.probe_hours > 0 and not pos.get("armed"):
+                # 双层出场：探路窗口内没走出 arm_r 倍风险就主动砍掉（对应「亏了马上砍」）
+                if hi >= pos["entry"] + cfg.arm_r * r:
+                    pos["armed"] = True
+                elif (ts_i - pos["opened_at"]) >= cfg.probe_hours * 60_000:
+                    pnl = (ci - pos["entry"]) * pos["qty"]
+                    fee = (ci + pos["entry"]) * pos["qty"] * cfg.fee_rate
+                    realized += pnl - fee
+                    trades.append({"entry_ts": pos["opened_at"], "exit_ts": ts_i, "entry": pos["entry"],
+                                   "exit": ci, "qty": pos["qty"], "pnl": pnl - fee,
+                                   "why": "probe_fail", "pattern": pos["pattern"], "reason": pos["reason"]})
+                    pos = None
+                    last_close_ts = ts_i
             elif cfg.tp_frac > 0 and not pos.get("tp_done") and hi >= pos["entry"] + cfg.take_profit_r * r:
                 # 分批止盈：达到目标先平掉 tp_frac 比例锁定利润，剩余仓位继续跑，止损移到成本
                 part = pos["qty"] * cfg.tp_frac
@@ -293,6 +376,8 @@ def run_backtest(cfg: Config, ts, o, h, l, c, v, compound: bool = False, resampl
                 pat = "box_breakout"
             elif "momentum_launch" in order and mom_ok[i]:
                 pat = "momentum_launch"
+            elif "pullback" in order and pullback_ok[i]:
+                pat = "pullback"
             if pat is not None:
                 entry = ci
                 stop = swing_low[i] * (1 - cfg.stop_buffer)
@@ -302,7 +387,10 @@ def run_backtest(cfg: Config, ts, o, h, l, c, v, compound: bool = False, resampl
                         eq_now = capital + realized
                         if eq_now <= 0:
                             continue
-                        cur_margin = eq_now / 3.0
+                        cur_parts = parts
+                        if cfg.dyn_parts:
+                            cur_parts = 1 if reg_at[i] >= 3 else (2 if reg_at[i] == 2 else 3)
+                        cur_margin = eq_now / cur_parts
                         cur_risk_cap = eq_now * cfg.max_risk_per_trade
                     else:
                         cur_margin = margin
@@ -310,19 +398,27 @@ def run_backtest(cfg: Config, ts, o, h, l, c, v, compound: bool = False, resampl
                     # 动态杠杆（bit浪浪 四步走）：小资金高杠杆，权益变大主动降杠杆
                     if cfg.dyn_lev:
                         eq_now = capital + realized
-                        if eq_now < 10000:
-                            lev = 10.0
-                        elif eq_now < 100000:
-                            lev = 5.0
+                        if eq_now < cfg.dyn_lev_t1:
+                            lev = cfg.dyn_lev_l1
+                        elif eq_now < cfg.dyn_lev_t2:
+                            lev = cfg.dyn_lev_l2
                         else:
-                            lev = 3.0
+                            lev = cfg.dyn_lev_l3
                     else:
                         lev = cfg.leverage
+                    if cfg.lev_by_regime:
+                        # 按市场阶段限制杠杆：夏（3）> 春（2）> 秋（1）> 冬（0）
+                        reg_cap = {3: cfg.lev_summer, 2: cfg.lev_spring,
+                                   1: cfg.lev_autumn, 0: cfg.lev_winter}.get(int(reg_at[i]), cfg.lev_autumn)
+                        lev = min(lev, reg_cap)
+                    if cfg.bear_size_ratio < 1.0 and not np.isnan(ma200_at[i]) and entry < ma200_at[i]:
+                        cur_margin *= cfg.bear_size_ratio   # 熊市（年线下方）减仓，仍保留参与权
                     qty = cur_margin * lev / entry
                     risk = (entry - stop) * qty
                     if 0 < stop_pct <= cfg.max_stop_pct and risk <= cur_risk_cap:
                         pos = {"entry": entry, "stop": stop, "init_stop": stop, "qty": qty, "opened_at": ts_i,
                                "pattern": pat, "trailing": False, "trail_peak": 0.0,
+                               "armed": cfg.probe_hours <= 0,
                                "reason": f"{pat} stop_pct={stop_pct:.2%}"}
 
     # 收尾：如果最后还持仓，按最后收盘价平掉
@@ -391,9 +487,13 @@ def main():
     p.add_argument("--patterns", default="box_breakout,momentum_launch")
     p.add_argument("--trail", type=int, default=1, choices=[0, 1])
     p.add_argument("--tp-r", type=float, default=0.0)
-    p.add_argument("--compound", action="store_true", help="复利模式：每笔按当前权益/3 计算保证金")
+    p.add_argument("--compound", action="store_true", help="复利模式：每笔按当前权益/parts 计算保证金")
+    p.add_argument("--parts", type=int, default=3, help="资金分几份（默认 3：一份做保证金；2=半仓；1=全仓）")
+    p.add_argument("--risk-pct", type=float, default=0.0, help="单笔风险上限（占总资金比例，0=用默认 0.02）")
     p.add_argument("--resample", type=int, default=1, help="把 1m 聚合成 N 分钟作为信号周期（1=原始 1m）")
     p.add_argument("--out", default="data/bt_long_trades.csv")
+    p.add_argument("--start", default="", help="起始日期 YYYY-MM-DD（按数据裁剪）")
+    p.add_argument("--end", default="", help="结束日期 YYYY-MM-DD（按数据裁剪）")
     args = p.parse_args()
 
     cfg = Config()
@@ -403,10 +503,19 @@ def main():
     cfg.trail_enabled = bool(args.trail)
     if args.tp_r:
         cfg.take_profit_r = args.tp_r
+    if args.risk_pct > 0:
+        cfg.max_risk_per_trade = args.risk_pct
 
     ts, o, h, l, c, v = load_data(args.data)
+    if args.start or args.end:
+        from datetime import datetime as _dt, timezone as _tz
+        s_ms = int(_dt.strptime(args.start, "%Y-%m-%d").replace(tzinfo=_tz.utc).timestamp() * 1000) if args.start else -1
+        e_ms = int(_dt.strptime(args.end, "%Y-%m-%d").replace(tzinfo=_tz.utc).timestamp() * 1000) if args.end else 1 << 62
+        m = (ts >= s_ms) & (ts < e_ms)
+        ts, o, h, l, c, v = ts[m], o[m], h[m], l[m], c[m], v[m]
+        print(f"[long] 时间窗口裁剪：{args.start or '起始'} ~ {args.end or '至今'}，剩 {len(ts)} 根")
     t0 = time.time()
-    trades, equity = run_backtest(cfg, ts, o, h, l, c, v, compound=args.compound, resample=args.resample)
+    trades, equity = run_backtest(cfg, ts, o, h, l, c, v, compound=args.compound, resample=args.resample, parts=args.parts)
     st = summarize(cfg, trades, equity, int(ts[0]), int(ts[-1]))
     el = time.time() - t0
 
@@ -416,7 +525,7 @@ def main():
     else:
         print(f"区间: {datetime.fromtimestamp(ts[0]/1000, tz=timezone.utc):%Y-%m-%d} ~ "
               f"{datetime.fromtimestamp(ts[-1]/1000, tz=timezone.utc):%Y-%m-%d} ({st['years']:.2f} 年)")
-        print(f"模式: {'复利（每笔按当前权益/3）' if args.compound else '固定仓位（每份 = 初始资金/3）'}")
+        print(f"模式: {'复利（每笔按当前权益/%d）' % args.parts if args.compound else '固定仓位（每份 = 初始资金/%d）' % args.parts}")
         print(f"交易笔数: {st['trades']}  形态分布: {st['by_pattern']}")
         print(f"胜率: {st['win_rate']:.2%}")
         print(f"净盈亏: {st['pnl']:+.2f} U  期末权益: {st['final']:.2f} U (初始 {args.capital:.0f} U, "

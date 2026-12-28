@@ -67,6 +67,11 @@ def swing_low(lows: List[float], lookback: int) -> float:
     return min(lows[-lookback - 1:-1])
 
 
+def swing_high(highs: List[float], lookback: int) -> float:
+    """最近 lookback 根（不含最后一根）的最高点，作为空头止损参考。"""
+    return max(highs[-lookback - 1:-1])
+
+
 def _build_signal(cfg: Config, symbol: str, lows: List[float], entry: float,
                   pattern: str, reason: str, ts: int) -> Optional[Signal]:
     """公共尾部：算 5 分钟拐点止损、校验止损幅度、算 R 倍数目标。"""
@@ -149,6 +154,80 @@ def detect_momentum_launch(cfg: Config, symbol: str, highs: List[float], lows: L
     return _build_signal(cfg, symbol, lows, entry, "momentum_launch", reason, ts)
 
 
+def htf_bullish(cfg: Config, htf_closes: Optional[List[float]]) -> bool:
+    """大级别过滤：HTF（如日线）EMA20 > EMA60 且 EMA20 向上。cfg.htf=0 时直接放行。"""
+    if cfg.htf <= 0:
+        return True
+    if not htf_closes or len(htf_closes) < 61:
+        return False
+    e20 = _ema(htf_closes, 20)
+    e60 = _ema(htf_closes, 60)
+    return bool(e20[-1] > e60[-1] and e20[-1] > e20[-2])
+
+
+def htf_bearish(cfg: Config, htf_closes: Optional[List[float]]) -> bool:
+    """大级别空头：HTF（日线）EMA20 < EMA60 且 EMA20 向下。cfg.htf=0 时直接放行。"""
+    if cfg.htf <= 0:
+        return True
+    if not htf_closes or len(htf_closes) < 61:
+        return False
+    e20 = _ema(htf_closes, 20)
+    e60 = _ema(htf_closes, 60)
+    return bool(e20[-1] < e60[-1] and e20[-1] < e20[-2])
+
+
+def detect_short_signal(
+    cfg: Config,
+    symbol: str,
+    ohlcv: List[List[float]],
+    trend_ohlcv: Optional[List[List[float]]] = None,
+    ts: int = 0,
+    drop_last: bool = False,
+    htf_closes: Optional[List[float]] = None,
+) -> Optional[Signal]:
+    """反弹做空（仅用于减半后 18~30 月熊市窗口）：前 6 根内曾站上 EMA20，当前收盘跌破 EMA20，
+    均线空头排列、放量、日线空头趋势、非冬季。"""
+    if drop_last:
+        ohlcv = ohlcv[:-1]
+    if len(ohlcv) < 70:
+        return None
+    highs = [c[2] for c in ohlcv]
+    lows = [c[3] for c in ohlcv]
+    closes = [c[4] for c in ohlcv]
+    vols = [c[5] for c in ohlcv]
+    e20 = _ema(closes, 20)
+    e60 = _ema(closes, 60)
+
+    if trend_ohlcv and len(trend_ohlcv) >= 60:
+        regime = market_regime([c[4] for c in trend_ohlcv])
+    else:
+        regime = market_regime(closes)
+    level = {"winter": 0, "autumn": 1, "spring": 2, "summer": 3}.get(regime, 2)
+    if level < cfg.min_regime + 1:
+        return None
+    if not htf_bearish(cfg, htf_closes):
+        return None
+    if not (closes[-1] < e20[-1] and e20[-1] < e60[-1]):
+        return None
+    recent_above = any(closes[-k] > e20[-k] for k in range(2, 8))  # 前 6 根内曾站上 EMA20
+    if not recent_above:
+        return None
+    vol_avg = sum(vols[-21:-1]) / 20.0
+    if vol_avg <= 0 or vols[-1] < vol_avg * cfg.vol_mult:
+        return None
+    stop = swing_high(highs, cfg.swing_lookback) * (1 + cfg.stop_buffer)
+    entry = closes[-1]
+    if stop <= entry:
+        return None
+    stop_pct = (stop - entry) / entry
+    if stop_pct <= 0 or stop_pct > cfg.max_stop_pct:
+        return None
+    target = entry - cfg.take_profit_r * (stop - entry)
+    return Signal(symbol=symbol, side="short", entry=entry, stop=stop, target=target,
+                  reason=f"short_bounce stop_pct={stop_pct:.2%} regime={regime}",
+                  pattern="short_bounce", ts=ts)
+
+
 def detect_signal(
     cfg: Config,
     symbol: str,
@@ -156,6 +235,7 @@ def detect_signal(
     trend_ohlcv: Optional[List[List[float]]] = None,
     ts: int = 0,
     drop_last: bool = False,
+    htf_closes: Optional[List[float]] = None,
 ) -> Optional[Signal]:
     """检测信号。
 
@@ -163,6 +243,7 @@ def detect_signal(
     trend_ohlcv: 大级别 K 线，用来判断市场阶段
     drop_last: True 表示最后一根 K 线尚未收盘（实盘轮询时用），先剔除再判断，
                避免同一根未收盘 K 线反复触发信号；回测逐根回放时传 False。
+    htf_closes: 更大级别（日线）的收盘价序列，用于 HTF 过滤（cfg.htf > 0 时必传）
     """
     if drop_last:
         ohlcv = ohlcv[:-1]
@@ -182,6 +263,10 @@ def detect_signal(
         regime = market_regime(closes)
     level = {"winter": 0, "autumn": 1, "spring": 2, "summer": 3}.get(regime, 2)
     if level < cfg.min_regime + 1:
+        return None
+
+    # 1.5) 大级别过滤（HTF，日线 EMA20>EMA60 且向上）
+    if not htf_bullish(cfg, htf_closes):
         return None
 
     # 2) 按配置选择形态（按顺序尝试，命中即返回）

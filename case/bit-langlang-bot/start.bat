@@ -5,6 +5,7 @@ title Bit Langlang Bot
 
 echo ==================================================
 echo    Bit Langlang Auto Trader
+echo    3 parts + HTF 1d + dyn leverage + from_peak + compound
 echo ==================================================
 echo.
 
