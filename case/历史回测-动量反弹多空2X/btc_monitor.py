@@ -2596,6 +2596,36 @@ def main():
             log("      " + nt)
     log("")
 
+    # 减半禁多窗口：在「建议考虑做空」的提醒里补上参考保证金 / 止损价 / 爆仓价，
+    # 方便判断开空要占多少保证金、留多少缓冲。真实金额只用真实账户权益，绝不拿推演本金算。
+    _hm_now = (E.halving_months_since(bars[-1]["t"])
+               if (E.HALVING_BLACKOUT_START and E.HALVING_BLACKOUT_END) else -1.0)
+    if E.HALVING_BLACKOUT_START <= _hm_now < E.HALVING_BLACKOUT_END:
+        _lev = float(cfg["binance"].get("leverage", 2.0) or 2.0)
+        _expo = float(pos.get("expo_now") or pos.get("expo") or 0.0)
+        _sf = short_size_factor(_lev, _expo)
+        _ss = float(cfg["strategy"].get("short_stop", 0.05) or 0.05)
+        _spx = ref_price * (1.0 + _ss)
+        _lpx = ref_price * (1.0 + 1.0 / max(_lev, 1.0))
+        _ratio = _expo * _sf / max(_lev, 1.0)
+        _eq = float(_acct_snap.get("equity") or 0.0) if _acct_snap else 0.0
+        if _eq > 0:
+            _notional = _eq * _expo * _sf
+            _margin = _notional / max(_lev, 1.0)
+            _buf = _eq - _margin
+            _money = ("按真实账户权益 <b>%.2f USDT</b> × 敞口 %.2f× × 做空系数 %.2f = 名义 %.2f USDT，"
+                      "%g× 占用<b>保证金 ≈ %.2f USDT</b>（占权益 %.0f%%），剩余缓冲 ≈ %.2f USDT。"
+                      % (_eq, _expo, _sf, _notional, _lev, _margin, _ratio * 100, _buf))
+        else:
+            _money = ("本轮为省 API 权重未读账户：保证金 ≈ <b>真实权益 × 敞口 %.2f × 做空系数 %.2f ÷ %g×"
+                      " ≈ 真实权益的 %.0f%%</b>，剩余缓冲 ≈ 权益的 %.0f%%（具体金额代入「真实账户」卡片权益）。"
+                      % (_expo, _sf, _lev, _ratio * 100, (1.0 - _ratio) * 100))
+        warnings.append(
+            "⚠ 做空参考保证金（按当前价 %.2f 估算，非下单指令）：%s"
+            "若此刻按该价开空，<b>5%% 止损触发价 ≈ %.2f</b>（逆行 %.0f%% 市价买回），"
+            "<b>%g× 强平价 ≈ %.2f</b>（逆行 +%.0f%%）；已持仓请以「真实账户」卡片的实际成本价与止损价为准。"
+            % (ref_price, _money, _spx, _ss * 100, _lev, _lpx, 100.0 / max(_lev, 1.0)))
+
     res = {
         "cfg": cfg, "bars": bars, "bar_date": fdate(bars[-1]["t"]),
         "close": bars[-1]["close"], "position": pos, "changes": changes,
