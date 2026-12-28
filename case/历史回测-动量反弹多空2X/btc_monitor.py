@@ -2313,8 +2313,26 @@ def main():
         log("      趋势过滤：SMA%d 只约束多头（收盘价在均线下方时不开多、空头照做）" % int(rma))
     if E.HALVING_BLACKOUT_START and E.HALVING_BLACKOUT_END:
         _hm = E.halving_months_since(bars[-1]["t"])
-        log("      减半周期：距最近减半 %.1f 个月（%d–%d 月禁多，空头照做）"
-            % (_hm, E.HALVING_BLACKOUT_START, E.HALVING_BLACKOUT_END))
+        _h0, _h1 = E.HALVING_BLACKOUT_START, E.HALVING_BLACKOUT_END
+        log("      减半周期：距最近减半 %.1f 个月（%d–%d 月禁多，空头照做）" % (_hm, _h0, _h1))
+        # 邮件提醒（warnings 会渲染成醒目的橙色提示框；每天这根日线只发一封，不会刷屏）
+        if _h0 <= _hm < _h1:
+            _prev_hm = E.halving_months_since(bars[-2]["t"]) if len(bars) >= 2 else _hm
+            _tag = "【今日进入禁多窗口】" if _prev_hm < _h0 else "禁多窗口进行中"
+            warnings.append(
+                "⚠ 减半周期提醒（%s）：距最近减半 %.1f 个月，处于 %d–%d 月禁多窗口，"
+                "只做空、不开多。若此前持有多头，下次检测会按信号平掉（不是减半日强制平仓）；"
+                "空头与 5%% 止损照常执行。" % (_tag, _hm, _h0, _h1))
+        elif 0 <= _hm < 1:
+            warnings.append(
+                "⚠ 减半当月提醒：距最近减半 %.1f 个月。按现行规则减半月无特殊操作，"
+                "EMA10/30 + SMA50 + 空头 5%% 止损照常执行（实测减半月做空无 edge，不做反手）；"
+                "下一次禁多窗口在减半后第 %d–%d 个月。" % (_hm, _h0, _h1))
+        elif _h0 - 1 <= _hm < _h0:
+            warnings.append(
+                "⚠ 减半周期预告：距最近减半 %.1f 个月，约 %.1f 个月后进入 %d–%d 月禁多窗口，"
+                "届时将只做空、不开多，持有多头会在进入窗口后的首次检测按信号平掉。"
+                % (_hm, _h0 - _hm, _h0, _h1))
     log("")
 
     # ---- 持仓与盈亏 ----
