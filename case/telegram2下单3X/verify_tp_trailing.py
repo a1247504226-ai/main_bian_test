@@ -1414,13 +1414,19 @@ async def main():
           "对账结果：pending" in open(os.path.join(BOT,
                             "trader.py"), encoding="utf-8").read())
 
-    # ---- 2026-12-08：对账间隔默认1小时 + 开仓后强制对账 ----
+    # ---- 2026-12-28：有仓10分钟对账 / 空仓零请求 / 主动保本1.5% ----
     from config import Config as _Cfg9
-    check("对账间隔默认3小时", _Cfg9().pos_check_interval == 10800,
+    check("对账间隔默认10分钟", _Cfg9().pos_check_interval == 600,
           "interval=%s" % _Cfg9().pos_check_interval)
-    check("开仓后强制对账",
-          "_force_reconcile" in open(os.path.join(BOT,
-                         "trader.py"), encoding="utf-8").read())
+    check("主动保本阈值1.5%", _Cfg9().auto_be_pct == 1.5,
+          "auto_be_pct=%s" % _Cfg9().auto_be_pct)
+    _trSrc28 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("仅持仓时对账（空仓零请求）",
+          "and (active or _startup_reconcile or _force_rc)" in _trSrc28)
+    check("开仓后强制对账", "_force_reconcile" in _trSrc28)
+    _yaml28 = open(os.path.join(BOT, "config.yaml"), encoding="utf-8").read()
+    check("config.yaml保本与巡检口径一致",
+          "auto_be_pct: 1.5" in _yaml28 and "pos_check_interval: 600" in _yaml28)
 
     # ---- 2026-12-08：移损轻量路径省权重 + 现价校验 ----
     _srcE10 = open(os.path.join(BOT, "executor.py"), encoding="utf-8").read()

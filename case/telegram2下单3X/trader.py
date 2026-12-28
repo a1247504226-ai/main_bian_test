@@ -1429,7 +1429,7 @@ class Trader:
         只做【收紧保护】，不会平仓；止损仍挂交易所 algo 单。
         返回本轮发出的币安请求次数（premiumIndex 权重 1）。
         """
-        pct = float(getattr(self.cfg, "auto_be_pct", 0.5) or 0)
+        pct = float(getattr(self.cfg, "auto_be_pct", 1.5) or 0)
         if pct <= 0:
             return 0
         pending = self.ex.pending.all()
