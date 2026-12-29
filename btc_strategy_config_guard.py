@@ -30,7 +30,7 @@ SYNC_KEYS = [
     ("strategy", "atr_n"),
     ("strategy", "halving_long_blackout_start"),
     ("strategy", "halving_long_blackout_end"),
-    ("strategy", "margin_loss_stop"),
+    ("strategy", "long_stop"),
 ]
 # 本机实盘固定开启的开关（模板为安全默认 false，不照抄）
 FORCE_TRUE = [("binance", "enabled"), ("binance", "auto_live")]

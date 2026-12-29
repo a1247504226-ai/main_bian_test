@@ -147,8 +147,7 @@ DEFAULT_CFG = {
         # 空头逆行 5% 市价止损（成本价 × 1.05 买回）。填 0 关闭。
         # 必须和交付口径一致：少了它，全新安装会静默跑「无止损」的另一套策略。
         "short_stop": 0.05,
-        # 多头保证金亏损保护：保证金亏 >= 0.6（价格逆行 60%/3×=20%）清仓、等信号翻转
-        "margin_loss_stop": 0.6,
+        "long_stop": 0.20,
         # True = 当前这笔不计入账户（用户没参与），等下一次仓位变化再按本金开始计算
         "participate_from_next_trade": False,
         "always_mail": True, "mail_only_on_change": False,
@@ -829,7 +828,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     # （引擎的净值已含开仓手续费，而浮盈是「现在平掉能拿到多少」，两者差一个平仓成本）
     out["comp_realized"] = comp_equity - base - comp_upnl
 
-    # ---- 空头止损价（只有空头才挂，多头不设止损）----
+    # ---- 空头止损价（多头逆行止损见邮件 stop_txt，实盘走 Algo SELL closePosition 单）----
     # 止损基准是「含滑点的成本价」，和你实际成交价一致；
     # 价格涨到 entry × (1 + short_stop) 就市价买回平仓。
     _ss = float(st.get("short_stop") or 0.0)
@@ -1366,8 +1365,9 @@ def build_mail_html(res):
     _ss = float(cfg["strategy"].get("short_stop") or 0.0)
     _ls = float(cfg["strategy"].get("long_stop") or 0.0)
     if _ss > 0 and _ls > 0:
-        stop_txt = "空头逆行 %.0f%% 市价买回；多头下跌 %.0f%% 市价卖出；其余靠信号反转出场" % (
-            _ss * 100, _ls * 100)
+        stop_txt = ("空头逆行 %.0f%% 市价买回（immediate 重进）；"
+                    "多头下跌 %.0f%% 市价卖出（锁仓等信号翻转再开）；其余靠信号反转出场"
+                    % (_ss * 100, _ls * 100))
     elif _ss > 0:
         stop_txt = ("空头逆行 %.0f%% 即市价买回平仓（止损单），多头不设止损；"
                     "其余靠信号反转出场" % (_ss * 100))

@@ -1198,6 +1198,14 @@ def config_problems(cfg):
     if ss <= 0:
         bad.append("strategy.short_stop=%s：空头没有止损保护（仓位会裸奔）；"
                    "确要关闭请先把策略改为多头专用并确认风险" % s.get("short_stop"))
+    # 多头价格逆行止损：0/空 = 关闭，其余必须 0 < x < 1
+    try:
+        lstop = float(s.get("long_stop", 0) or 0)
+    except (TypeError, ValueError):
+        lstop = -1.0
+    if not (0 <= lstop < 1):
+        bad.append("strategy.long_stop=%s 非法：须为 0（关闭）或 0~1 之间的价格逆行比例"
+                   % s.get("long_stop"))
 
     # 波动率目标：0/负数 → 敞口恒为 0，策略静默永不开仓
     try:
@@ -1216,15 +1224,6 @@ def config_problems(cfg):
     if an < 1:
         bad.append("strategy.atr_n 必须是 >= 1 的整数（当前 %s）" % s.get("atr_n"))
 
-    # 多头保证金亏损保护：0=关闭，其余必须 0 < x < 1（价格逆行阈值 = x / leverage）
-    try:
-        mls = float(s.get("margin_loss_stop", 0.6))
-    except (TypeError, ValueError):
-        mls = -1.0
-    if not (0 <= mls < 1):
-        bad.append("strategy.margin_loss_stop=%s 非法：须为 0（关闭）或 0~1 之间的保证金亏损比例"
-                   % s.get("margin_loss_stop"))
-
     # 保证金占用比例：1.0 会被 clamp 到 0.999，这里直接提示配置错误
     try:
         mr = float(b.get("margin_use_ratio", 0.995))
@@ -1242,46 +1241,22 @@ def target_of(cfg, bars, sig):
     return int(sig[-1]), float(expo), float(dvol)
 
 
-def margin_loss_guard(cfg, tst, snap, target_dir):
-    """多头保证金亏损保护（与回测引擎 backtest_hybrid 同口径，零额外 API）。
+def long_stop_lock_guard(tst, target_dir):
+    """多头止损触发后的锁仓状态机（条件单由交易所实时触发，本函数只管等信号翻转）。
 
-    strategy.margin_loss_stop：保证金亏损 >= 该比例即清仓，并锁仓直到下次信号翻转
-    （sig != 触发时方向）才恢复开仓。0 = 关闭。
-    价格逆行阈值 = margin_loss_stop / 杠杆（60% / 3× = 20%，早于逐仓强平 33.3%）。
-    锁定状态持久化在 trade_state.json，防快照回滚/重启丢失。
-    返回 (eff_dir, changed, locked, locked_sig, note)。
+    状态落 trade_state.json 防快照回滚/重启丢失；返回 (eff_dir, changed, locked, locked_sig, note)。
     """
-    try:
-        ml = float((cfg.get("strategy") or {}).get("margin_loss_stop", 0.6))
-        lev = max(float((cfg.get("binance") or {}).get("leverage") or 1.0), 1.0)
-    except (TypeError, ValueError):
-        return int(target_dir), False, False, 0, ""
     td = int(target_dir)
-    if not (0 < ml < 1):
-        return td, False, False, 0, ""
-    locked = bool(tst.get("margin_locked"))
-    lsig = int(to_float(tst.get("margin_locked_sig"), 0))
+    locked = bool(tst.get("long_stop_locked"))
+    lsig = int(to_float(tst.get("long_stop_locked_sig"), 0))
     note = ""
     if locked:
         if td != lsig:
             locked, lsig = False, 0
-            note = "保证金亏损保护已解锁（信号翻转），恢复正常开仓"
+            note = "多头止损锁仓已解锁（信号翻转），恢复正常开仓"
         else:
             td = 0
-            note = "保证金亏损保护锁定中：保持空仓，等下次信号翻转再开仓"
-    else:
-        amt = to_float(snap.get("fut_amt"), 0.0)
-        ep = to_float(snap.get("fut_entry"), 0.0)
-        mk = to_float(snap.get("fut_mark"), 0.0)
-        if amt > 0 and ep > 0 and mk > 0:
-            adv = 1.0 - mk / ep                    # 价格逆行
-            mloss = adv * lev                      # 保证金亏损比例
-            if mloss >= ml - 1e-9:      # 浮点容差：1-40000/50000 的 3 倍会略小于 0.6
-                locked, lsig, td = True, td, 0
-                note = ("⚠ 触发多头保证金亏损保护：成本 %.2f、现价 %.2f，价格逆行 %.2f%%，"
-                        "保证金亏 %.1f%% ≥ %.0f%%（阈值逆行 %.2f%%），"
-                        "已强制清仓并暂停开仓，等下次信号翻转"
-                        % (ep, mk, adv * 100, mloss * 100, ml * 100, ml / lev * 100))
+            note = "多头止损锁仓中：保持空仓，等下次信号翻转再开仓"
     return td, (td != int(target_dir)), locked, lsig, note
 
 
@@ -1881,19 +1856,20 @@ def execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
 
 def sync_stop_order(cfg, bnc, snap, price):
     """
-    把合约账户里的止损条件单对齐到「当前空头持仓 × short_stop」。
+    把合约账户里的止损条件单对齐到「当前持仓 × 对应止损」（双向）。
 
     幂等，重复跑安全：
-      · 没有空头持仓 → 撤掉所有「触发即全平」的条件单
-      · 有空头持仓   → 必须恰好一张 BUY 单，触发价 = 成本价 ×(1+short_stop)
-        已有的那张价格差 < 0.3% 就不动，否则**先挂新、后撤旧**
+      · 空头持仓 → 恰好一张 BUY closePosition，触发价 = 成本 ×(1+short_stop)（向上取整）
+      · 多头持仓 → 恰好一张 SELL closePosition，触发价 = 成本 ×(1-long_stop)（向下取整）
+      · 空仓 / 该方向止损关闭 → 撤掉所有「触发即全平」的条件单
+      · 已有那张价格差 < 0.3% 就不动，否则**先挂新、后撤旧**
       · 成本价暂时读不到（刚开仓）→ 一张都不动，只报警（绝不撤单裸奔）
       · 止损价已被击穿 → 直接市价平仓（等价于条件单触发）
 
     返回 (acts, notes, errors)。**errors 非空 = 止损保护没到位**，
     调用方必须据此判定本轮失败，不能当成「已对齐」。
 
-    为什么要按「成本价」而不是现价：策略是固定止损（亏 5% 就走），
+    为什么要按「成本价」而不是现价：策略是固定止损（按成本价算固定百分比），
     不是移动止损。浮盈变大时止损价不会跟着抬，这一点邮件里也写明了。
 
     ⚠ closePosition=true → 触发时全平，不用管数量精度。
@@ -1902,9 +1878,8 @@ def sync_stop_order(cfg, bnc, snap, price):
     """
     b = cfg["binance"]
     ss = to_float(cfg["strategy"].get("short_stop"))
+    ls = to_float(cfg["strategy"].get("long_stop"))
     acts, notes, errors = [], [], []
-    if ss <= 0:
-        return acts, notes, errors
 
     orders = bnc.fut_open_orders()
     stops = [o for o in orders
@@ -1943,50 +1918,46 @@ def sync_stop_order(cfg, bnc, snap, price):
                 return False          # 本来就不在了
             raise
 
-    # 不是空头持仓（多头 / 空仓）→ 必须把「触发即全平」的条件单全部撤掉。
-    # ⚠ 不能留着：closePosition=true 在触发时是「全平当前持仓」，与挂单时的方向无关。
-    #   旧空头留下的 BUY 止损单如果留在多头仓位上，触发会把多头平掉。
-    #   代价是「你手动给多头挂的保护单也会被撤」—— 本策略多头不设止损（回测验证过
-    #   加了更差），所以这里以「不留能误平仓的孤儿单」优先。
-    if amt >= 0:
+    # 按持仓方向确定止损参数：空头 BUY 平空、多头 SELL 平多。
+    # closePosition=true 在触发时是「全平当前持仓」，方向配错会误平甚至变成加仓，
+    # 所以空仓或该方向止损关闭时必须撤干净所有 closePosition 单。
+    is_long = amt > 0
+    close_side = "SELL" if is_long else "BUY"
+    stop_pct = ls if is_long else ss
+    side_cn = "卖出平多" if is_long else "买入平空"
+    dir_cn = "多头" if is_long else "空头"
+    if amt == 0 or stop_pct <= 0:
         for o in stops:
             _cancel(o)
-            acts.append("撤销止损单 #%s（当前不是空头持仓；本策略只给空头挂止损）"
-                        % o["orderId"])
+            acts.append("撤销止损单 #%s（当前无持仓或该方向未启用止损）" % o["orderId"])
         return acts, notes, errors
 
-    # 有空头、但交易所还没返回成本价（刚开仓的那一瞬间常见）。
-    # ⚠ 以前这里和「空仓」合并处理，会顺手把已有止损单撤掉 —— 等于把仓位
-    #   从「有保护」改成「裸奔」。现在：算不出价就一张都不动，只报警。
+    # 有持仓、但交易所还没返回成本价（刚开仓瞬间常见）→ 一张都不动，只报警，绝不撤单裸奔
     if entry <= 0:
-        bad_side = [o for o in stops if str(o.get("side", "")).upper() != "BUY"]
+        bad_side = [o for o in stops if str(o.get("side", "")).upper() != close_side]
         if stops:
-            notes.append("⚠ 读到空头 %+.6f 但成本价为 0（交易所尚未刷新）→ 保留现有 %d 张止损单，本轮不调整"
-                         % (amt, len(stops)))
-            # ⚠ 不能就此报成功：现有单可能是旧仓位残留（方向反 / 触发价过时），
-            #   以前只记 notes → errors 为空 → 不重读快照也不告警，旧单被当成有效保护。
-            #   写 errors 会触发 _sync_stop 等 2 秒重读快照再核对，仍读不到就告警。
-            errors.append("空头 %+.6f 但成本价为 0，无法核对现有 %d 张止损单%s → 请稍后重跑或手动确认"
-                          % (amt, len(stops),
-                             "（其中 %d 张方向不是 BUY，可能误加仓）" % len(bad_side)
+            notes.append("⚠ 读到%s %+.6f 但成本价为 0（交易所尚未刷新）→ 保留现有 %d 张止损单，本轮不调整"
+                         % (dir_cn, amt, len(stops)))
+            errors.append("%s %+.6f 但成本价为 0，无法核对现有 %d 张止损单%s → 请稍后重跑或手动确认"
+                          % (dir_cn, amt, len(stops),
+                             "（其中 %d 张方向不是 %s，可能误加仓）" % (len(bad_side), close_side)
                              if bad_side else ""))
         else:
-            errors.append("空头 %+.6f 但成本价为 0，算不出止损价 → 当前【无止损保护】，请到币安手动挂"
-                          % amt)
+            errors.append("%s %+.6f 但成本价为 0，算不出止损价 → 当前【无止损保护】，请到币安手动挂"
+                          % (dir_cn, amt))
         return acts, notes, errors
 
-    want = entry * (1.0 + ss)
+    want = entry * (1.0 - stop_pct) if is_long else entry * (1.0 + stop_pct)
     tick = to_float(rule.get("tick"), 0.1)
-    # 向上取整到 tickSize：宁可早一个 tick 止损，也不要因为差一档挂不上。
-    # 代价是实际止损幅度比设定值高不到 0.01%。
-    want = math.ceil(want / tick) * tick
+    # 空头向上、多头向下取整到 tickSize：宁可早一个 tick 止损，也不要差一档挂不上。
+    want = (math.floor(want / tick) if is_long else math.ceil(want / tick)) * tick
     want_s = ("%.8f" % want).rstrip("0").rstrip(".")
 
     wt = b.get("stop_working_type") or "MARK_PRICE"
     # 触发基准：条件单按 MARK_PRICE 触发时，判断「是否已击穿」也必须用标记价，
     # 否则会被一根插针骗着提前平仓（或反过来该平不平）。
     basis = to_float(snap.get("fut_mark")) if wt == "MARK_PRICE" else to_float(price)
-    breached = basis > 0 and basis >= want
+    breached = basis > 0 and (basis <= want if is_long else basis >= want)
 
     # 挑出「方向正确（BUY 平空）+ 触发价匹配」的那一张留下，其余算旧单。
     # 以前不校验 side：一张 SELL 的 closePosition 单挂在空头上是孤儿单，
@@ -2000,7 +1971,7 @@ def sync_stop_order(cfg, bnc, snap, price):
         # 触发基准也要匹配：配置从 MARK_PRICE 改成 CONTRACT_PRICE（或反之）后，
         # 旧单触发价一样但基准不同 → 以前会当成「止损单已在」永不替换。
         # 交易所没返回 workingType 字段时（空）按匹配处理，避免每天撤了重挂。
-        if keep is None and not breached and str(o.get("side", "")).upper() == "BUY" \
+        if keep is None and not breached and str(o.get("side", "")).upper() == close_side \
                 and (not owt or owt == str(wt).upper()) \
                 and sp > 0 and abs(sp / want - 1.0) < 0.003:
             keep = o
@@ -2017,7 +1988,7 @@ def sync_stop_order(cfg, bnc, snap, price):
 
     # 止损价已经被击穿 → 这张单挂上去必然被 -2021（Order would immediately trigger）拒掉，
     # 而且它本来也救不了仓位。正确动作 = 立刻市价平仓，等价于止损单触发。
-    if basis > 0 and basis >= want:
+    if breached:
         q = abs(amt)
         qs = fmt_qty(q, rule["step"])
         if to_float(qs) <= 0:
@@ -2032,7 +2003,7 @@ def sync_stop_order(cfg, bnc, snap, price):
         #   被 _sync_stop 捕获后误报「止损对齐失败」，且跳过撤残留单 → 孤儿单留在账户。
         filled = 0.0
         try:
-            r = bnc.futures_market_order("BUY", qs, reduce_only=True)
+            r = bnc.futures_market_order(close_side, qs, reduce_only=True)
             oid = r.get("orderId", "-")
             _r_filled = to_float(r.get("executedQty"))
             _r_avg = to_float(r.get("avgPrice"))
@@ -2068,8 +2039,8 @@ def sync_stop_order(cfg, bnc, snap, price):
         _need = abs(amt)
         if 0 < filled < _need - rule["step"]:
             errors.append("止损击穿后市价平仓只部分成交：成交 %.6f / 持仓 %.6f，"
-                          "剩余 %.6f 空头 → 已【保留全部止损单】不撤，请立即手动平仓！"
-                          % (filled, _need, _need - filled))
+                          "剩余 %.6f %s → 已【保留全部止损单】不撤，请立即手动平仓！"
+                          % (filled, _need, _need - filled, dir_cn))
             return acts, notes, errors
         if filled <= 0:
             # 走到这里说明下单没抛异常但成交是 0，重读仓位确认
@@ -2081,8 +2052,8 @@ def sync_stop_order(cfg, bnc, snap, price):
                 errors.append("止损击穿后市价平仓单 #%s 成交 0 且仓位仍在（%s）→ 请立即手动平仓！"
                               % (oid, "%+.6f" % _left if _left is not None else "未知"))
                 return acts, notes, errors
-        acts.append("⚠ 止损价 %.2f 已被击穿（%s %.2f）→ 已市价买入平空 %s（#%s）"
-                    % (want, wt, basis, qs, oid))
+        acts.append("⚠ 止损价 %.2f 已被击穿（%s %.2f）→ 已市价%s %s（#%s）"
+                    % (want, wt, basis, side_cn, qs, oid))
         # 仓位平掉后，所有 closePosition 条件单都要撤干净（含 stale 旧单和
         # 那张方向/价格匹配的 keep 单）——否则残留单会在下次触发时空平或误伤。
         for o in stops:
@@ -2095,14 +2066,16 @@ def sync_stop_order(cfg, bnc, snap, price):
                 #   用户以为干净了，实际留着一张孤儿单（同挂单失败/击穿平仓失败都写 errors）。
                 errors.append("残留止损单 #%s 撤销失败（%s），请立即到币安手动撤销！"
                               % (o["orderId"], e))
-        notes.append("这等价于止损单触发。若信号仍为空，程序按 immediate 口径在本开盘窗口立即重进并按新成本价挂止损。")
+        notes.append(("这等价于多头止损单触发；程序会锁仓等下次信号翻转才重新开多，并按新成本价挂止损。"
+                      if is_long else
+                      "这等价于止损单触发。若信号仍为空，程序按 immediate 口径在本开盘窗口立即重进并按新成本价挂止损。"))
         return acts, notes, errors
 
     # ⚠ 顺序必须是「先挂新、后撤旧」。
     #   反过来（旧代码）一旦新单被拒（-2021 / -4131 / 精度），旧单已经撤掉了，
     #   仓位当场变成无保护状态，而且这一轮还会被判定为成功。
     try:
-        r = bnc.fut_stop_market("BUY", want_s, working_type=wt)
+        r = bnc.fut_stop_market(close_side, want_s, working_type=wt)
     except Exception as e:
         # 挂失败：旧单一张都不撤，保留残余保护，同时明确报错。
         if stale:
@@ -2111,8 +2084,8 @@ def sync_stop_order(cfg, bnc, snap, price):
             errors.append("挂止损单失败（%s），当前【无止损保护】→ 请到币安手动挂 %.2f" % (e, want))
         return acts, notes, errors
 
-    acts.append("挂止损单：买入平空 · 触发价 %s · 市价 · %s（#%s）"
-                % (want_s, wt, r.get("algoId") or r.get("orderId")))
+    acts.append("挂止损单：%s · 触发价 %s · 市价 · %s（#%s）"
+                % (side_cn, want_s, wt, r.get("algoId") or r.get("orderId")))
     for o in stale:
         try:
             gone = _cancel(o)
@@ -2236,6 +2209,10 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             return False
         if any("已被击穿" in x for x in s_acts):
             stop_closed["v"] = True
+            # 多头止损触发 → 锁仓等下次信号翻转（与回测引擎 long_stop 同口径）
+            if to_float(snap.get("fut_amt"), 0) > 0:
+                tst["long_stop_locked"] = True
+                tst["long_stop_locked_sig"] = int(target_dir)
             # 这不是失败，但属于「风控已经动过手」，必须让人知道
             send_trade_alert(cfg, "stop_triggered", "止损价被击穿，已市价平仓",
                              s_acts + ["持仓：合约 %+.6f @ %.2f"
@@ -2302,23 +2279,17 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             save_trade_state(tst)
             return False, rounds + [{"round": rd, "actions": [],
                                      "notes": ["第 %d 轮读账户失败：%s" % (rd, e)]}], snap
-        # 多头保证金亏损保护（仅实盘生效，复用本轮已读 snap、零额外 API 请求）：
-        # 保证金亏 >= margin_loss_stop（价格逆行 = 阈值 / 杠杆）时强制清仓、锁到信号翻转。
+        # 多头止损触发后的锁仓状态机（条件单由交易所实时触发，这里只管等信号翻转）
         if rd == 1 and live:
-            _td, _chg, _lk, _lsig, _note = margin_loss_guard(cfg, tst, snap, target_dir)
-            tst["margin_locked"], tst["margin_locked_sig"] = _lk, _lsig
+            _td, _chg, _lk, _lsig, _note = long_stop_lock_guard(tst, target_dir)
+            tst["long_stop_locked"], tst["long_stop_locked_sig"] = _lk, _lsig
             if _chg:
                 target_dir = _td
                 M.log("      " + _note)
-                log_rows.append([M.fdt(), bar_date, sig_label, "ml_guard", "futures", "-",
-                                 "-", "%.2f" % price, "0.00", "-", "WARN" if _lk else "OK",
+                log_rows.append([M.fdt(), bar_date, sig_label, "long_stop_lock", "futures", "-",
+                                 "-", "%.2f" % price, "0.00", "-", "OK" if not _lk else "WARN",
                                  _note])
                 save_trade_state(tst)
-                if _lk:
-                    send_trade_alert(cfg, "margin_loss_guard", "多头保证金亏损保护已触发（已清仓）",
-                                     [_note,
-                                      "信号翻转前程序不会重新开仓；请核实账户与行情后按需处理。"],
-                                     bar_date, level="warn")
         # 权益为 0 / 负数 = 账户空了或被强平，绝不能按「权益×敞口」去算仓位
         # （会算出 0 或负的目标，看起来像「已对齐」而静默通过）。
         if snap["equity"] <= 0:
@@ -2371,15 +2342,22 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                     _external_close = True
                     _ext_lines.append("回测引擎该腿已在上一根触发止损、今日开盘重进（immediate 口径）")
             if _guard == "manual_close" and _external_close:
-                # 止损/强平触发：清旧档，不 return —— 继续走下面的正常对账立即建仓+挂止损+登记。
+                # 止损/强平触发：清旧档，不 return —— 继续走下面的正常对账。
                 _clear_owned()
                 tst.pop("manual_flat_dir", None)
-                msg = ("脚本的止损单触发/强平已平仓（非手动平仓）→ 按策略 immediate 口径在本开盘窗口立即重进")
+                if _od > 0:
+                    # 多头止损触发 → 锁仓等下次信号翻转才重新开多（与回测 long_stop 同口径）
+                    tst["long_stop_locked"] = True
+                    tst["long_stop_locked_sig"] = int(target_dir)
+                    target_dir = 0
+                    msg = "脚本的多头止损单触发/强平已平仓 → 锁仓等下次信号翻转再开多"
+                else:
+                    msg = ("脚本的止损单触发/强平已平仓（非手动平仓）→ 按策略 immediate 口径在本开盘窗口立即重进")
                 M.log("")
                 M.log("      ↻ " + msg)
                 for _x in _ext_lines:
                     M.log("         " + _x)
-                send_trade_alert(cfg, "stop_reentry", "止损触发平仓，按策略立即重进",
+                send_trade_alert(cfg, "stop_reentry", "止损触发平仓，" + ("锁仓等信号翻转" if _od > 0 else "按策略立即重进"),
                                  [msg] + list(_ext_lines), bar_date, level="warn")
                 log_rows.append([M.fdt(), bar_date, sig_label, "stop_reentry", "futures",
                                  "-", "-", "%.2f" % price, "0.00", "-", "WARN", msg])
@@ -2751,22 +2729,27 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
                 M.log("  保证金模式（交易所实况）：%s ✓" % ("逐仓" if _iso else "全仓"))
     else:
         M.log("  合约 %-6s 无持仓" % bnc.symbol)
-    # 空头止损价：查看账户时也直接看得到，不用翻邮件
+    # 止损价：查看账户时也直接看得到，不用翻邮件（空头 BUY 平空 / 多头 SELL 平多）
     _ss = to_float(cfg["strategy"].get("short_stop"))
+    _ls = to_float(cfg["strategy"].get("long_stop"))
     if _ss > 0 and snap["fut_amt"] < 0 and snap["fut_entry"] > 0:
         M.log("  空头止损价 %.2f（成本价 × %.2f，逆行 %.0f%% 市价买回）"
               % (snap["fut_entry"] * (1 + _ss), 1 + _ss, _ss * 100))
+    if _ls > 0 and snap["fut_amt"] > 0 and snap["fut_entry"] > 0:
+        M.log("  多头止损价 %.2f（成本价 × %.2f，逆行 %.0f%% 市价卖出，等信号翻转再开）"
+              % (snap["fut_entry"] * (1 - _ls), 1 - _ls, _ls * 100))
     # 交易所上**真实挂着**的条件单。理论止损价和实际挂单可能不一致
     # （手动挂错 / 改单失败 / 旧单没撤干净），只读查看时必须能看出来。
     try:
-        # 与 sync_stop_order 同一套口径：非活跃 algo 状态 / 方向不是 BUY 的单
+        # 与 sync_stop_order 同一套口径：非活跃 algo 状态 / 方向与持仓不匹配的单
         # 都不提供保护（SELL closePosition 挂在空头上触发方向反了）。
         # 否则 --status 会把已失效/方向错的单显示成「已挂止损单」，人工验收误判。
+        _want_side = "SELL" if snap["fut_amt"] > 0 else "BUY"
         _live_stops = [o for o in bnc.fut_open_orders()
                        if o.get("type") in ("STOP_MARKET", "STOP")
                        and str(o.get("closePosition")).lower() == "true"
                        and str(o.get("algoStatus") or "").upper() not in DEAD_ALGO
-                       and str(o.get("side") or "").upper() == "BUY"]
+                       and str(o.get("side") or "").upper() == _want_side]
     except Exception as e:
         _live_stops = None
         M.log("  已挂止损单：读取失败（%s）" % e)
@@ -2777,7 +2760,8 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
                       % (o.get("orderId"), o.get("side"), o.get("stopPrice"),
                          o.get("workingType") or "—"))
         else:
-            _warn = "  ⚠ 空头当前无止损保护！" if (snap["fut_amt"] < 0 and _ss > 0) else ""
+            _warn = ("  ⚠ 多头当前无止损保护！" if (snap["fut_amt"] > 0 and _ls > 0)
+                     else ("  ⚠ 空头当前无止损保护！" if (snap["fut_amt"] < 0 and _ss > 0) else ""))
             M.log("  已挂止损单：无%s" % _warn)
     M.log("  账户权益 %.2f USDT · 合约可用保证金 %.2f" % (snap["equity"], snap["available"]))
     # 持仓归属建档：脚本只认自己开出的仓。展示建档与真实仓位是否相符，方便人工验收。

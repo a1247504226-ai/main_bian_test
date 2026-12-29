@@ -68,10 +68,6 @@ WARMUP = 60                 # 预热期（前 60 根不出信号）
 LEVERAGE = 3.0              # 合约杠杆（整数）。不影响名义仓位，只影响保证金占用与逐仓保守爆仓线。
 MARGIN_TYPE = "CROSSED"     # 保证金模式：CROSSED（全仓）/ ISOLATED（逐仓）
 MARGIN_CN = "全仓"          # 报告/邮件里显示的中文名，跟着 MARGIN_TYPE 走
-# 多头保证金亏损保护：保证金亏损 >= 该比例即平仓，等下次信号翻转再开仓。
-# 保证金亏 60% 对应价格逆行 60%/杠杆 = 20%（lev=3），早于逐仓强平 100%/33.3% 与全仓强平 ~39.5%。
-# 历史最深多头逆行 15.9714%（保证金亏 47.91%），留 12.09pp 余量，9.37 年 0 触发。
-MARGIN_LOSS_STOP = 0.6
                             # ⚠ 必须 ≥ EXPOSURE_CAP，否则敞口开不出去（引擎会缩到 权益×L）
 REGIME_MA = 50              # 只约束多头的趋势过滤：收盘价 > SMA(50) 才允许做多；0 = 关闭
 PRIMARY_SET = (10, 30)      # 双均线参数（快线, 慢线）
@@ -95,7 +91,10 @@ SHORT_STOP = None           # 空头固定止损（None = 关闭；0.05 = 逆行
 # ⚠ 必须与 EXPOSURE_CAP 自洽：cap > 1 时只能是 True —— 现货买不到超过权益的量，
 #   否则会算出负的现金余额（等于凭空借钱买币）。
 LONG_ON_FUT = True
-LONG_STOP = None            # 多头固定止损（默认关闭，实测不划算，见使用说明）
+# 多头价格逆行止损（默认 0.20）：逆行 >= 20% 即平仓，等下次信号翻转再开仓。
+# 3× 杠杆下 20% 逆行 = 保证金亏 60%，早于逐仓强平 33.3% 与 CROSSED 全仓强平 ~39.5%；
+# 历史最深多头逆行 15.9714%，余 4.03pp，9.37 年 0 触发（实盘用 Algo 条件单实时触发）。
+LONG_STOP = 0.20
 PARAM_SETS = [(8, 24), (10, 30), (12, 36), (15, 45), (20, 60)]
 DAY_MS = 86400000
 DATA_MAX_AGE_DAYS = 2.0     # 本地行情缓存最后一根超过这么多天，就自动重拉
@@ -165,7 +164,6 @@ def _apply_monitor_config():
     global VT, EXPOSURE_CAP, WARMUP, REGIME_MA, LEVERAGE, CAPITAL
     global PRIMARY_SET, ATR_N, CFG_SOURCE, SHORT_STOP, LONG_STOP, LONG_ON_FUT
     global MARGIN_TYPE, MARGIN_CN, HALVING_BLACKOUT_START, HALVING_BLACKOUT_END
-    global MARGIN_LOSS_STOP
     if not os.path.exists(CFG_PATH):
         return
     try:
@@ -197,8 +195,6 @@ def _apply_monitor_config():
     _h1 = int(_f(s, "halving_long_blackout_end", HALVING_BLACKOUT_END))
     if (_h0 == 0 and _h1 == 0) or (0 <= _h0 < _h1 <= 60):
         HALVING_BLACKOUT_START, HALVING_BLACKOUT_END = _h0, _h1
-    _mls = _f(s, "margin_loss_stop", MARGIN_LOSS_STOP)
-    MARGIN_LOSS_STOP = _mls if (0 <= _mls < 1) else MARGIN_LOSS_STOP
     # 下面三个当分母用过，必须挡住 0 和负数，否则会除零或算出负的名义仓位
     _cap = _f(s, "base_capital_usdt", CAPITAL)
     CAPITAL = _cap if _cap > 0 else CAPITAL
@@ -668,7 +664,7 @@ def backtest_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
                     vt=VT, exposure_cap=EXPOSURE_CAP, atr_n=ATR_N, warmup=WARMUP,
                     cooldown_after_liq=0, allow_short=True, short_stop=SHORT_STOP,
                     long_stop=LONG_STOP, stop_reentry="immediate",
-                    long_on_fut=LONG_ON_FUT, margin_loss_stop=MARGIN_LOSS_STOP):
+                    long_on_fut=LONG_ON_FUT):
     """
     short_stop / long_stop：固定百分比止损（默认 None = 不设，只用信号反转出场）。
         short_stop=0.05 → 空头逆行 5% 平仓；long_stop=0.05 → 多头下跌 5% 平仓。
@@ -808,29 +804,18 @@ def backtest_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
                 liq_days.append(i)
                 block_until = i + cooldown_after_liq
                 pos, units, entry_px, margin, fund_acc, entry_i = 0, 0.0, 0.0, 0.0, 0.0, -1
-        if margin_loss_stop > 0 and pos > 0 and entry_px > 0 and long_on_fut:
-            # 保证金亏损保护：保证金亏 margin_loss_stop 对应价格逆行 margin_loss_stop / L
-            # （50% / 3 = 16.67%，是逐仓强平线 33.3% 的一半）。触发即平仓并锁到信号翻转。
-            ml_px = entry_px * (1.0 - margin_loss_stop / L)
-            if o <= ml_px:
-                ml_fill = o * (1 - slip)
-            elif l <= ml_px:
-                ml_fill = ml_px * (1 - slip)
-            else:
-                ml_fill = None
-            if ml_fill is not None:
-                close_pos(i, ml_fill, "margin_stop")
-                ml_locked = True
-                ml_locked_sig = sig[i - 1]
         if pos > 0 and long_stop:
-            # 多头固定止损（无爆仓风险时纯粹限制单笔亏损）。
+            # 多头价格逆行止损（实盘用 Algo SELL closePosition 条件单实时触发）。
+            # 触发后锁仓，等下次信号翻转才恢复开多（与用户口径一致）。
             stop_px = entry_px * (1 - long_stop)
             if o <= stop_px:
                 close_pos(i, o * (1 - slip), "stop")
                 stopped_dir = 1
+                ml_locked, ml_locked_sig = True, sig[i - 1]
             elif l <= stop_px:
                 close_pos(i, stop_px * (1 - slip), "stop")
                 stopped_dir = 1
+                ml_locked, ml_locked_sig = True, sig[i - 1]
         if pos < 0 or (pos > 0 and long_on_fut):
             # 资金费：空头收、多头合约付（pos 带符号，同一行公式自动处理方向）
             fund_acc += pos * units * c * funding_d
@@ -867,7 +852,7 @@ def audit_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
                  fut_fee=FUT_FEE, slip=SLIP, funding_d=FUNDING_D, vt=VT,
                  exposure_cap=EXPOSURE_CAP, atr_n=ATR_N, warmup=WARMUP,
                  short_stop=SHORT_STOP, long_stop=LONG_STOP,
-                 long_on_fut=LONG_ON_FUT, margin_loss_stop=MARGIN_LOSS_STOP):
+                 long_on_fut=LONG_ON_FUT):
     """
     完全独立地重新实现一遍混合载体逻辑（不调用 backtest_hybrid），
     逐笔比对交易点与成交价，并比对权益曲线。
@@ -950,15 +935,6 @@ def audit_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
                 eq += (-margin - fund)   # 同空头：强平结算资金费
                 tr.append((ei, i, pos, epx, px))
                 pos, units, epx, margin, fund, ei = 0, 0.0, 0.0, 0.0, 0.0, -1
-        if margin_loss_stop > 0 and pos > 0 and epx > 0 and long_on_fut:
-            # 与 backtest_hybrid 完全同口径的保证金亏损保护（逆行 = margin_loss_stop / L）
-            ml_px = epx * (1 - margin_loss_stop / L)
-            fp = o * (1 - slip) if o <= ml_px else (ml_px * (1 - slip) if l <= ml_px else None)
-            if fp is not None:
-                eq = eq + units * (fp - epx) - units * fp * fut_fee - fund
-                tr.append((ei, i, pos, epx, fp))
-                pos, units, epx, margin, fund, ei = 0, 0.0, 0.0, 0.0, 0.0, -1
-                ml_locked, ml_locked_sig = True, sig[i - 1]
         if pos > 0 and long_stop:
             sp = epx * (1 - long_stop)
             fp = o * (1 - slip) if o <= sp else (sp * (1 - slip) if l <= sp else None)
@@ -971,6 +947,7 @@ def audit_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE, spot_fee=SPOT_FEE,
                     eq = eq + units * fp * (1 - spot_fee)
                 tr.append((ei, i, pos, epx, fp))
                 pos, units, epx, margin, fund, ei = 0, 0.0, 0.0, 0.0, 0.0, -1
+                ml_locked, ml_locked_sig = True, sig[i - 1]
         if pos < 0 or (pos > 0 and long_on_fut):
             fund += pos * units * c * funding_d
         if pos > 0 and not long_on_fut:
@@ -1114,10 +1091,9 @@ def main():
         % (CAPITAL, VT * 100, EXPOSURE_CAP, SLIP * 100))
     log(" 双均线 EMA %d/%d | ATR 窗口 %d | 预热 %d 根"
         % (PRIMARY_SET[0], PRIMARY_SET[1], ATR_N, WARMUP))
-    log(" 保证金亏损保护：%s"
-        % ("保证金亏 %.0f%%（价格逆行 %.2f%% = %.0f%%÷%g×）强制清仓，等下次信号翻转（历史 0 触发）"
-           % (MARGIN_LOSS_STOP * 100, MARGIN_LOSS_STOP / LEVERAGE * 100,
-              MARGIN_LOSS_STOP * 100, LEVERAGE) if MARGIN_LOSS_STOP else "关闭"))
+    log(" 多头止损：%s"
+        % ("价格逆行 %.0f%% 止损（Algo 条件单实时触发），等下次信号翻转再开（历史 0 触发）"
+           % (LONG_STOP * 100) if LONG_STOP else "关闭"))
     log(" 参数来源：%s" % CFG_SOURCE)
     hr()
     log("")
@@ -1160,10 +1136,8 @@ def main():
                 if (HALVING_BLACKOUT_START and HALVING_BLACKOUT_END) else "关闭"],
                ["波动率目标", "%.2f" % VT], ["敞口上限", "%.2f" % EXPOSURE_CAP],
                ["ATR窗口", ATR_N],
-               ["保证金亏损保护", ("保证金亏 %.0f%%（价格逆行 %.2f%%）清仓，等信号翻转"
-                               % (MARGIN_LOSS_STOP * 100,
-                                  MARGIN_LOSS_STOP / LEVERAGE * 100))
-                if MARGIN_LOSS_STOP else "关闭"],
+               ["多头止损", ("价格逆行 %.0f%% 清仓，等信号翻转"
+                          % (LONG_STOP * 100)) if LONG_STOP else "关闭"],
                ["现货手续费", "%.4f" % SPOT_FEE], ["合约手续费", "%.4f" % FUT_FEE],
                ["滑点(单边)", "%.4f" % SLIP], ["资金费(日)", "%.4f" % FUNDING_D],
                ["预热期", WARMUP],
