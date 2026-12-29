@@ -157,6 +157,7 @@ C_DOWN = "#1e8449"    # 绿 = 亏损
 C_MUTED = "#66788a"
 
 MARGIN_BUFFER = 0.01  # 保证金缓冲：满仓时保证金会占满 100%，留 1% 否则交易所拒单
+MMR = 0.005           # BTCUSDT U本位全仓基础维持保证金率 0.5%（小资金档）
 
 
 def short_size_factor(lev, expo=1.0):
@@ -177,6 +178,25 @@ def short_size_factor(lev, expo=1.0):
     if e > 0:
         return min(1.0, l * (1.0 - MARGIN_BUFFER) / e)
     return min(1.0, l * (1.0 - MARGIN_BUFFER))
+
+
+def crossed_liq_pct(cfg, expo=None):
+    """CROSSED 全仓强平逆行 ≈ (权益 − 维持保证金) / 名义 = 1/名义倍数 − MMR。
+
+    与逐仓（保证金/名义 = 1/杠杆）不同：全仓下未占用的权益缓冲也能一起扛亏，
+    所以强平线由【名义倍数】决定，不由杠杆决定。lev=3/cap=2.5 时名义 2.50×，
+    全仓强平 ≈ 1/2.5 − 0.5% = 39.5%（≈40%），而逐仓保守线是 1/3 = 33.3%。
+    """
+    try:
+        lev = max(float(cfg["binance"].get("leverage") or 1.0), 1.0)
+        cap = float((cfg.get("strategy") or {}).get("exposure_cap") or 1.0)
+    except (TypeError, ValueError):
+        lev, cap = 1.0, 1.0
+    e = float(expo) if expo else cap
+    nom = min(e, lev * (1.0 - MARGIN_BUFFER))
+    if nom <= 0:
+        return 1.0 / lev
+    return (1.0 - nom * MMR) / nom
 
 
 # ==============================================================================
@@ -812,7 +832,8 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
 
 def short_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     """
-    空头腿风控：L× 逐仓的爆仓线在 入场价 ×(1+1/L)。
+    空头腿风控：按 L× 逐仓保守线 入场价 ×(1+1/L) 估算（实际 CROSSED 全仓由名义倍数决定，
+    cap=2.5/lev=3 下全仓约 +39.5%，比逐仓 +33.3% 更靠后；用保守值告警更安全）。
     用本轮空头区间的最高价估算最大逆行与安全边际。
 
     entry_px / entry_i 传了就用它（止损后当天重开会改变成本价，
@@ -849,7 +870,8 @@ def short_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
 
 def long_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     """
-    合约多头腿风控：L× 逐仓的爆仓线在 入场价 ×(1 − 1/L)。
+    合约多头腿风控：按 L× 逐仓保守线 入场价 ×(1 − 1/L) 估算（实际 CROSSED 全仓由名义倍数决定，
+    cap=2.5/lev=3 下全仓约 −39.5%，比逐仓 −33.3% 更靠后；用保守值告警更安全）。
     用本轮多头区间的最低价估算最大逆行与安全边际。
 
     与 short_risk 完全对称：
@@ -1507,13 +1529,15 @@ def build_mail_html(res):
         _epx = pos.get("entry_px") or r["entry_px"]
         _mv = abs(r["liq_px"] / _epx - 1) * 100 if _epx else 0.0
         # 用 += 而不是 =，否则「参与状态」那行会被覆盖掉（空头 + 未参与时会丢）
+        _dir_cn = "下跌" if r.get("kind") == "long" else "上涨"
         extra += ('<tr><td style="padding:4px 0;color:%s">爆仓价 / 安全余量</td>'
                   '<td style="padding:4px 0">%.2f USDT / <b>%.2f pp</b>'
                   '<div style="font-size:11px;font-weight:400;color:#8a9aab;margin-top:3px;line-height:1.5">'
-                  '价格%s %.1f%% 即强制平仓（%d× %s）</div></td></tr>'
+                  '价格%s %.1f%% 触逐仓保守线（%d× %s）；'
+                  'CROSSED 全仓实际约 %s %.1f%%（全仓由名义倍数决定，未占用余额也能扛亏）</div></td></tr>'
                   % (C_MUTED, r["liq_px"], r["margin"] * 100,
-                     "下跌" if r.get("kind") == "long" else "上涨", _mv,
-                     int(r["lev"]), E.MARGIN_CN))
+                     _dir_cn, _mv, int(r["lev"]), E.MARGIN_CN,
+                     _dir_cn, crossed_liq_pct(cfg) * 100))
     if pos["dir"] != 0 and pos.get("margin"):
         _acc_ref = pos.get("acc") or pos["base"] or 0.0
         extra += ('<tr><td style="padding:4px 0;color:%s">占用保证金</td>'
@@ -1715,7 +1739,7 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
   %(regime_txt)s。<br>
   <b>止损规则</b>：%(stop_txt)s。<br>
   历史参考：%(first_month)s 至今（%(span_years).2f 年）胜率 %(win_rate).0f%%，盈亏比 %(pl_ratio).1f，最大回撤 %(mdd_txt)s，最长水下 %(uw_txt)s。<br>
-  双腿均按合约 %(lev)g× %(margin_cn)s 杠杆——杠杆只决定保证金占用与爆仓线，不决定仓位大小（仓位 = 权益 × 敞口，见上）；价格逆行 %(liqline).1f%% 即爆仓；空头历史最深逆行 %(adv_txt)s。<br>
+  双腿均按合约 %(lev)g× %(margin_cn)s 杠杆——杠杆只决定保证金占用与逐仓保守爆仓线，不决定仓位大小（仓位 = 权益 × 敞口，见上）；价格逆行 %(liqline).1f%% 触逐仓保守线，CROSSED 全仓实际约 %(cross_liq).1f%%（全仓由名义倍数决定）；空头历史最深逆行 %(adv_txt)s。<br>
   <b>本邮件是回测规则的机械信号，不构成投资建议。</b>加密资产波动极大，请自行判断并控制风险。
 </div>
 
@@ -1769,6 +1793,7 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
         "lev": float(cfg["binance"]["leverage"]),
         "margin_cn": E.MARGIN_CN,
         "liqline": 100.0 / float(cfg["binance"]["leverage"]),
+        "cross_liq": crossed_liq_pct(cfg) * 100.0,
         "regime_txt": regime_txt,
         "stop_txt": stop_txt,
         "rule": (("多头合约 %g× %s杠杆 · 空头合约 %g× %s杠杆 · 仓位=权益×敞口（波动率目标，上限 %.2f×）· %s"
@@ -2367,10 +2392,10 @@ def main():
         pos = derive_position(bars, sig, cfg, "当前策略", pending=pending,
                               next_bar=nb, since=_pf)
     _lev = float(cfg["binance"]["leverage"])
-    log("      配置：%s（爆仓线 %+.1f%%）· 波动率目标 %.1f%% · 敞口上限 %.2f× · %s"
+    log("      配置：%s（逐仓保守爆仓线 %+.1f%% / CROSSED 全仓实际约 %+.1f%%）· 波动率目标 %.1f%% · 敞口上限 %.2f× · %s"
         % ("双腿合约 %g× %s" % (_lev, E.MARGIN_CN) if E.LONG_ON_FUT
            else "多头现货 · 空头合约 %g× %s" % (_lev, E.MARGIN_CN),
-           100.0 / _lev, float(cfg["strategy"]["vt"]) * 100,
+           100.0 / _lev, crossed_liq_pct(cfg) * 100, float(cfg["strategy"]["vt"]) * 100,
            float(cfg["strategy"]["exposure_cap"]),
            ("SMA%d 只约束多头" % int(rma)) if rma else "无均线过滤"))
     if pending:
@@ -2475,8 +2500,8 @@ def main():
             log("      止损价 %.2f（逆行 %.0f%% 市价买回）—— 比爆仓价 %.2f 低 %.2f%%"
                 % (pos["stop_px"], pos["short_stop"] * 100, _liq,
                    (_liq / pos["stop_px"] - 1) * 100))
-        log("      距 %d× 爆仓线还有 %.2f pp%s"
-            % (int(sr["lev"]), sr["margin"] * 100,
+        log("      距 %d× 逐仓保守爆仓线还有 %.2f pp（CROSSED 全仓实际约 %.1f%% 逆行）%s"
+            % (int(sr["lev"]), sr["margin"] * 100, crossed_liq_pct(cfg) * 100,
                "  ← 余量不足！" if sr["margin"] < 0.05 else ""))
         if sr["margin"] < 0.05:
             warnings.append("%s腿距爆仓线仅 %.2f pp，请检查杠杆是否超过 %d×。"
@@ -2636,8 +2661,10 @@ def main():
         warnings.append(
             "⚠ 做空参考保证金（按当前价 %.2f 估算，非下单指令）：%s"
             "若此刻按该价开空，%s，"
-            "<b>%g× 强平价 ≈ %.2f</b>（逆行 +%.0f%%）；已持仓请以「真实账户」卡片的实际成本价与止损价为准。"
-            % (ref_price, _money, _stop_txt, _lev, _lpx, 100.0 / max(_lev, 1.0)))
+            "<b>%g× 逐仓保守强平价 ≈ %.2f</b>（逆行 +%.0f%%；CROSSED 全仓实际约 +%.1f%%）；"
+            "已持仓请以「真实账户」卡片的实际成本价与止损价为准。"
+            % (ref_price, _money, _stop_txt, _lev, _lpx, 100.0 / max(_lev, 1.0),
+               crossed_liq_pct(cfg) * 100))
 
     res = {
         "cfg": cfg, "bars": bars, "bar_date": fdate(bars[-1]["t"]),

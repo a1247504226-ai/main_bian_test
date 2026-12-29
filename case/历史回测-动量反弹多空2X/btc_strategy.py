@@ -1310,7 +1310,7 @@ def main():
     hr("-")
     log(row([("配置", 30, "left"), ("终值", 10, "right"), ("年化", 9, "right"),
              ("最大回撤", 10, "right"), ("Calmar", 8, "right"), ("爆仓", 6, "right"),
-             ("爆仓线", 10, "right")]))
+             ("逐仓爆仓线", 10, "right")]))
     hr("-")
     conf_rows = []
     sig_sma_only = regime_long(bars, sig_raw, REGIME_MA)
@@ -1339,12 +1339,15 @@ def main():
                           "%.4f" % ss["mdd"], "%.4f" % ss["calmar"], liq, line])
     hr("-")
     log("  读法：名义仓位 = 权益 × 敞口，公式里没有杠杆 → 1×~4× 收益几乎完全相同，")
-    log("        杠杆只决定保证金占用与爆仓线（价格逆行多少即爆）。5× 起开始爆仓、收益被削。")
+    log("        杠杆只决定保证金占用与逐仓保守爆仓线（1/杠杆）；5× 起开始爆仓、收益被削。")
+    log("        ⚠ 实盘 CROSSED 全仓由名义倍数决定强平：现行 2.5× 名义实际约 +%.1f%%（非逐仓 +%.1f%%）。"
+        % ((1.0 - min(EXPOSURE_CAP, LEVERAGE * 0.99) * 0.005) / min(EXPOSURE_CAP, LEVERAGE * 0.99) * 100,
+           100.0 / LEVERAGE))
     log("        1× 逐仓要占满 100% 保证金，实盘下单自动留 1% 缓冲（见 btc_monitor.py）。")
     log("        「关闭全部过滤」= 同时关掉 SMA%d 与减半禁多；「仅 SMA%d」行单独看减半禁多带来的差别。"
         % (REGIME_MA, REGIME_MA))
     write_csv("05_过滤与杠杆对比.csv",
-              ["配置", "终值倍数", "年化", "最大回撤", "Calmar", "爆仓次数", "爆仓线"],
+              ["配置", "终值倍数", "年化", "最大回撤", "Calmar", "爆仓次数", "逐仓爆仓线"],
               conf_rows)
     log("")
 
@@ -1628,8 +1631,13 @@ def main():
         % (ts["all"]["win_rate"] * 100,
            (ts["all"]["avg_win"] / abs(ts["all"]["avg_loss"])) if ts["all"]["avg_loss"] else 0.0,
            ts["all"]["max_consec_loss"]))
-    log("   6) 爆仓：%.2f 年 %d 次；空头腿 %g× 需价格逆行 +%.0f%% 才爆，历史最深逆行 %.1f%%"
-        % (years, n_liq, LEVERAGE, 100.0 / LEVERAGE,
+    # 引擎强平按逐仓保守口径（1/杠杆）；实盘 CROSSED 全仓由【名义倍数】决定，
+    # 未占用权益也能一起扛亏：全仓强平 ≈ 1/名义 − MMR(0.5%) ≈ 39.5%（lev3/cap2.5）。
+    _nom_mult = min(EXPOSURE_CAP, LEVERAGE * 0.99)
+    _cross_liq = (1.0 - _nom_mult * 0.005) / _nom_mult if _nom_mult > 0 else 1.0 / LEVERAGE
+    log("   6) 爆仓：%.2f 年 %d 次；引擎按逐仓保守判定，空头腿 %g× 需逆行 +%.1f%% 才爆"
+        "（CROSSED 全仓实际约 +%.1f%%），历史最深逆行 %.1f%%"
+        % (years, n_liq, LEVERAGE, 100.0 / LEVERAGE, _cross_liq * 100,
            st.get("short_adverse", 0.0) * 100))
     log("   7) 资金：%.0f U 起步 → 固定本金口径 %.0f U（%.2f×），滚仓口径 %.0f U（%.2f×）"
         % (CAPITAL, fixed + cur_upnl, (fixed + cur_upnl) / CAPITAL,
