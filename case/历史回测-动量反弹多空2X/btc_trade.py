@@ -1216,6 +1216,15 @@ def config_problems(cfg):
     if an < 1:
         bad.append("strategy.atr_n 必须是 >= 1 的整数（当前 %s）" % s.get("atr_n"))
 
+    # 账户级极端兜底：0=关闭，其余必须 0 < x < 1
+    try:
+        dds = float(s.get("equity_dd_stop", 0.5))
+    except (TypeError, ValueError):
+        dds = -1.0
+    if not (0 <= dds < 1):
+        bad.append("strategy.equity_dd_stop=%s 非法：须为 0（关闭）或 0~1 之间的回撤比例"
+                   % s.get("equity_dd_stop"))
+
     # 保证金占用比例：1.0 会被 clamp 到 0.999，这里直接提示配置错误
     try:
         mr = float(b.get("margin_use_ratio", 0.995))
@@ -1231,6 +1240,43 @@ def target_of(cfg, bars, sig):
     n = len(bars)
     expo, dvol = M.exposure_at(bars, cfg, n)      # 用最新已收盘那根的波动率
     return int(sig[-1]), float(expo), float(dvol)
+
+
+def equity_dd_guard(cfg, tst, eq, target_dir):
+    """账户级极端兜底（与回测引擎 backtest_hybrid 同口径，纯状态判断、零额外 API）。
+
+    strategy.equity_dd_stop：权益距历史峰值回撤 >= 该比例时强制清仓，并锁仓直到
+    下次信号翻转（sig != 触发时方向）才恢复开仓。0 = 关闭。
+    峰值与锁定状态持久化在 trade_state.json，防快照回滚/重启丢失。
+    返回 (eff_dir, changed, peak, locked, locked_sig, note)。
+    """
+    try:
+        dd_stop = float((cfg.get("strategy") or {}).get("equity_dd_stop", 0.5))
+    except (TypeError, ValueError):
+        dd_stop = 0.5
+    eq = to_float(eq, 0.0)
+    td = int(target_dir)
+    if not (0 < dd_stop < 1):
+        return td, False, eq, False, 0, ""
+    peak = max(to_float(tst.get("equity_peak"), 0.0), eq)
+    locked = bool(tst.get("dd_locked"))
+    lsig = int(to_float(tst.get("dd_locked_sig"), 0))
+    note = ""
+    if locked:
+        if td != lsig:
+            locked, lsig = False, 0
+            note = "账户回撤兜底已解锁（信号翻转），恢复正常开仓"
+        else:
+            td = 0
+            note = ("账户回撤兜底锁定中：保持空仓，等下次信号翻转再开仓"
+                    "（峰值 %.2f，当前 %.2f，回撤 %.1f%%）"
+                    % (peak, eq, (1.0 - eq / peak) * 100 if peak else 0.0))
+    elif peak > 0 and eq <= peak * (1.0 - dd_stop):
+        locked, lsig, td = True, td, 0
+        note = ("⚠ 触发账户级回撤兜底：权益 %.2f USDT 距历史峰值 %.2f USDT 回撤 %.1f%%"
+                " ≥ %.0f%%，已强制清仓并暂停开仓，等下次信号翻转"
+                % (eq, peak, (1.0 - eq / peak) * 100, dd_stop * 100))
+    return td, (td != int(target_dir)), peak, locked, lsig, note
 
 
 # ==============================================================================
@@ -2250,6 +2296,24 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             save_trade_state(tst)
             return False, rounds + [{"round": rd, "actions": [],
                                      "notes": ["第 %d 轮读账户失败：%s" % (rd, e)]}], snap
+        # 账户级极端兜底（仅实盘生效，复用本轮已读的 snap、零额外 API 请求）：
+        # 权益距历史峰值回撤 >= equity_dd_stop 时强制清仓、锁仓到信号翻转。
+        if rd == 1 and live:
+            _td, _chg, _peak, _lk, _lsig, _note = equity_dd_guard(
+                cfg, tst, snap["equity"], target_dir)
+            tst["equity_peak"], tst["dd_locked"], tst["dd_locked_sig"] = _peak, _lk, _lsig
+            if _chg:
+                target_dir = _td
+                M.log("      " + _note)
+                log_rows.append([M.fdt(), bar_date, sig_label, "dd_guard", "futures", "-",
+                                 "-", "%.2f" % price, "0.00", "-", "WARN" if _lk else "OK",
+                                 _note])
+                save_trade_state(tst)
+                if _lk:
+                    send_trade_alert(cfg, "equity_dd_guard", "账户回撤兜底已触发（已清仓）",
+                                     [_note,
+                                      "信号翻转前程序不会重新开仓；请核实账户与行情后按需处理。"],
+                                     bar_date, level="warn")
         # 权益为 0 / 负数 = 账户空了或被强平，绝不能按「权益×敞口」去算仓位
         # （会算出 0 或负的目标，看起来像「已对齐」而静默通过）。
         if snap["equity"] <= 0:

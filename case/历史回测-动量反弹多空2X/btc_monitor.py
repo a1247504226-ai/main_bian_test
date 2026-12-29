@@ -147,6 +147,8 @@ DEFAULT_CFG = {
         # 空头逆行 5% 市价止损（成本价 × 1.05 买回）。填 0 关闭。
         # 必须和交付口径一致：少了它，全新安装会静默跑「无止损」的另一套策略。
         "short_stop": 0.05,
+        # 账户级极端兜底：权益距历史峰值回撤 >= 0.5 时强制清仓、等下次信号翻转再开仓
+        "equity_dd_stop": 0.5,
         # True = 当前这笔不计入账户（用户没参与），等下一次仓位变化再按本金开始计算
         "participate_from_next_trade": False,
         "always_mail": True, "mail_only_on_change": False,

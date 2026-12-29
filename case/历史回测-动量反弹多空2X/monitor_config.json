@@ -49,6 +49,7 @@
     "halving_long_blackout_end": 30,
     "short_stop": 0.05,
     "long_stop": 0.0,
+    "equity_dd_stop": 0.5,
     "regime_ma": 50,
     "warmup": 60,
     "cache_max_age_hours": 1,
