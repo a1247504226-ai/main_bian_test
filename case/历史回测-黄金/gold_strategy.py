@@ -33,10 +33,10 @@ except Exception:
 
 DEFAULT_CFG = {
     "symbol": "AU0", "contract_multiplier": 1000, "account_equity": 1000000,
-    "ma_slow": 60, "ma_fast": 10, "fail_bars": 2, "stop_mult": 0.0,
+    "ma_slow": 60, "ma_fast": 8, "fail_bars": 2, "stop_mult": 0.0,
     "target_vol": 0.15, "max_size": 3.0, "vol_win": 60,
-    "trail_atr": 3.0, "adx_min": 0.0, "pyramid_units": 1, "pyramid_atr": 1.0,
-    "gap_guard": 0.04, "cost": 0.0004
+    "trail_atr": 6.0, "adx_min": 0.0, "pyramid_units": 1, "pyramid_atr": 1.0,
+    "gap_guard": 0.04, "cost": 0.0004, "exit_bars": 2, "fund_cost": 0.001
 }
 
 def load_config():
@@ -221,7 +221,8 @@ def simulate(df, p):
 
     pos = np.zeros(n, int); units = np.zeros(n, int)
     stop = np.full(n, np.nan); entry = np.full(n, np.nan)
-    cur = 0; u = 0; ep = 0.0; ei = -1; ex = 0.0
+    cur = 0; u = 0; ep = 0.0; ei = -1; ex = 0.0; below = 0
+    exit_bars = max(1, int(p.get('exit_bars', 1)))
     for i in range(1, n):
         exited = False
         if cur != 0:
@@ -238,9 +239,9 @@ def simulate(df, p):
                 elif cur == -1 and high[i] >= ep + stop_dist:
                     exited = True
             if not exited and not np.isnan(ma_s[i]):
-                if cur == 1 and close[i] < ma_s[i]:
-                    exited = True
-                elif cur == -1 and close[i] > ma_s[i]:
+                bad = (cur == 1 and close[i] < ma_s[i]) or (cur == -1 and close[i] > ma_s[i])
+                below = below + 1 if bad else 0
+                if below >= exit_bars:          # 连续 exit_bars 根收盘价跌破/上穿慢均线才确认趋势结束
                     exited = True
             if not exited and (i - ei) <= p['fail_bars'] and not np.isnan(ma_f[i]):
                 if cur == 1 and close[i] < ma_f[i]:
@@ -248,7 +249,7 @@ def simulate(df, p):
                 elif cur == -1 and close[i] > ma_f[i]:
                     exited = True
             if exited:
-                cur = 0; u = 0
+                cur = 0; u = 0; below = 0
         if cur == 0 and i >= p['ma_slow'] and not np.isnan(ma_s[i]) and not np.isnan(ma_f[i]):
             gap_ok = gap[i] <= p['gap_guard']
             adx_ok = (p['adx_min'] <= 0) or (not np.isnan(ADX[i]) and ADX[i] >= p['adx_min'])
@@ -257,9 +258,9 @@ def simulate(df, p):
                 cu = (close[i - 1] < ma_f[i - 1]) and (close[i] > ma_f[i])
                 cd = (close[i - 1] > ma_f[i - 1]) and (close[i] < ma_f[i])
                 if up and cu:
-                    cur = 1; u = 1; ep = close[i]; ei = i; ex = close[i]
+                    cur = 1; u = 1; ep = close[i]; ei = i; ex = close[i]; below = 0
                 elif (not up) and cd:
-                    cur = -1; u = 1; ep = close[i]; ei = i; ex = close[i]
+                    cur = -1; u = 1; ep = close[i]; ei = i; ex = close[i]; below = 0
         if cur != 0:
             if cur == 1:
                 ex = max(ex, high[i])
@@ -280,10 +281,14 @@ def simulate(df, p):
                 A=A, ma_s=ma_s, ma_f=ma_f, close=close, high=high, low=low,
                 open=open_, date=df['date'].values)
 
-def equity_curve(df, st, cost=0.0004):
+def equity_curve(df, st, cost=0.0004, fund_only=False):
+    """fund_only=True: 基金只做多口径（做多=满仓/波动率定仓且不超过100%，做空/空仓=持有现金）。"""
     close = st['close']; n = len(close)
     r = np.zeros(n); r[1:] = close[1:] / close[:-1] - 1
-    notional = st['base'] * st['units'] * st['pos']
+    if fund_only:
+        notional = np.minimum(st['base'], 1.0) * (st['pos'] == 1).astype(float)
+    else:
+        notional = st['base'] * st['units'] * st['pos']
     eq = 1e6; eqs = [eq]
     for i in range(1, n):
         pnl = notional[i - 1] * r[i]
@@ -354,7 +359,15 @@ def main():
         st = simulate(df, cfg)
         sig = make_signal(cfg, df, st)
         sig['intraday'] = intraday_used
-        m = metrics_from_eq(equity_curve(df, st, cfg['cost']))
+        econf = load_email_config() or {}
+        fund_mode = bool(econf.get('fund_mode', False))
+        if fund_mode:
+            fund_cost = float(cfg.get('fund_cost', 0.001))
+            m = metrics_from_eq(equity_curve(df, st, fund_cost, fund_only=True))
+            ref_label = f"历史回测参考(基金只做多 成本{fund_cost*100:.2f}%)"
+        else:
+            m = metrics_from_eq(equity_curve(df, st, cfg['cost']))
+            ref_label = "历史回测参考(同配置)"
         # 数据新鲜度检查
         last = pd.Timestamp(df['date'].iloc[-1])
         stale_days = (pd.Timestamp.today().normalize() - last).days
@@ -375,7 +388,7 @@ def main():
         else:
             log("建议          : 空仓等待，等价格回调后重新上穿/下穿快均线再入场")
         log('-' * 56)
-        log(f"历史回测参考(同配置): 年化 {m['cagr']*100:.1f}% | 最大回撤 {m['maxdd']*100:.1f}% | 夏普 {m['sharpe']:.2f}")
+        log(f"{ref_label}: 年化 {m['cagr']*100:.1f}% | 最大回撤 {m['maxdd']*100:.1f}% | 夏普 {m['sharpe']:.2f}")
         if stale_days > 5:
             log("⚠️ 数据已超过5天未更新，可能休市或接口异常，请检查。")
         log('=' * 56)
