@@ -243,8 +243,8 @@ def _apply_monitor_config():
         log("  ⚠ exposure_cap=%.2f > 1 但 long_leg=spot → 已自动改为合约多头"
             "（现货买不到超过权益的量）" % EXPOSURE_CAP)
     if LEVERAGE < EXPOSURE_CAP:
-        # 现行口径：杠杆固定整数 2×（强平线 −50% 不变），exposure_cap=2.5 只作计算上限，
-        # 回测保证金闸门与实盘 short_size_factor 都会把实际有效敞口截到杠杆上限。
+        # 当 leverage < exposure_cap 时，敞口上限仅作计算参数，回测保证金闸门与实盘
+        # short_size_factor 都会把有效敞口截到杠杆上限（第35轮已改 lev=3 ≥ cap=2.5，不再触发）。
         log("  ℹ leverage=%g < exposure_cap=%g：敞口上限仅作计算参数，受 %g× 杠杆保证金限制，"
             "回测有效敞口最高 %.2f×、实盘最高 %.2f×（short_size_factor）"
             % (LEVERAGE, EXPOSURE_CAP, LEVERAGE, LEVERAGE, LEVERAGE * 0.99))

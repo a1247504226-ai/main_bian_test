@@ -118,7 +118,7 @@ DEFAULT_CFG = {
         "futures_base": "https://fapi.binance.com",
         "testnet_spot_base": "https://testnet.binance.vision",
         "testnet_futures_base": "https://testnet.binancefuture.com",
-        # ⚠ 这些默认值必须与当前交付策略口径一致（2× 全仓双腿合约），
+        # ⚠ 这些默认值必须与当前交付策略口径一致（3× 全仓双腿合约），
         #   否则误删配置文件后全新安装会生成另一套策略：邮件按全仓2×写、
         #   实际演练却按逐仓1×跑，用户完全看不出口径变了。
         "symbol": "BTCUSDT", "leverage": 2, "margin_type": "CROSSED",

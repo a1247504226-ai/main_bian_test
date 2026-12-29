@@ -28,7 +28,7 @@
     "testnet_futures_base": "https://testnet.binancefuture.com",
     "proxy": "",
     "symbol": "BTCUSDT",
-    "leverage": 2,
+    "leverage": 3,
     "margin_type": "CROSSED",
     "min_notional_usdt": 20.0,
     "rebalance_tolerance": 0.02,
