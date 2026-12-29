@@ -9,12 +9,12 @@
 #  做的事：
 #     1. 检查 python3 和必要文件
 #     2. 把 monitor_config.json 权限设成 600（里面有 API Key）
-#     3. 按「UTC 00:02」换算成本机时区的 cron 时间并注册
+#     3. 按「UTC 00:01」换算成本机时区的 cron 时间并注册
 #     4. 跑一次自检（不发邮件）
 #
-#  ⚠ 时区很关键：币安日线是 UTC 00:00 收盘。脚本会在 UTC 00:02 触发，
-#    如果你的机器是 UTC 时区，cron 会写成 0:02；如果是北京时区，写成 8:02。
-#    写死 8:02 在 UTC 机器上会晚 8 小时，成交价就不是开盘价了。
+#  ⚠ 时区很关键：币安日线是 UTC 00:00 收盘。脚本会在 UTC 00:01 触发，
+#    如果你的机器是 UTC 时区，cron 会写成 0:01；如果是北京时区，写成 8:01。
+#    写死 8:01 在 UTC 机器上会晚 8 小时，成交价就不是开盘价了。
 # =============================================================================
 set -u
 
@@ -129,12 +129,12 @@ if ! command -v crontab >/dev/null 2>&1; then
     exit 1
 fi
 
-# 目标时刻 = UTC 00:02（日线 00:00 UTC 收盘，留 2 分钟等交易所落库）
-# 换算成本机时区，避免「Linux 是 UTC 时区却写死 8:02」导致晚 8 小时下单。
+# 目标时刻 = UTC 00:01（日线 00:00 UTC 收盘，留 1 分钟等交易所落库；2026-12-29 由 00:02 提前到 00:01）
+# 换算成本机时区，避免「Linux 是 UTC 时区却写死 8:01」导致晚 8 小时下单。
 CRON_HM="$("$PY" - <<'PYEOF'
 import datetime
 utc = datetime.datetime.now(datetime.timezone.utc).replace(
-    hour=0, minute=2, second=0, microsecond=0)
+    hour=0, minute=1, second=0, microsecond=0)
 local = utc.astimezone()
 print("%d %d" % (local.minute, local.hour))
 PYEOF
@@ -143,15 +143,15 @@ CRON_MIN="$(printf '%s' "$CRON_HM" | cut -d' ' -f1)"
 CRON_HOUR="$(printf '%s' "$CRON_HM" | cut -d' ' -f2)"
 
 if [ -z "$CRON_MIN" ] || [ -z "$CRON_HOUR" ]; then
-    say " ✘ 时区换算失败，改用 8:02（北京时间假设）"
-    CRON_MIN=2; CRON_HOUR=8
+    say " ✘ 时区换算失败，改用 8:01（北京时间假设）"
+    CRON_MIN=1; CRON_HOUR=8
 fi
 
 TZ_NAME="$(date '+%Z')"
 UTC_OFFSET="$(date '+%z')"
 say " 本机时区 : $TZ_NAME（UTC$UTC_OFFSET）"
 say " 触发时刻 : 每天 ${CRON_HOUR}:$(printf '%02d' "$CRON_MIN") 本地时间"
-say "            = UTC 00:02（币安日线收盘后 2 分钟）"
+say "            = UTC 00:01（币安日线收盘后 1 分钟）"
 
 CRON_LINE="$CRON_MIN $CRON_HOUR * * * cd '$DIR' && '$PY' btc_monitor.py >> '$DIR/cron.log' 2>&1  # $CRON_TAG"
 

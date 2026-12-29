@@ -186,11 +186,11 @@ cd /opt/btc_strategy
 bash install.sh
 ```
 
-它会自动：检查 Python、校验文件、设权限、**按本机时区把 UTC 00:02 换算成 cron 时间**、注册定时任务、跑一次只读自检。
+它会自动：检查 Python、校验文件、设权限、**按本机时区把 UTC 00:01 换算成 cron 时间**、注册定时任务、跑一次只读自检。
 
-> **为什么是 UTC 00:02？** 币安日线按 UTC 00:00 收盘，留 2 分钟等交易所落库。
-> 脚本会按本机时区自动换算：机器是北京时间 → 写 8:02；机器是 UTC → 写 0:02。
-> **千万不要手动写死 8:02**，否则 UTC 时区的机器会晚 8 小时，成交价就不是开盘价了。
+> **为什么是 UTC 00:01？** 币安日线按 UTC 00:00 收盘，留 1 分钟等交易所落库。
+> 脚本会按本机时区自动换算：机器是北京时间 → 写 8:01；机器是 UTC → 写 0:01。
+> **千万不要手动写死 8:01**，否则 UTC 时区的机器会晚 8 小时，成交价就不是开盘价了。
 
 **验证 cron 真的按点跑过**（装完第二天早上查一次）：
 
@@ -234,7 +234,7 @@ crontab -e
 加入这一行（`>>` 把输出追加到 cron.log，`2>&1` 把报错也记下来）：
 
 ```cron
-2 8 * * * cd /opt/btc_strategy && /usr/bin/python3 btc_monitor.py >> /opt/btc_strategy/cron.log 2>&1
+1 8 * * * cd /opt/btc_strategy && /usr/bin/python3 btc_monitor.py >> /opt/btc_strategy/cron.log 2>&1
 ```
 
 > 把 `/usr/bin/python3` 换成 `which python3` 的实际路径；`cd` 到目录不能省（脚本里用相对路径）。
