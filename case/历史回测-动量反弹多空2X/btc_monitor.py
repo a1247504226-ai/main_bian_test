@@ -385,7 +385,10 @@ def regime_long(bars, sig, ma):
     m = E.sma(c, int(ma))
     out = list(sig)
     for i in range(len(bars)):
-        if m[i] != m[i] or (sig[i] > 0 and c[i] <= m[i]):    # NaN 自检
+        # 与 E.regime_long 完全一致：只约束多头，NaN 区不能把空头一起清零（#100 的实盘侧漏修）
+        if sig[i] <= 0:
+            continue
+        if m[i] != m[i] or c[i] <= m[i]:    # NaN 自检 + 多头在均线下方 → 置 0
             out[i] = 0
     return out
 
@@ -673,7 +676,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
         "comp_qty": 0.0, "comp_notional": 0.0, "comp_mkt_value": 0.0,
         "comp_upnl": 0.0, "comp_mult": (comp_equity / base) if base else 0.0,
         "leg": ("—" if cur_sig == 0 else
-                ("合约 %d× %s%s" % (int(lev), E.MARGIN_CN,
+                ("合约 %g× %s%s" % (lev, E.MARGIN_CN,
                                     "（多头）" if cur_sig > 0 else "（空头）")
                  if (cur_sig < 0 or E.LONG_ON_FUT) else "现货")),
         "recent": recent[-3:],
@@ -1712,7 +1715,7 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
   %(regime_txt)s。<br>
   <b>止损规则</b>：%(stop_txt)s。<br>
   历史参考：%(first_month)s 至今（%(span_years).2f 年）胜率 %(win_rate).0f%%，盈亏比 %(pl_ratio).1f，最大回撤 %(mdd_txt)s，最长水下 %(uw_txt)s。<br>
-  双腿均按合约 %(lev)d× %(margin_cn)s 杠杆——杠杆只决定保证金占用与爆仓线，不决定仓位大小（仓位 = 权益 × 敞口，见上）；价格逆行 %(liqline).1f%% 即爆仓；空头历史最深逆行 %(adv_txt)s。<br>
+  双腿均按合约 %(lev)g× %(margin_cn)s 杠杆——杠杆只决定保证金占用与爆仓线，不决定仓位大小（仓位 = 权益 × 敞口，见上）；价格逆行 %(liqline).1f%% 即爆仓；空头历史最深逆行 %(adv_txt)s。<br>
   <b>本邮件是回测规则的机械信号，不构成投资建议。</b>加密资产波动极大，请自行判断并控制风险。
 </div>
 
@@ -1763,18 +1766,18 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
         "_expo_ref": (pos["expo"] or pos.get("ref_expo") or 0.0),
         "expocap": cfg["strategy"]["exposure_cap"],
         "vt_pct": float(cfg["strategy"]["vt"]) * 100.0,
-        "lev": int(float(cfg["binance"]["leverage"])),
+        "lev": float(cfg["binance"]["leverage"]),
         "margin_cn": E.MARGIN_CN,
         "liqline": 100.0 / float(cfg["binance"]["leverage"]),
         "regime_txt": regime_txt,
         "stop_txt": stop_txt,
-        "rule": (("多头合约 %d× %s杠杆 · 空头合约 %d× %s杠杆 · 仓位=权益×敞口（波动率目标，上限 %.2f×）· %s"
-                  % (int(float(cfg["binance"]["leverage"])), E.MARGIN_CN,
-                     int(float(cfg["binance"]["leverage"])), E.MARGIN_CN,
+        "rule": (("多头合约 %g× %s杠杆 · 空头合约 %g× %s杠杆 · 仓位=权益×敞口（波动率目标，上限 %.2f×）· %s"
+                  % (float(cfg["binance"]["leverage"]), E.MARGIN_CN,
+                     float(cfg["binance"]["leverage"]), E.MARGIN_CN,
                      float(cfg["strategy"]["exposure_cap"]), regime_txt))
                  if E.LONG_ON_FUT else
-                 ("多头走现货 · 空头走合约 %d× %s杠杆 · 仓位=权益×敞口（上限 %.2f×）· %s"
-                  % (int(float(cfg["binance"]["leverage"])), E.MARGIN_CN,
+                 ("多头走现货 · 空头走合约 %g× %s杠杆 · 仓位=权益×敞口（上限 %.2f×）· %s"
+                  % (float(cfg["binance"]["leverage"]), E.MARGIN_CN,
                      float(cfg["strategy"]["exposure_cap"]), regime_txt))),
         "closed_n": pos["closed_n"],
         "win_rate": pos["win_rate"] * 100.0,
@@ -2223,8 +2226,8 @@ def main():
     _reg_txt = ("+ SMA%d 只约束多头" % int(_rma)) if _rma else ""
     log("=" * 100)
     log(" BTC 日线趋势策略 · 每日检测")
-    log(" 唯一方案：双均线 %s %s + 空头 %d× %s（无现货）"
-        % (_ma_txt, _reg_txt, int(float(cfg["binance"]["leverage"])), E.MARGIN_CN))
+    log(" 唯一方案：双均线 %s %s + 空头 %g× %s（无现货）"
+        % (_ma_txt, _reg_txt, float(cfg["binance"]["leverage"]), E.MARGIN_CN))
     log("=" * 100)
     log("")
 
@@ -2317,9 +2320,13 @@ def main():
     log("      参数：双均线 EMA %d/%d" % (fast, slow))
     if rma:
         log("      趋势过滤：SMA%d 只约束多头（收盘价在均线下方时不开多、空头照做）" % int(rma))
-    if E.HALVING_BLACKOUT_START and E.HALVING_BLACKOUT_END:
+    # 门控必须与 E.halving_blackout() 完全一致：仅 0/0 关闭，或非法区间 (s0>=s1) 不生效。
+    # 旧写法 `if start and end` 在 start=0/end=30（合法：减半当日起禁多）时会静默关掉提醒。
+    _h0, _h1 = E.HALVING_BLACKOUT_START, E.HALVING_BLACKOUT_END
+    if not (_h0 == 0 and _h1 == 0) and 0 <= _h0 < _h1 <= 60:
         _hm = E.halving_months_since(bars[-1]["t"])
-        _h0, _h1 = E.HALVING_BLACKOUT_START, E.HALVING_BLACKOUT_END
+        _ss = float(cfg["strategy"].get("short_stop") or 0.0)
+        _ss_txt = ("空头 %g%% 止损照常" % (_ss * 100)) if _ss > 0 else "⚠ 当前未设空头止损（short_stop=0）"
         log("      减半周期：距最近减半 %.1f 个月（%d–%d 月禁多，空头照做）" % (_hm, _h0, _h1))
         # 邮件提醒（warnings 会渲染成醒目的橙色提示框；每天这根日线只发一封，不会刷屏）
         if _h0 <= _hm < _h1:
@@ -2328,15 +2335,15 @@ def main():
             warnings.append(
                 "⚠ 减半周期风险提醒（%s）：距最近减半 %.1f 个月，进入 %d–%d 月【大跌高发期】"
                 "（历史上 2018、2022 主跌段均在此窗口）→ <b>务必禁多，不主动抄底</b>。"
-                "可考虑做空，但<b>必须谨慎、等 EMA10/30 死叉出信号才开空</b>，不要提前反手裸空；"
-                "空头 5%% 止损照常。若此前持有多头，下次检测会按信号平掉（不是减半日强制平仓）。"
-                % (_tag, _hm, _h0, _h1))
+                "可考虑做空，但<b>必须谨慎、等 EMA%d/%d 死叉出信号才开空</b>，不要提前反手裸空；"
+                "%s。若此前持有多头，下次检测会按信号平掉（不是减半日强制平仓）。"
+                % (_tag, _hm, _h0, _h1, fast, slow, _ss_txt))
         elif 0 <= _hm < 1:
             warnings.append(
                 "⚠ 减半当月提醒：距最近减半 %.1f 个月。按现行规则减半月无特殊操作，"
-                "EMA10/30 + SMA50 + 空头 5%% 止损照常执行（实测减半月做空无 edge，不做反手）；"
+                "EMA%d/%d + SMA%d + %s 执行（实测减半月做空无 edge，不做反手）；"
                 "下一次【大跌高发期 / 禁多窗口】在减半后第 %d–%d 个月，届时务必禁多、谨慎等信号做空。"
-                % (_hm, _h0, _h1))
+                % (_hm, fast, slow, int(rma), _ss_txt, _h0, _h1))
         elif _h0 - 1 <= _hm < _h0:
             warnings.append(
                 "⚠ 减半周期预告：距最近减半 %.1f 个月，约 %.1f 个月后进入 %d–%d 月【大跌高发期 / 禁多窗口】"
@@ -2361,8 +2368,8 @@ def main():
                               next_bar=nb, since=_pf)
     _lev = float(cfg["binance"]["leverage"])
     log("      配置：%s（爆仓线 %+.1f%%）· 波动率目标 %.1f%% · 敞口上限 %.2f× · %s"
-        % ("双腿合约 %d× %s" % (int(_lev), E.MARGIN_CN) if E.LONG_ON_FUT
-           else "多头现货 · 空头合约 %d× %s" % (int(_lev), E.MARGIN_CN),
+        % ("双腿合约 %g× %s" % (_lev, E.MARGIN_CN) if E.LONG_ON_FUT
+           else "多头现货 · 空头合约 %g× %s" % (_lev, E.MARGIN_CN),
            100.0 / _lev, float(cfg["strategy"]["vt"]) * 100,
            float(cfg["strategy"]["exposure_cap"]),
            ("SMA%d 只约束多头" % int(rma)) if rma else "无均线过滤"))
@@ -2435,25 +2442,11 @@ def main():
         log("      仓位无变化")
     log("")
 
-    # 手动 --live 强制进场（pending 状态下显式要求下单）：视作「从这笔开始参与」——
-    # 否则 build_order_plan 仍走 pending 分支输出「本轮不参与」，与实际下单自相矛盾，
-    # 且 participating 不更新 → 下一轮记账仍把这笔当没发生。
-    # 只在「确实会真下单」时才翻转（enabled + live + 非滞后/错价），与 live_enabled 同一套条件。
-    _manual_enter = (pending and pos["dir"] != 0 and explicit_live and live
-                     and strict_bool(cfg["binance"].get("enabled"), "binance.enabled",
-                                     default=False)
-                     and not stale and not price_anomaly)
-    # 一旦出现「新的仓位」（方向翻转且非空仓），就是用户进场的第一笔：
-    # 从这一刻起开始按本金计入账户（此前那笔不算）。
-    if pending and pos["dir"] != 0 and (pos["dir"] != old or _manual_enter):
-        participating, pending = True, False
-        pos["pending"] = False
-        pos["now_equity"] = pos["base"] + pos["upnl"]
-        pos["now_mult"] = pos["now_equity"] / pos["base"] if pos["base"] else 1.0
-        # 记住参与起点：之后平掉的每一笔都要累计进账户，不能平仓当天退回本金
-        state["participate_from"] = pos["entry_date"]
-        log("      ▶ 从这笔开始参与：本金 %.0f USDT 已计入账户。" % pos["base"])
-        log("")
+    # 参与起点翻转放在 [6/6] 的 live_enabled 之后：手动 --live 强制进场只有在
+    # 「确实具备下单条件」（bnc 就绪、账户快照读到、非滞后/错价、enabled=true）时
+    # 才允许把 participating 落盘。否则 bnc=None / 读账户失败时误翻参与状态 →
+    # 实盘一笔没下，邮件却按这笔滚仓记账，且次日 _need_account=False 永不补开。
+    # 信号翻转本身（pos["dir"] != old）仍按邮件推演口径立即计入。
 
     # ---- 风控 ----
     log("[5/6] 风控检查")
@@ -2540,32 +2533,47 @@ def main():
         except Exception as e:
             log("      ✘ 读取币安账户失败：%s" % e)
             warnings.append("⚠ 读取币安账户失败（%s）→ 本次跳过仓位核对" % e)
-    if bnc is None:
-        orders = ["✘ 下单模块初始化失败，本次不下单（详见警告）"]
-        notes = []
-        block_live = True
-    elif not _need_account:
-        orders, notes = build_order_plan(pos, cfg, bnc, ref_price, no_account=True)
-        block_live = stale or price_anomaly
-    elif _acct_snap is None:
-        orders = ["✘ 读取账户失败，本次跳过仓位核对（详见警告）"]
-        notes = []
-        block_live = True
-    else:
-        orders, notes = build_order_plan(pos, cfg, bnc, ref_price, snap=_acct_snap)
-        block_live = stale or price_anomaly
     # ⚠ enabled 必须严格解析：bool("false")==True 会让「想关闭」变成「真下单」
     _enabled_ok = strict_bool(cfg["binance"].get("enabled"), "binance.enabled", default=False)
+    block_live = ((bnc is None) or (_need_account and _acct_snap is None)
+                  or stale or price_anomaly)
     # ⚠ 「尚未参与」时绝不自动下单 —— participate_from_next_trade=true 的语义是：
     #   当前这段历史行情不算你的（你没真持仓），要等【信号翻转】后按本金进场。
     #   以前这里漏了 pending 检查 → 邮件说「本轮不参与」，cron 却照常开仓，前后矛盾：
     #   用户看着邮件以为没下单，账户里却多了仓位。现在下单闸必须同时满足 not pending。
-    #   翻转判定在 [4/6] 那段（pos["dir"] != old → pending 置 False），到这儿已是最新值。
     #   ⚠ 只拦 cron 的 auto_live 自动路径；用户显式 --live（手动强制进场）不受此限。
     #   explicit_live 是命令行 --live 的原始标记，auto_live 置位的 live 不带它。
+    # ⚠ 手动 --live 强制进场的「参与起点」翻转必须在生成 orders 之前完成，且必须
+    #   先确认 bnc / 账户快照 / 非滞后错价 / enabled 全都就绪：否则账户读不到时
+    #   也会把 participating 落盘 → 实盘一笔没下，邮件却按这笔滚仓记账，
+    #   次日 _need_account=False 永不补开（与真实仓位永久分叉）。
+    _can_manual_enter = (_enabled_ok and bool(live) and not block_live
+                         and bnc is not None and _need_account
+                         and _acct_snap is not None and (not pending or explicit_live))
+    if pending and pos["dir"] != 0 and (pos["dir"] != old or _can_manual_enter):
+        participating, pending = True, False
+        pos["pending"] = False
+        pos["now_equity"] = pos["base"] + pos["upnl"]
+        pos["now_mult"] = pos["now_equity"] / pos["base"] if pos["base"] else 1.0
+        # 记住参与起点：之后平掉的每一笔都要累计进账户，不能平仓当天退回本金
+        state["participate_from"] = pos["entry_date"]
+        log("      ▶ 从这笔开始参与：本金 %.0f USDT 已计入账户。" % pos["base"])
+        log("")
+
+    if bnc is None:
+        orders = ["✘ 下单模块初始化失败，本次不下单（详见警告）"]
+        notes = []
+    elif not _need_account:
+        orders, notes = build_order_plan(pos, cfg, bnc, ref_price, no_account=True)
+    elif _acct_snap is None:
+        orders = ["✘ 读取账户失败，本次跳过仓位核对（详见警告）"]
+        notes = []
+    else:
+        orders, notes = build_order_plan(pos, cfg, bnc, ref_price, snap=_acct_snap)
     live_enabled = (_enabled_ok and bool(live) and not block_live and bnc is not None
                     and _need_account and _acct_snap is not None
                     and (not pending or explicit_live))
+
     if _enabled_ok and live and not _need_account:
         log("[6/6] 本轮无信号变化（也无需核对账户）→ 不查币安账户、不下单（省 API 权重）。")
     if _enabled_ok and live and pending and not explicit_live:
@@ -2599,12 +2607,14 @@ def main():
     # 减半禁多窗口：在「建议考虑做空」的提醒里补上参考保证金 / 止损价 / 爆仓价，
     # 方便判断开空要占多少保证金、留多少缓冲。真实金额只用真实账户权益，绝不拿推演本金算。
     _hm_now = (E.halving_months_since(bars[-1]["t"])
-               if (E.HALVING_BLACKOUT_START and E.HALVING_BLACKOUT_END) else -1.0)
-    if E.HALVING_BLACKOUT_START <= _hm_now < E.HALVING_BLACKOUT_END:
+               if not (_h0 == 0 and _h1 == 0) and 0 <= _h0 < _h1 <= 60 else -1.0)
+    if _h0 <= _hm_now < _h1:
         _lev = float(cfg["binance"].get("leverage", 2.0) or 2.0)
         _expo = float(pos.get("expo_now") or pos.get("expo") or 0.0)
         _sf = short_size_factor(_lev, _expo)
-        _ss = float(cfg["strategy"].get("short_stop", 0.05) or 0.05)
+        # 不能用 `or 0.05`：short_stop=0（显式关闭止损）会被当成 5%，
+        # 提醒里凭空报一个根本不会挂的止损价；改成 4% 时也会标成 5% 误导风控。
+        _ss = float(cfg["strategy"].get("short_stop") or 0.0)
         _spx = ref_price * (1.0 + _ss)
         _lpx = ref_price * (1.0 + 1.0 / max(_lev, 1.0))
         _ratio = _expo * _sf / max(_lev, 1.0)
@@ -2620,11 +2630,14 @@ def main():
             _money = ("本轮为省 API 权重未读账户：保证金 ≈ <b>真实权益 × 敞口 %.2f × 做空系数 %.2f ÷ %g×"
                       " ≈ 真实权益的 %.0f%%</b>，剩余缓冲 ≈ 权益的 %.0f%%（具体金额代入「真实账户」卡片权益）。"
                       % (_expo, _sf, _lev, _ratio * 100, (1.0 - _ratio) * 100))
+        _stop_txt = (("<b>%g%% 止损触发价 ≈ %.2f</b>（逆行 %g%% 市价买回）"
+                      % (_ss * 100, _spx, _ss * 100))
+                     if _ss > 0 else "<b>⚠ 当前未设空头止损（short_stop=0）</b>")
         warnings.append(
             "⚠ 做空参考保证金（按当前价 %.2f 估算，非下单指令）：%s"
-            "若此刻按该价开空，<b>5%% 止损触发价 ≈ %.2f</b>（逆行 %.0f%% 市价买回），"
+            "若此刻按该价开空，%s，"
             "<b>%g× 强平价 ≈ %.2f</b>（逆行 +%.0f%%）；已持仓请以「真实账户」卡片的实际成本价与止损价为准。"
-            % (ref_price, _money, _spx, _ss * 100, _lev, _lpx, 100.0 / max(_lev, 1.0)))
+            % (ref_price, _money, _stop_txt, _lev, _lpx, 100.0 / max(_lev, 1.0)))
 
     res = {
         "cfg": cfg, "bars": bars, "bar_date": fdate(bars[-1]["t"]),

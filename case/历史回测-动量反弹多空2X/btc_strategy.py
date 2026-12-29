@@ -243,8 +243,11 @@ def _apply_monitor_config():
         log("  ⚠ exposure_cap=%.2f > 1 但 long_leg=spot → 已自动改为合约多头"
             "（现货买不到超过权益的量）" % EXPOSURE_CAP)
     if LEVERAGE < EXPOSURE_CAP:
-        log("  ⚠ leverage=%.1f < exposure_cap=%.1f → 敞口会被保证金卡在 %.1f×，"
-            "请把 binance.leverage 提到 ≥ %.1f" % (LEVERAGE, EXPOSURE_CAP, LEVERAGE, EXPOSURE_CAP))
+        # 现行口径：杠杆固定整数 2×（强平线 −50% 不变），exposure_cap=2.5 只作计算上限，
+        # 回测保证金闸门与实盘 short_size_factor 都会把实际有效敞口截到杠杆上限。
+        log("  ℹ leverage=%g < exposure_cap=%g：敞口上限仅作计算参数，受 %g× 杠杆保证金限制，"
+            "回测有效敞口最高 %.2f×、实盘最高 %.2f×（short_size_factor）"
+            % (LEVERAGE, EXPOSURE_CAP, LEVERAGE, LEVERAGE, LEVERAGE * 0.99))
     CFG_SOURCE = "monitor_config.json（与每日检测同一口径）"
 
 
@@ -480,7 +483,7 @@ def regime_long(bars, sig, ma=None):
     挡掉「均线下方抄底做多」能明显削回撤；而空头本来就靠下跌赚钱，不该被均线挡住。
     实测「只约束空头」或「双向过滤」都比「只约束多头」差。
 
-    ma 为 0 / None / <=1 时不过滤（原样返回）。
+    ma 为 0 / <=1 时不过滤（原样返回）；None 表示跟随配置 REGIME_MA（默认 50）。
     """
     ma = REGIME_MA if ma is None else ma
     if not ma or int(ma) <= 1:
@@ -505,7 +508,9 @@ def halving_months_since(ts_ms):
     step = HALVING_EXTRAPOLATE_DAYS * DAY_MS
     while ts_ms >= dates[-1] + step:
         dates.append(dates[-1] + step)
-    h = max(x for x in dates if x <= ts_ms)
+    # 首次减半（2016-07-09）之前：max() 空序列会抛 ValueError 直接中断回测/检测。
+    # 返回负月数即可（不会落进 [start,end) 禁多窗口），也兼容补更早历史数据。
+    h = max((x for x in dates if x <= ts_ms), default=dates[0])
     return (ts_ms - h) / float(DAY_MS) / 30.44
 
 
@@ -1096,9 +1101,9 @@ def main():
                ["K线数量", n], ["样本年数", "%.2f" % years],
                ["本金USDT", "%.2f" % CAPITAL],
                ["信号", "双均线 EMA %d/%d（收盘确认，次日开盘成交）" % PRIMARY_SET],
-               ["多头腿", ("合约 %.0f× %s（付资金费）" % (LEVERAGE, MARGIN_CN)) if LONG_ON_FUT
+               ["多头腿", ("合约 %g× %s（付资金费）" % (LEVERAGE, MARGIN_CN)) if LONG_ON_FUT
                 else "现货（不付资金费）"],
-               ["空头腿", "合约 %.0f× %s" % (LEVERAGE, MARGIN_CN)],
+               ["空头腿", "合约 %g× %s" % (LEVERAGE, MARGIN_CN)],
                ["趋势过滤", "SMA%d 只约束多头" % REGIME_MA],
                ["波动率目标", "%.2f" % VT], ["敞口上限", "%.2f" % EXPOSURE_CAP],
                ["现货手续费", "%.4f" % SPOT_FEE], ["合约手续费", "%.4f" % FUT_FEE],
@@ -1308,14 +1313,18 @@ def main():
              ("爆仓线", 10, "right")]))
     hr("-")
     conf_rows = []
+    sig_sma_only = regime_long(bars, sig_raw, REGIME_MA)
     variants = [
-        ("关闭过滤 + 空头 %d×" % int(LEVERAGE), sig_raw, LEVERAGE),
-        ("SMA%d 只约束多头 + 空头 %d× ★当前" % (REGIME_MA, int(LEVERAGE)), sig, LEVERAGE),
+        ("关闭全部过滤 + 空头 %g×" % LEVERAGE, sig_raw, LEVERAGE),
     ]
+    if HALVING_BLACKOUT_START and HALVING_BLACKOUT_END:
+        variants.append(("仅 SMA%d（无减半禁多）+ 空头 %g×" % (REGIME_MA, LEVERAGE),
+                         sig_sma_only, LEVERAGE))
+    variants.append(("现行过滤 + 空头 %g× ★当前" % LEVERAGE, sig, LEVERAGE))
     for _L in (2.0, 3.0, 4.0, 5.0):
         if abs(_L - LEVERAGE) < 1e-9:
             continue                    # 当前杠杆已经在上面 ★ 那行了，别重复
-        variants.append(("SMA%d 只约束多头 + 空头 %d×" % (REGIME_MA, int(_L)), sig, _L))
+        variants.append(("现行过滤 + 空头 %g×" % _L, sig, _L))
     for label, sg, L in variants:
         rr = backtest_hybrid(bars, sg, capital=CAPITAL, L=L)
         ss = rr["stats"]
@@ -1332,7 +1341,8 @@ def main():
     log("  读法：名义仓位 = 权益 × 敞口，公式里没有杠杆 → 1×~4× 收益几乎完全相同，")
     log("        杠杆只决定保证金占用与爆仓线（价格逆行多少即爆）。5× 起开始爆仓、收益被削。")
     log("        1× 逐仓要占满 100% 保证金，实盘下单自动留 1% 缓冲（见 btc_monitor.py）。")
-    log("        「关闭过滤」那行用来说明 SMA%d 过滤到底带来了什么。" % REGIME_MA)
+    log("        「关闭全部过滤」= 同时关掉 SMA%d 与减半禁多；「仅 SMA%d」行单独看减半禁多带来的差别。"
+        % (REGIME_MA, REGIME_MA))
     write_csv("05_过滤与杠杆对比.csv",
               ["配置", "终值倍数", "年化", "最大回撤", "Calmar", "爆仓次数", "爆仓线"],
               conf_rows)
@@ -1374,7 +1384,8 @@ def main():
     log("【第 6 步】参数样本外检验（walk-forward，只用过去 5 年选参）")
     rets = {}
     for k in PARAM_SETS:
-        sg = regime_long(bars, sig_ema_cross(bars, k[0], k[1]), REGIME_MA)
+        # 必须与现行策略同口径（含减半禁多），否则样本外检验评估的是另一套策略。
+        sg = halving_blackout(bars, regime_long(bars, sig_ema_cross(bars, k[0], k[1]), REGIME_MA))
         rets[k] = daily_returns(backtest_hybrid(bars, sg, capital=CAPITAL, L=LEVERAGE)["equity"])
     ymap = yearly_map(bars)
     wf_eq, picks = walk_forward_equity(rets, PARAM_SETS, ymap, WARMUP, n, 5)

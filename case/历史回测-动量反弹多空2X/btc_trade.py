@@ -1173,6 +1173,12 @@ def config_problems(cfg):
     elif lev > 3:
         bad.append("binance.leverage=%.1f 超过 3×：多头爆仓线只差 %.0f%%，历史验证会被打到"
                    % (lev, 100.0 / lev))
+    elif abs(lev - round(lev)) > 1e-9:
+        # 币安 /fapi/v1/leverage 只接受整数杠杆；代码里的 int(lev) 会把 2.5 静默截成 2，
+        # 造成「配置/回测/邮件写 2.5、交易所实跑 2×、名义被 short_size_factor 压到 1.98×」
+        # 的三方分叉。写小数一律直接拦下，绝不静默截断。
+        bad.append("binance.leverage=%s 不是整数（币安只接受整数杠杆，会被 int() 截断成 %d×"
+                   "导致实盘与回测分叉）；请填整数 1/2/3" % (b.get("leverage"), int(lev)))
 
     # 敞口与杠杆：敞口上限 > 杠杆时开不出来，会被静默缩仓（实盘≠回测）
     try:
@@ -1343,7 +1349,7 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None,
         notes.append("账户权益 %.2f USDT × 敞口 %.2f× = 目标名义 %.2f USDT（今天进场，按此定仓）"
                      % (equity, expo, target_notional))
     if want_fut_dir != 0 and lev > 0:
-        notes.append("目标占用保证金 ≈ %.2f USDT（名义 ÷ %d×，占权益 %.0f%%）"
+        notes.append("目标占用保证金 ≈ %.2f USDT（名义 ÷ %g×，占权益 %.0f%%）"
                      % (target_notional / lev, lev,
                         (target_notional / lev / equity * 100) if equity else 0.0))
 
@@ -1565,12 +1571,12 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None,
                 want = float(fmt_qty(want, r_fut["step"]))
                 acts.append({"kind": "fut_setup", "market": "futures", "side": "-",
                              "qty": 0.0, "qty_str": "0", "notional": 0.0,
-                             "text": "设置 %s 为 %s %s %d×"
+                             "text": "设置 %s 为 %s %s %g×"
                                      % (bnc.symbol, b["margin_type"], E.MARGIN_CN, lev)})
                 acts.append({"kind": "fut_open", "market": "futures", "side": _side_open,
                              "qty": want, "qty_str": fmt_qty(want, r_fut["step"]),
                              "notional": want * price,
-                             "text": "开合约%s头 %s %s（市价%s，%s %d×，占用保证金 ≈ %.2f USDT）"
+                             "text": "开合约%s头 %s %s（市价%s，%s %g×，占用保证金 ≈ %.2f USDT）"
                                      % (_dtxt, _num(want), bnc.symbol,
                                         "买入" if _long else "卖出", E.MARGIN_CN, lev,
                                         want * price / lev)})
@@ -1594,7 +1600,7 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None,
                     # 只改杠杆，不动保证金模式 —— 有持仓时币安会拒绝改 marginType（-4168）
                     acts.append({"kind": "fut_leverage", "market": "futures", "side": "-",
                                  "qty": 0.0, "qty_str": "0", "notional": 0.0,
-                                 "text": "调整 %s 杠杆 %d× → %d×（保证金占用随之变化）"
+                                 "text": "调整 %s 杠杆 %d× → %g×（保证金占用随之变化）"
                                          % (bnc.symbol, _cur_lev, lev)})
                     # 改杠杆后现有仓位的保证金 = 现有名义 ÷ 新杠杆
                     proj_fut_avail = max(snap["fut_wallet"] - have * price / lev, 0.0)
@@ -1678,13 +1684,13 @@ def run_action(bnc, act, cfg):
         if kind == "fut_setup":
             bnc.set_margin_type(b["margin_type"])
             bnc.set_leverage(b["leverage"])
-            return True, "-", "已设置 %s %s %d×" % (b["margin_type"], E.MARGIN_CN,
-                                                     int(b["leverage"]))
+            return True, "-", "已设置 %s %s %g×" % (b["margin_type"], E.MARGIN_CN,
+                                                     float(b["leverage"]))
 
         if kind == "fut_leverage":
             # 只改杠杆。有持仓时不能改 marginType（币安 -4168），所以单独一条动作。
             bnc.set_leverage(b["leverage"])
-            return True, "-", "已把杠杆调到 %d×" % int(b["leverage"])
+            return True, "-", "已把杠杆调到 %g×" % float(b["leverage"])
 
         if kind in ("fut_close", "fut_reduce", "fut_add", "fut_open"):
             _ro = kind in ("fut_close", "fut_reduce")
@@ -2119,8 +2125,13 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         tst.pop("owned_pos", None)
         tst.pop("last_manual_guard", None)
 
-    def _sync_owned_registry(cur_snap):
-        """成功结束时登记/清档：有仓且止损就位 → 登记当前真实仓位；空仓 → 清档。"""
+    def _sync_owned_registry(cur_snap, keep_reentry=False):
+        """成功结束时登记/清档：有仓且止损就位 → 登记当前真实仓位；空仓 → 清档。
+
+        keep_reentry：击穿平仓后本轮没生成重进动作时，上层已写 `reentry_due=True`
+        要求下次运行补开；此时空仓清档不能顺手把这个标记清掉，否则次日 monitor
+        看不到待补开标志、不再查账户 → 实盘长期空仓（与引擎 immediate 重进背离）。
+        """
         if not live:
             return                      # 演练模式绝不改建档
         st = _step_size()
@@ -2134,7 +2145,8 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             tst.pop("manual_flat_dir", None)
         else:
             _clear_owned()
-            tst.pop("reentry_due", None)
+            if not keep_reentry:
+                tst.pop("reentry_due", None)
 
     def _sync_stop(snap):
         """
@@ -2437,7 +2449,8 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                     # 否则失败记录会永远挂着（--status 一直显示旧错误，且自动重试闸会天天触发）。
                     tst.pop("last_error", None)
                     # 持仓归属：仅「仓位已对齐 + 止损挂妥」后才登记建档；空仓则清档。
-                    _sync_owned_registry(snap)
+                    # 若刚写了 reentry_due（击穿平仓后本轮无法重进），必须保留该标记。
+                    _sync_owned_registry(snap, keep_reentry=bool(tst.get("reentry_due")))
                     save_trade_state(tst)
                     return True, rounds, snap
             else:
@@ -2795,6 +2808,13 @@ def main():
         M.log("")
         M.log("=" * 100)
         return 6
+    if testnet_override and bnc.testnet:
+        # 主网配置 + --testnet 时，让下游告警去重 key 与实际连接环境一致：
+        # 否则测试网失败会占掉 live|kind|bar 的 6 小时名额，吞掉主网真实告警。
+        # 只改内存副本，绝不落盘、不改交易所端点（端点已由 bnc 覆盖）。
+        cfg = dict(cfg)
+        cfg["binance"] = dict(cfg["binance"])
+        cfg["binance"]["use_testnet"] = True
 
     M.log("")
     M.log("【前置检查】")
@@ -2804,8 +2824,8 @@ def main():
     M.log("  %s 命令行 --live %s" % ("✔" if live_flag else "✘",
                                      "已加" if live_flag else "未加"))
     M.log("  连接目标：%s" % bnc.endpoint_label())
-    M.log("  杠杆：%d× %s · %s（下单量系数随敞口变化）"
-          % (int(b["leverage"]), E.MARGIN_CN,
+    M.log("  杠杆：%g× %s · %s（下单量系数随敞口变化）"
+          % (float(b["leverage"]), E.MARGIN_CN,
              "双腿均走合约" if E.LONG_ON_FUT else "多头现货 / 空头合约"))
     M.log("  波动率目标 %.1f%% · 敞口上限 %.2f×"
           % (float(st["vt"]) * 100, float(st["exposure_cap"])))
