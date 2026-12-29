@@ -1180,16 +1180,15 @@ def config_problems(cfg):
         bad.append("binance.leverage=%s 不是整数（币安只接受整数杠杆，会被 int() 截断成 %d×"
                    "导致实盘与回测分叉）；请填整数 1/2/3" % (b.get("leverage"), int(lev)))
 
-    # 敞口与杠杆：敞口上限 > 杠杆时开不出来，会被静默缩仓（实盘≠回测）
+    # 敞口上限：必须 > 0；允许 exposure_cap > leverage（第34轮统一口径：
+    # cap 仅作计算上限，回测保证金闸门与实盘 short_size_factor 都会把有效敞口截到杠杆上限，
+    # 两边同口径、不再静默分叉。旧版把 cap>lev 当错误拦下，会把 lev=2/cap=2.5 挡在下单门外）。
     try:
         cap = float(s.get("exposure_cap"))
     except Exception:
         cap = 0.0
     if cap <= 0:
         bad.append("strategy.exposure_cap 必须 > 0（当前 %s）" % s.get("exposure_cap"))
-    elif cap > lev > 0:
-        bad.append("exposure_cap=%.2f > leverage=%.1f：敞口会被保证金卡在 %.1f×，"
-                   "实盘与回测不一致（请提高杠杆或降低敞口）" % (cap, lev, lev))
 
     # 空头止损：0/负数 = 裸奔，必须显式确认才允许
     try:
