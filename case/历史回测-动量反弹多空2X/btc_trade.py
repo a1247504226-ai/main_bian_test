@@ -1586,23 +1586,25 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None,
             # 已有同向合约仓位：只在明显偏离时调整
             have = abs(have_fut)
             diff = target_fut_qty - have
+            # ⚠ 杠杆对齐必须独立于「仓位是否要调」：resize_on_drift=false 时
+            #   target_fut_qty=have、diff=0，会直接走「不动」分支；若只把改杠杆写在
+            #   diff>0 分支里，配置从 2× 升到 3× 后交易所杠杆会一直滞留 2×，
+            #   保证金占用 ~99% 而非 83.3%，与回测/邮件分叉（#161）。
+            _cur_lev = int(snap.get("fut_lev") or 0)
+            if _cur_lev and _cur_lev != lev:
+                # 只改杠杆，不动保证金模式 —— 有持仓时币安会拒绝改 marginType（-4168）
+                acts.append({"kind": "fut_leverage", "market": "futures", "side": "-",
+                             "qty": 0.0, "qty_str": "0", "notional": 0.0,
+                             "text": "调整 %s 杠杆 %d× → %g×（保证金占用随之变化）"
+                                     % (bnc.symbol, _cur_lev, lev)})
+                # 改杠杆后现有仓位的保证金 = 现有名义 ÷ 新杠杆
+                proj_fut_avail = max(snap["fut_wallet"] - have * price / lev, 0.0)
             if abs(diff) * price < max(target_notional * tol, r_fut["min_notional"],
                                        min_notional_cfg):
                 notes.append("合约%s头 %s 已接近目标 %s，不动。"
                              % (_dtxt, _num(have), _num(target_fut_qty)))
             elif diff > 0:
-                # 加仓：先确认杠杆对，再确认钱够。
-                # ⚠ 改杠杆会改变保证金占用：1× 满仓的仓位改成 2× 会释放一半保证金，
-                #   不先改就直接加仓，会因「保证金不足」被拒单。
-                _cur_lev = int(snap.get("fut_lev") or 0)
-                if _cur_lev and _cur_lev != lev:
-                    # 只改杠杆，不动保证金模式 —— 有持仓时币安会拒绝改 marginType（-4168）
-                    acts.append({"kind": "fut_leverage", "market": "futures", "side": "-",
-                                 "qty": 0.0, "qty_str": "0", "notional": 0.0,
-                                 "text": "调整 %s 杠杆 %d× → %g×（保证金占用随之变化）"
-                                         % (bnc.symbol, _cur_lev, lev)})
-                    # 改杠杆后现有仓位的保证金 = 现有名义 ÷ 新杠杆
-                    proj_fut_avail = max(snap["fut_wallet"] - have * price / lev, 0.0)
+                # 加仓：先确认杠杆对（上面已加 fut_leverage 动作），再确认钱够。
                 need_m = (diff * price) / lev / (1.0 - fee_buffer)
                 if proj_fut_avail < need_m and proj_spot_usdt > 0:
                     if getattr(bnc, "testnet", False):

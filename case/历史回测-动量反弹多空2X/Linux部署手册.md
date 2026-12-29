@@ -306,7 +306,7 @@ bash install.sh --uninstall
 | 1 | `python3 btc_trade.py --status` | 能读到账户；连接目标显示**主网**；无持仓无挂单时 CROSSED |
 | 2 | **`bash daily_check.sh`（不带 --no-mail）** | **真的收到一封邮件**；信号/收盘价正常，配置闸没报警 |
 | 3 | `bash daily_check.sh --no-mail` | 自检通过（退出码 0），邮件没重复发 |
-| 4 | `bash place_order.sh`（演练后输入 Y） | 开仓成功，日志显示「已设置 CROSSED 全仓 2×」 |
+| 4 | `bash place_order.sh`（演练后输入 Y） | 开仓成功，日志显示「已设置 CROSSED 全仓 3×」 |
 | 5 | `python3 btc_trade.py --status` | 有持仓、**已挂止损单 1 张**，触发价 = 成本 ×1.05 |
 | 6 | 再跑一次 `bash place_order.sh` | 「已对齐，无需操作」，**不重复开仓** |
 | 7 | 币安 App 手动平掉一半 | 再跑 → 「持仓期间不调仓」，不动 |
@@ -416,7 +416,7 @@ sed -i 's/\r$//' btc_monitor.py btc_strategy.py btc_trade.py
 或临时把其中一台改成 `--no-mail` 观察。确认清楚再开自动下单。
 
 **万一已经双开了**：立刻把两台的 `auto_live` 都改 false 停手，
-到币安 App 核对实际持仓，`--status` 看仓位是否是策略目标的 2 倍；
+到币安 App 核对实际持仓，`--status` 看仓位是否接近策略目标的 2.5 倍（随波动率浮动，上限 2.5×）；
 多出来的部分手动平掉，对齐到策略目标后再重新只开一台。
 
 - 机器时间要准（NTP）：日线按 UTC 00:00 收盘，机器时间偏了会导致信号错日。

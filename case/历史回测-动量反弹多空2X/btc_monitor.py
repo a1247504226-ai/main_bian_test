@@ -106,7 +106,7 @@ DEFAULT_CFG = {
         "sender": "", "password": "", "to": [],
         "server": "smtp.163.com", "port": 465, "use_ssl": True,
         "max_retries": 3,
-        "strategy_label": "BTC动量策略 · SMA50过滤 双腿合约 2×杠杆全仓（仓位浮动）",
+        "strategy_label": "BTC动量策略 · SMA50过滤 双腿合约 3×杠杆全仓（仓位浮动）",
         # 邮件标题的短标签：标题刻意做短，避免 QQ 邮箱等客户端截断关键信息。
         # 想改标题前缀就改这里（如 "BTC策略"）；完整策略名仍由 strategy_label 显示在正文。
         "subject_tag": "BTC",
@@ -121,7 +121,7 @@ DEFAULT_CFG = {
         # ⚠ 这些默认值必须与当前交付策略口径一致（3× 全仓双腿合约），
         #   否则误删配置文件后全新安装会生成另一套策略：邮件按全仓2×写、
         #   实际演练却按逐仓1×跑，用户完全看不出口径变了。
-        "symbol": "BTCUSDT", "leverage": 2, "margin_type": "CROSSED",
+        "symbol": "BTCUSDT", "leverage": 3, "margin_type": "CROSSED",
         "auto_live": False, "auto_stop_order": True,
         "stop_working_type": "MARK_PRICE",
         "min_notional_usdt": 20.0,
@@ -134,7 +134,9 @@ DEFAULT_CFG = {
         "proxy": "",
     },
     "strategy": {
-        "symbol": "BTCUSDT", "vt": 0.06, "exposure_cap": 2.0, "atr_n": 14,
+        "symbol": "BTCUSDT", "vt": 0.06, "exposure_cap": 2.5, "atr_n": 10,
+        # 减半后 17–30 月禁多（只禁多不反手，空头照做）；0/0 关闭
+        "halving_long_blackout_start": 17, "halving_long_blackout_end": 30,
         # 多头载体：btc_strategy 读的是 strategy.long_leg（以前默认值错放在
         # binance 段里 → 配置缺字段时改了也没人认）。
         "long_leg": "fut",
@@ -197,6 +199,19 @@ def crossed_liq_pct(cfg, expo=None):
     if nom <= 0:
         return 1.0 / lev
     return (1.0 - nom * MMR) / nom
+
+
+def is_crossed(cfg):
+    return str(((cfg or {}).get("binance") or {}).get("margin_type") or "CROSSED").upper() == "CROSSED"
+
+
+def liq_dual_txt(cfg, expo=None, direction=""):
+    """全仓实际强平线说明；逐仓 ISOLATED 模式返回空串，避免同句混用两套口径。"""
+    if not is_crossed(cfg):
+        return ""
+    _dir_part = (direction + " ") if direction else ""
+    return ("CROSSED 全仓实际约 %s%.1f%%（全仓由名义倍数决定，未占用余额也能扛亏）"
+            % (_dir_part, crossed_liq_pct(cfg, expo) * 100))
 
 
 # ==============================================================================
@@ -1530,14 +1545,15 @@ def build_mail_html(res):
         _mv = abs(r["liq_px"] / _epx - 1) * 100 if _epx else 0.0
         # 用 += 而不是 =，否则「参与状态」那行会被覆盖掉（空头 + 未参与时会丢）
         _dir_cn = "下跌" if r.get("kind") == "long" else "上涨"
+        # 当前持仓的实际名义倍数决定全仓强平线（不是 cap 上限）；逐仓模式不显示全仓口径
+        _cross_txt = liq_dual_txt(cfg, pos.get("expo_now") or pos.get("expo"), _dir_cn)
         extra += ('<tr><td style="padding:4px 0;color:%s">爆仓价 / 安全余量</td>'
                   '<td style="padding:4px 0">%.2f USDT / <b>%.2f pp</b>'
                   '<div style="font-size:11px;font-weight:400;color:#8a9aab;margin-top:3px;line-height:1.5">'
-                  '价格%s %.1f%% 触逐仓保守线（%d× %s）；'
-                  'CROSSED 全仓实际约 %s %.1f%%（全仓由名义倍数决定，未占用余额也能扛亏）</div></td></tr>'
+                  '价格%s %.1f%% 触逐仓保守线（%d× %s）%s</div></td></tr>'
                   % (C_MUTED, r["liq_px"], r["margin"] * 100,
                      _dir_cn, _mv, int(r["lev"]), E.MARGIN_CN,
-                     _dir_cn, crossed_liq_pct(cfg) * 100))
+                     ("；" + _cross_txt) if _cross_txt else ""))
     if pos["dir"] != 0 and pos.get("margin"):
         _acc_ref = pos.get("acc") or pos["base"] or 0.0
         extra += ('<tr><td style="padding:4px 0;color:%s">占用保证金</td>'
@@ -1739,7 +1755,7 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
   %(regime_txt)s。<br>
   <b>止损规则</b>：%(stop_txt)s。<br>
   历史参考：%(first_month)s 至今（%(span_years).2f 年）胜率 %(win_rate).0f%%，盈亏比 %(pl_ratio).1f，最大回撤 %(mdd_txt)s，最长水下 %(uw_txt)s。<br>
-  双腿均按合约 %(lev)g× %(margin_cn)s 杠杆——杠杆只决定保证金占用与逐仓保守爆仓线，不决定仓位大小（仓位 = 权益 × 敞口，见上）；价格逆行 %(liqline).1f%% 触逐仓保守线，CROSSED 全仓实际约 %(cross_liq).1f%%（全仓由名义倍数决定）；空头历史最深逆行 %(adv_txt)s。<br>
+  双腿均按合约 %(lev)g× %(margin_cn)s 杠杆——杠杆只决定保证金占用与逐仓保守爆仓线，不决定仓位大小（仓位 = 权益 × 敞口，见上）；价格逆行 %(liqline).1f%% 触逐仓保守线；%(cross_note)s空头历史最深逆行 %(adv_txt)s。<br>
   <b>本邮件是回测规则的机械信号，不构成投资建议。</b>加密资产波动极大，请自行判断并控制风险。
 </div>
 
@@ -1793,7 +1809,8 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
         "lev": float(cfg["binance"]["leverage"]),
         "margin_cn": E.MARGIN_CN,
         "liqline": 100.0 / float(cfg["binance"]["leverage"]),
-        "cross_liq": crossed_liq_pct(cfg) * 100.0,
+        "cross_note": (("CROSSED 全仓实际约 %.1f%%（满仓名义上限下，全仓由名义倍数决定）；"
+                        % (crossed_liq_pct(cfg) * 100.0)) if is_crossed(cfg) else ""),
         "regime_txt": regime_txt,
         "stop_txt": stop_txt,
         "rule": (("多头合约 %g× %s杠杆 · 空头合约 %g× %s杠杆 · 仓位=权益×敞口（波动率目标，上限 %.2f×）· %s"
@@ -2175,6 +2192,14 @@ def main():
     # 「--testnet --live 以为在练手、实际连主网真下单」—— 和 use_testnet 的 strict_bool
     # 修复同属环境误判，必须在此覆盖。None = 用配置值。
     testnet_override = True if "--testnet" in argv else None
+    if testnet_override:
+        # 主网配置 + --testnet 时，必须同步内存覆盖 cfg（与 btc_trade.main 一致）：
+        # 否则 bnc 连测试网，但邮件横幅误标「实盘主网」、send_trade_alert 用
+        # live|kind|bar 去重键吞掉主网真实告警、_fut_tick 查错 exchange_rules 缓存键。
+        # 只改内存副本，绝不落盘。
+        cfg = dict(cfg)
+        cfg["binance"] = dict(cfg["binance"])
+        cfg["binance"]["use_testnet"] = True
     json_out = None
     if "--json" in argv:
         try:
@@ -2500,8 +2525,10 @@ def main():
             log("      止损价 %.2f（逆行 %.0f%% 市价买回）—— 比爆仓价 %.2f 低 %.2f%%"
                 % (pos["stop_px"], pos["short_stop"] * 100, _liq,
                    (_liq / pos["stop_px"] - 1) * 100))
-        log("      距 %d× 逐仓保守爆仓线还有 %.2f pp（CROSSED 全仓实际约 %.1f%% 逆行）%s"
-            % (int(sr["lev"]), sr["margin"] * 100, crossed_liq_pct(cfg) * 100,
+        _cross_log = liq_dual_txt(cfg, pos.get("expo_now") or pos.get("expo"))
+        log("      距 %d× 逐仓保守爆仓线还有 %.2f pp%s%s"
+            % (int(sr["lev"]), sr["margin"] * 100,
+               ("；" + _cross_log) if _cross_log else "",
                "  ← 余量不足！" if sr["margin"] < 0.05 else ""))
         if sr["margin"] < 0.05:
             warnings.append("%s腿距爆仓线仅 %.2f pp，请检查杠杆是否超过 %d×。"
@@ -2661,10 +2688,10 @@ def main():
         warnings.append(
             "⚠ 做空参考保证金（按当前价 %.2f 估算，非下单指令）：%s"
             "若此刻按该价开空，%s，"
-            "<b>%g× 逐仓保守强平价 ≈ %.2f</b>（逆行 +%.0f%%；CROSSED 全仓实际约 +%.1f%%）；"
+            "<b>%g× 逐仓保守强平价 ≈ %.2f</b>（逆行 +%.0f%%）%s；"
             "已持仓请以「真实账户」卡片的实际成本价与止损价为准。"
             % (ref_price, _money, _stop_txt, _lev, _lpx, 100.0 / max(_lev, 1.0),
-               crossed_liq_pct(cfg) * 100))
+               ("；" + liq_dual_txt(cfg, _expo, "上涨")) if is_crossed(cfg) else ""))
 
     res = {
         "cfg": cfg, "bars": bars, "bar_date": fdate(bars[-1]["t"]),
