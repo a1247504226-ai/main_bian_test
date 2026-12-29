@@ -1216,14 +1216,14 @@ def config_problems(cfg):
     if an < 1:
         bad.append("strategy.atr_n 必须是 >= 1 的整数（当前 %s）" % s.get("atr_n"))
 
-    # 账户级极端兜底：0=关闭，其余必须 0 < x < 1
+    # 多头保证金亏损保护：0=关闭，其余必须 0 < x < 1（价格逆行阈值 = x / leverage）
     try:
-        dds = float(s.get("equity_dd_stop", 0.5))
+        mls = float(s.get("margin_loss_stop", 0.6))
     except (TypeError, ValueError):
-        dds = -1.0
-    if not (0 <= dds < 1):
-        bad.append("strategy.equity_dd_stop=%s 非法：须为 0（关闭）或 0~1 之间的回撤比例"
-                   % s.get("equity_dd_stop"))
+        mls = -1.0
+    if not (0 <= mls < 1):
+        bad.append("strategy.margin_loss_stop=%s 非法：须为 0（关闭）或 0~1 之间的保证金亏损比例"
+                   % s.get("margin_loss_stop"))
 
     # 保证金占用比例：1.0 会被 clamp 到 0.999，这里直接提示配置错误
     try:
@@ -1242,41 +1242,47 @@ def target_of(cfg, bars, sig):
     return int(sig[-1]), float(expo), float(dvol)
 
 
-def equity_dd_guard(cfg, tst, eq, target_dir):
-    """账户级极端兜底（与回测引擎 backtest_hybrid 同口径，纯状态判断、零额外 API）。
+def margin_loss_guard(cfg, tst, snap, target_dir):
+    """多头保证金亏损保护（与回测引擎 backtest_hybrid 同口径，零额外 API）。
 
-    strategy.equity_dd_stop：权益距历史峰值回撤 >= 该比例时强制清仓，并锁仓直到
-    下次信号翻转（sig != 触发时方向）才恢复开仓。0 = 关闭。
-    峰值与锁定状态持久化在 trade_state.json，防快照回滚/重启丢失。
-    返回 (eff_dir, changed, peak, locked, locked_sig, note)。
+    strategy.margin_loss_stop：保证金亏损 >= 该比例即清仓，并锁仓直到下次信号翻转
+    （sig != 触发时方向）才恢复开仓。0 = 关闭。
+    价格逆行阈值 = margin_loss_stop / 杠杆（60% / 3× = 20%，早于逐仓强平 33.3%）。
+    锁定状态持久化在 trade_state.json，防快照回滚/重启丢失。
+    返回 (eff_dir, changed, locked, locked_sig, note)。
     """
     try:
-        dd_stop = float((cfg.get("strategy") or {}).get("equity_dd_stop", 0.5))
+        ml = float((cfg.get("strategy") or {}).get("margin_loss_stop", 0.6))
+        lev = max(float((cfg.get("binance") or {}).get("leverage") or 1.0), 1.0)
     except (TypeError, ValueError):
-        dd_stop = 0.5
-    eq = to_float(eq, 0.0)
+        return int(target_dir), False, False, 0, ""
     td = int(target_dir)
-    if not (0 < dd_stop < 1):
-        return td, False, eq, False, 0, ""
-    peak = max(to_float(tst.get("equity_peak"), 0.0), eq)
-    locked = bool(tst.get("dd_locked"))
-    lsig = int(to_float(tst.get("dd_locked_sig"), 0))
+    if not (0 < ml < 1):
+        return td, False, False, 0, ""
+    locked = bool(tst.get("margin_locked"))
+    lsig = int(to_float(tst.get("margin_locked_sig"), 0))
     note = ""
     if locked:
         if td != lsig:
             locked, lsig = False, 0
-            note = "账户回撤兜底已解锁（信号翻转），恢复正常开仓"
+            note = "保证金亏损保护已解锁（信号翻转），恢复正常开仓"
         else:
             td = 0
-            note = ("账户回撤兜底锁定中：保持空仓，等下次信号翻转再开仓"
-                    "（峰值 %.2f，当前 %.2f，回撤 %.1f%%）"
-                    % (peak, eq, (1.0 - eq / peak) * 100 if peak else 0.0))
-    elif peak > 0 and eq <= peak * (1.0 - dd_stop):
-        locked, lsig, td = True, td, 0
-        note = ("⚠ 触发账户级回撤兜底：权益 %.2f USDT 距历史峰值 %.2f USDT 回撤 %.1f%%"
-                " ≥ %.0f%%，已强制清仓并暂停开仓，等下次信号翻转"
-                % (eq, peak, (1.0 - eq / peak) * 100, dd_stop * 100))
-    return td, (td != int(target_dir)), peak, locked, lsig, note
+            note = "保证金亏损保护锁定中：保持空仓，等下次信号翻转再开仓"
+    else:
+        amt = to_float(snap.get("fut_amt"), 0.0)
+        ep = to_float(snap.get("fut_entry"), 0.0)
+        mk = to_float(snap.get("fut_mark"), 0.0)
+        if amt > 0 and ep > 0 and mk > 0:
+            adv = 1.0 - mk / ep                    # 价格逆行
+            mloss = adv * lev                      # 保证金亏损比例
+            if mloss >= ml - 1e-9:      # 浮点容差：1-40000/50000 的 3 倍会略小于 0.6
+                locked, lsig, td = True, td, 0
+                note = ("⚠ 触发多头保证金亏损保护：成本 %.2f、现价 %.2f，价格逆行 %.2f%%，"
+                        "保证金亏 %.1f%% ≥ %.0f%%（阈值逆行 %.2f%%），"
+                        "已强制清仓并暂停开仓，等下次信号翻转"
+                        % (ep, mk, adv * 100, mloss * 100, ml * 100, ml / lev * 100))
+    return td, (td != int(target_dir)), locked, lsig, note
 
 
 # ==============================================================================
@@ -2296,21 +2302,20 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             save_trade_state(tst)
             return False, rounds + [{"round": rd, "actions": [],
                                      "notes": ["第 %d 轮读账户失败：%s" % (rd, e)]}], snap
-        # 账户级极端兜底（仅实盘生效，复用本轮已读的 snap、零额外 API 请求）：
-        # 权益距历史峰值回撤 >= equity_dd_stop 时强制清仓、锁仓到信号翻转。
+        # 多头保证金亏损保护（仅实盘生效，复用本轮已读 snap、零额外 API 请求）：
+        # 保证金亏 >= margin_loss_stop（价格逆行 = 阈值 / 杠杆）时强制清仓、锁到信号翻转。
         if rd == 1 and live:
-            _td, _chg, _peak, _lk, _lsig, _note = equity_dd_guard(
-                cfg, tst, snap["equity"], target_dir)
-            tst["equity_peak"], tst["dd_locked"], tst["dd_locked_sig"] = _peak, _lk, _lsig
+            _td, _chg, _lk, _lsig, _note = margin_loss_guard(cfg, tst, snap, target_dir)
+            tst["margin_locked"], tst["margin_locked_sig"] = _lk, _lsig
             if _chg:
                 target_dir = _td
                 M.log("      " + _note)
-                log_rows.append([M.fdt(), bar_date, sig_label, "dd_guard", "futures", "-",
+                log_rows.append([M.fdt(), bar_date, sig_label, "ml_guard", "futures", "-",
                                  "-", "%.2f" % price, "0.00", "-", "WARN" if _lk else "OK",
                                  _note])
                 save_trade_state(tst)
                 if _lk:
-                    send_trade_alert(cfg, "equity_dd_guard", "账户回撤兜底已触发（已清仓）",
+                    send_trade_alert(cfg, "margin_loss_guard", "多头保证金亏损保护已触发（已清仓）",
                                      [_note,
                                       "信号翻转前程序不会重新开仓；请核实账户与行情后按需处理。"],
                                      bar_date, level="warn")
