@@ -220,7 +220,7 @@ bash install.sh --uninstall
 ```bash
 python3 - <<'PY'
 import datetime
-utc = datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=2, second=0, microsecond=0)
+utc = datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=1, second=0, microsecond=0)
 print("cron 应写：", utc.astimezone().strftime("%M %H") , "（分 时）", utc.astimezone().strftime("%Z"))
 PY
 ```
@@ -238,7 +238,7 @@ crontab -e
 ```
 
 > 把 `/usr/bin/python3` 换成 `which python3` 的实际路径；`cd` 到目录不能省（脚本里用相对路径）。
-> 如果机器是 UTC 时区，这行应写成 `2 0 * * *`。
+> 如果机器是 UTC 时区，这行应写成 `1 0 * * *`。
 
 确认写进去了：
 

@@ -1527,8 +1527,9 @@ def main():
 
     # ---------------- 8. 无前视自检 ----------------
     log("【第 8 步】无前视自检（绕开引擎独立重放）")
-    log("  重放口径：%s" % ("含空头止损 %.0f%%（独立实现）" % (SHORT_STOP * 100)
-                          if SHORT_STOP else "无止损"))
+    log("  重放口径：空头止损 %s + 多头止损 %s（独立实现）"
+        % ("%.0f%%" % (SHORT_STOP * 100) if SHORT_STOP else "关闭",
+           ("%.0f%%（触发后锁仓等信号翻转）" % (LONG_STOP * 100)) if LONG_STOP else "关闭"))
     aeq, atr_tr = audit_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE)
     max_rel, diff_i = 0.0, -1
     for i in range(n):

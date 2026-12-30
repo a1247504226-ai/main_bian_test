@@ -828,13 +828,18 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     # （引擎的净值已含开仓手续费，而浮盈是「现在平掉能拿到多少」，两者差一个平仓成本）
     out["comp_realized"] = comp_equity - base - comp_upnl
 
-    # ---- 空头止损价（多头逆行止损见邮件 stop_txt，实盘走 Algo SELL closePosition 单）----
+    # ---- 双向止损价（第44轮补齐多头：实盘走 Algo SELL closePosition，触发价 = 成本×(1-long_stop)）----
     # 止损基准是「含滑点的成本价」，和你实际成交价一致；
-    # 价格涨到 entry × (1 + short_stop) 就市价买回平仓。
+    # 空头涨到 entry × (1 + short_stop) 市价买回；多头跌到 entry × (1 − long_stop) 市价卖出。
     _ss = float(st.get("short_stop") or 0.0)
+    _ls = float(st.get("long_stop") or 0.0)
     out["short_stop"] = _ss
+    out["long_stop"] = _ls
     if cur_sig < 0 and _ss > 0 and entry_px > 0:
         out["stop_px"] = entry_px * (1.0 + _ss)
+        out["stop_pct"] = (out["stop_px"] / px_now - 1.0) if px_now > 0 else 0.0
+    elif cur_sig > 0 and _ls > 0 and entry_px > 0:
+        out["stop_px"] = entry_px * (1.0 - _ls)
         out["stop_pct"] = (out["stop_px"] / px_now - 1.0) if px_now > 0 else 0.0
 
     # ---- 爆仓线（只有合约腿才有；现货多头不存在爆仓）----
@@ -932,10 +937,14 @@ def _trade_state_needs_account(tst):
     脚本判定你手动平了仓」的唯一标记 —— 漏掉它，手动平仓之后 monitor 就不再查账户：
     真实仓位被改过（手动重开 / 手动加仓 / 手动撤掉止损单）完全看不见，
     止损单也没人核对 → 仓位裸奔；邮件里的「真实账户」卡还会停留在上一次的缓存。
+    2026-12-30 第44轮修：补上 long_stop_locked。多头 Algo 止损触发后 owned_pos /
+    reentry_due / manual_flat_dir 全清，若信号未翻转则 _need_account=False →
+    不查账户、不跑 long_stop_lock_guard、邮件仍显示旧持仓，锁仓状态无法正确推进。
     """
     t = tst or {}
     return bool(t.get("last_error") or t.get("owned_pos") or t.get("last_manual_guard")
-                or t.get("reentry_due") or t.get("manual_flat_dir"))
+                or t.get("reentry_due") or t.get("manual_flat_dir")
+                or t.get("long_stop_locked"))
 
 
 def _merge_state_for_skip(state, disk, bar_date):
@@ -956,18 +965,19 @@ def _merge_state_for_skip(state, disk, bar_date):
     return merged
 
 
-def _stop_trigger_price(entry, ss, tick=0.0):
+def _stop_trigger_price(entry, ss, tick=0.0, side="short"):
     """止损触发价：**与 btc_trade.sync_stop_order 完全同一算法**
-    （实盘成本价 × (1 + 止损比例)，再向上取整到 tickSize —— 差一档就挂不上）。
+    空头：实盘成本价 × (1 + short_stop) 向上取整到 tickSize；
+    多头：实盘成本价 × (1 − long_stop) 向下取整到 tickSize（第44轮补齐双向）。
     邮件里写的价格必须和交易所真正挂着的那张单是同一个数，否则手动挂单会挂错价。"""
     try:
         e = float(entry or 0.0)
         if e <= 0:
             return 0.0
-        want = e * (1.0 + float(ss or 0.0))
+        want = e * (1.0 + float(ss or 0.0)) if side == "short" else e * (1.0 - float(ss or 0.0))
         t = float(tick or 0.0)
         if t > 0:
-            want = math.ceil(want / t) * t
+            want = (math.ceil(want / t) if side == "short" else math.floor(want / t)) * t
         return want
     except Exception:
         return 0.0
@@ -1039,12 +1049,19 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
                               pct(pos["upnl_pct"])))
             actions.append("应持 %.6f BTC（名义 %.2f USDT，敞口 %.2f×）"
                            % (pos["qty"], pos["notional"], pos["expo"]))
-            if sig < 0 and pos.get("stop_px"):
-                actions.append("【要挂的止损单】方向：买入平空 · 触发价 %.2f · 类型：止损市价单"
-                               "（成本价 %.2f × %.2f = %.2f，即逆行 %.0f%%）"
-                               % (pos["stop_px"], pos["entry_px"],
-                                  1.0 + pos["short_stop"], pos["stop_px"],
-                                  pos["short_stop"] * 100.0))
+            if pos.get("stop_px"):
+                if sig < 0:
+                    actions.append("【要挂的止损单】方向：买入平空 · 触发价 %.2f · 类型：止损市价单"
+                                   "（成本价 %.2f × %.2f = %.2f，即逆行 %.0f%%）"
+                                   % (pos["stop_px"], pos["entry_px"],
+                                      1.0 + pos["short_stop"], pos["stop_px"],
+                                      pos["short_stop"] * 100.0))
+                else:
+                    actions.append("【要挂的止损单】方向：卖出平多 · 触发价 %.2f · 类型：止损市价单"
+                                   "（成本价 %.2f × %.2f = %.2f，即逆行 %.0f%%，等信号翻转再开）"
+                                   % (pos["stop_px"], pos["entry_px"],
+                                      1.0 - pos["long_stop"], pos["stop_px"],
+                                      pos["long_stop"] * 100.0))
         return actions, notes
 
     if no_account:
@@ -1103,19 +1120,19 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
     #   加仓（--rebalance）后交易所的成本价会变成加权平均（实测 80847 → 77743），
     #   而 derive_position 只知道引擎推演的入场价。按引擎价挂止损，
     #   实际止损幅度会从 5% 变成 9.2% —— 风控等于失效。
+    #   第44轮补齐多头双向（SELL closePosition，成本×(1-long_stop) 向下取整）。
     _real_entry = T.to_float(snap.get("fut_entry"))
-    if sig < 0 and pos.get("stop_px"):
-        _ss = float(cfg["strategy"].get("short_stop") or 0.0)
+    if sig != 0 and pos.get("stop_px"):
+        _side = "short" if sig < 0 else "long"
+        _sp = float(cfg["strategy"].get("short_stop" if sig < 0 else "long_stop") or 0.0)
         _old_stop = pos["stop_px"]
         # ⚠ 止损触发价必须与 btc_trade.sync_stop_order 真正挂单的算法完全一致：
         #   ① 用【实盘成本价】（交易所 entryPrice），不是引擎推演价；
-        #   ② 向上取整到 tickSize（差一档就挂不上，或挂到错误档位）。
-        #   旧代码只有偏差 >0.5% 才重算 —— 0.5% 的成本价偏差 = 5% 止损距离的 10%，
-        #   邮件上写的「逆行 5%」其实不是 5%；而且重算后也没取整到 tick。
+        #   ② 空头向上 / 多头向下取整到 tickSize（差一档就挂不上，或挂到错误档位）。
         _disp_entry = pos.get("entry_px")
         _want = _old_stop
         if _real_entry > 0:
-            _want = _stop_trigger_price(_real_entry, _ss, _fut_tick(cfg))
+            _want = _stop_trigger_price(_real_entry, _sp, _fut_tick(cfg), _side)
             _disp_entry = _real_entry
         pos["stop_px"] = _want
         # 距现价的百分比也要跟着重算，否则详情卡会显示旧的「距现价 -12%」
@@ -1125,14 +1142,21 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
             notes.append("⚠ 止损价已按【实盘成本价】%.2f 重算为 %.2f"
                          "（若按引擎推演价 %.2f 会算成 %.2f，偏差 %.1f%%）→ 请按 %.2f 挂单。"
                          % (_real_entry, pos["stop_px"], pos.get("entry_px") or 0.0, _old_stop,
-                            (_old_stop / pos["stop_px"] - 1.0) * 100.0, pos["stop_px"]))
+                            abs(_old_stop - pos["stop_px"]) / (pos["stop_px"] or 1.0) * 100.0,
+                            pos["stop_px"]))
 
-    if sig < 0 and pos.get("stop_px"):
+    if sig != 0 and pos.get("stop_px"):
         _disp_entry2 = pos.get("entry_px_real") or pos.get("entry_px")
-        actions.append("【要挂的止损单】方向：买入平空 · 触发价 %.2f · 类型：止损市价单"
-                       "（成本价 %.2f × %.2f，即逆行 %.0f%%）"
-                       % (pos["stop_px"], _disp_entry2, 1.0 + pos["short_stop"],
-                          pos["short_stop"] * 100.0))
+        if sig < 0:
+            actions.append("【要挂的止损单】方向：买入平空 · 触发价 %.2f · 类型：止损市价单"
+                           "（成本价 %.2f × %.2f，即逆行 %.0f%%）"
+                           % (pos["stop_px"], _disp_entry2, 1.0 + pos["short_stop"],
+                              pos["short_stop"] * 100.0))
+        else:
+            actions.append("【要挂的止损单】方向：卖出平多 · 触发价 %.2f · 类型：止损市价单"
+                           "（成本价 %.2f × %.2f，即逆行 %.0f%%，触发后等信号翻转再开）"
+                           % (pos["stop_px"], _disp_entry2, 1.0 - pos["long_stop"],
+                              pos["long_stop"] * 100.0))
     return actions, notes
 
 
@@ -1468,19 +1492,22 @@ def build_mail_html(res):
                        p["equity"], p["equity"] / p["base"] if p["base"] else 0.0,
                        extra))
         c = sig_color(p["dir"])
-        # 空头止损价单独一行：这是下单时要照着挂条件单的价格，必须显眼
+        # 双向止损价单独一行：这是下单时要照着挂条件单的价格，必须显眼
         stop_row = ""
-        if p["dir"] < 0 and p.get("stop_px"):
+        if p.get("stop_px"):
             # 如果已按实盘成本价重算过（加仓后加权），标出来 —— 否则你对照币安看到的
             # 成本价和邮件里的「成本价」不一致，会以为算错了
             _real = p.get("entry_px_real")
             _sub = ("　按实盘成本价 %.2f 计算" % _real) if _real else ""
+            _is_long = p["dir"] > 0
             stop_row = ('<tr><td style="padding:4px 0;color:%s">止损价'
-                        '<span style="font-size:11.5px">（涨到此价市价买回）</span>%s</td>'
+                        '<span style="font-size:11.5px">（%s）</span>%s</td>'
                         '<td style="padding:4px 0;font-weight:700;color:%s">%.2f USDT'
                         '<span style="font-weight:400;color:#8a9aab;font-size:12px">'
                         '　距现价 %+.2f%%</span></td></tr>'
-                        % (C_MUTED, _sub, C_UP, p["stop_px"], p["stop_pct"] * 100.0))
+                        % (C_MUTED, "跌到此价市价卖出" if _is_long else "涨到此价市价买回",
+                           _sub, C_UP if not _is_long else C_DOWN,
+                           p["stop_px"], p["stop_pct"] * 100.0))
         # 「本金 + 浮盈」那一行的小字：未参与时浮盈不计入，措辞要跟着变
         if p.get("pending"):
             eq_sub = "本金 %s（这笔未参与，浮盈不计入）" % format(p["base"], ",.0f")
@@ -1547,8 +1574,9 @@ def build_mail_html(res):
         _mv = abs(r["liq_px"] / _epx - 1) * 100 if _epx else 0.0
         # 用 += 而不是 =，否则「参与状态」那行会被覆盖掉（空头 + 未参与时会丢）
         _dir_cn = "下跌" if r.get("kind") == "long" else "上涨"
-        # 当前持仓的实际名义倍数决定全仓强平线（不是 cap 上限）；逐仓模式不显示全仓口径
-        _cross_txt = liq_dual_txt(cfg, pos.get("expo_now") or pos.get("expo"), _dir_cn)
+        # 当前持仓的**建仓名义倍数**决定全仓强平线（resize_on_drift=false 持仓期间名义固定），
+        # 不是当日目标敞口 expo_now，也不是 cap 上限；逐仓模式不显示全仓口径
+        _cross_txt = liq_dual_txt(cfg, pos.get("expo") or pos.get("expo_now"), _dir_cn)
         extra += ('<tr><td style="padding:4px 0;color:%s">爆仓价 / 安全余量</td>'
                   '<td style="padding:4px 0">%.2f USDT / <b>%.2f pp</b>'
                   '<div style="font-size:11px;font-weight:400;color:#8a9aab;margin-top:3px;line-height:1.5">'
@@ -2193,15 +2221,9 @@ def main():
     # --testnet：强制连测试网（和 btc_trade.py 一致）。不解析会导致
     # 「--testnet --live 以为在练手、实际连主网真下单」—— 和 use_testnet 的 strict_bool
     # 修复同属环境误判，必须在此覆盖。None = 用配置值。
+    # ⚠ 内存覆盖必须放在 cfg = load_config() 之后（第44轮修：原来放在 load_config 前，
+    #   既触发 UnboundLocalError 崩溃，又会被随后的 load_config 重置）。
     testnet_override = True if "--testnet" in argv else None
-    if testnet_override:
-        # 主网配置 + --testnet 时，必须同步内存覆盖 cfg（与 btc_trade.main 一致）：
-        # 否则 bnc 连测试网，但邮件横幅误标「实盘主网」、send_trade_alert 用
-        # live|kind|bar 去重键吞掉主网真实告警、_fut_tick 查错 exchange_rules 缓存键。
-        # 只改内存副本，绝不落盘。
-        cfg = dict(cfg)
-        cfg["binance"] = dict(cfg["binance"])
-        cfg["binance"]["use_testnet"] = True
     json_out = None
     if "--json" in argv:
         try:
@@ -2229,6 +2251,14 @@ def main():
         log("=" * 100)
         _flush_log()
         return 2
+    if testnet_override:
+        # 主网配置 + --testnet 时，必须同步内存覆盖 cfg（与 btc_trade.main 一致）：
+        # 否则 bnc 连测试网，但邮件横幅误标「实盘主网」、send_trade_alert 用
+        # live|kind|bar 去重键吞掉主网真实告警、_fut_tick 查错 exchange_rules 缓存键。
+        # 只改内存副本，绝不落盘。
+        cfg = dict(cfg)
+        cfg["binance"] = dict(cfg["binance"])
+        cfg["binance"]["use_testnet"] = True
     st = cfg["strategy"]
 
     # 无人值守自动下单开关：定时任务注册的命令不带 --live（只发邮件），
@@ -2419,10 +2449,13 @@ def main():
         pos = derive_position(bars, sig, cfg, "当前策略", pending=pending,
                               next_bar=nb, since=_pf)
     _lev = float(cfg["binance"]["leverage"])
-    log("      配置：%s（逐仓保守爆仓线 %+.1f%% / CROSSED 全仓实际约 %+.1f%%）· 波动率目标 %.1f%% · 敞口上限 %.2f× · %s"
+    # 第44轮修：ISOLATED 配置下不再无条件印「CROSSED 全仓实际约」
+    _cross_cfg = (" / CROSSED 全仓实际约 %+.1f%%" % (-crossed_liq_pct(cfg) * 100)
+                  if is_crossed(cfg) else "")
+    log("      配置：%s（逐仓保守爆仓线 %+.1f%%%s）· 波动率目标 %.1f%% · 敞口上限 %.2f× · %s"
         % ("双腿合约 %g× %s" % (_lev, E.MARGIN_CN) if E.LONG_ON_FUT
            else "多头现货 · 空头合约 %g× %s" % (_lev, E.MARGIN_CN),
-           100.0 / _lev, crossed_liq_pct(cfg) * 100, float(cfg["strategy"]["vt"]) * 100,
+           100.0 / _lev, _cross_cfg, float(cfg["strategy"]["vt"]) * 100,
            float(cfg["strategy"]["exposure_cap"]),
            ("SMA%d 只约束多头" % int(rma)) if rma else "无均线过滤"))
     if pending:
@@ -2524,10 +2557,15 @@ def main():
                 % (pos.get("entry_date") or sr["entry_date"], _ep, sr["peak"],
                    pct(sr["adverse"]), _liq))
         if pos.get("stop_px"):
-            log("      止损价 %.2f（逆行 %.0f%% 市价买回）—— 比爆仓价 %.2f 低 %.2f%%"
-                % (pos["stop_px"], pos["short_stop"] * 100, _liq,
-                   (_liq / pos["stop_px"] - 1) * 100))
-        _cross_log = liq_dual_txt(cfg, pos.get("expo_now") or pos.get("expo"))
+            # 第44轮补齐多头：多头止损价高于爆仓价、市价卖出；空头低于爆仓价、市价买回
+            _is_long = sr["kind"] == "long"
+            _sp_pct = float(pos.get("long_stop" if _is_long else "short_stop") or 0.0) * 100
+            _gap = (((pos["stop_px"] / _liq - 1.0) if _is_long
+                     else (_liq / pos["stop_px"] - 1.0)) * 100) if _liq else 0.0
+            log("      止损价 %.2f（逆行 %.0f%% 市价%s）—— 比爆仓价%s %.2f%%"
+                % (pos["stop_px"], _sp_pct, "卖出" if _is_long else "买回",
+                   "高" if _is_long else "低", _gap))
+        _cross_log = liq_dual_txt(cfg, pos.get("expo") or pos.get("expo_now"))
         log("      距 %d× 逐仓保守爆仓线还有 %.2f pp%s%s"
             % (int(sr["lev"]), sr["margin"] * 100,
                ("；" + _cross_log) if _cross_log else "",

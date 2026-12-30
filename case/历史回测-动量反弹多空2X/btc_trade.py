@@ -2200,19 +2200,28 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             rounds.append({"round": "stop", "actions": [],
                            "notes": ["止损单对齐失败：%s" % e]})
             # 容错：发信失败不影响主流程，失败信息一定进邮件 + trade_run.log
+            _amt = to_float(snap.get("fut_amt"), 0.0)
+            _ss = to_float(cfg["strategy"].get("short_stop"))
+            _ls = to_float(cfg["strategy"].get("long_stop"))
+            _guide = ("→ 请立即到币安手动挂多头止损单（SELL closePosition，成本价 × %.2f）"
+                      % (1 - _ls) if _amt > 0 else
+                      "→ 请立即到币安手动挂空头止损单（BUY closePosition，成本价 × %.2f）"
+                      % (1 + _ss))
             send_trade_alert(cfg, "stop_fail", "止损单对齐失败",
                              ["异常：%s" % e,
-                              "持仓：合约 %+.6f @ %.2f" % (snap["fut_amt"], snap["fut_entry"]),
-                              "→ 请立即到币安手动挂止损单（成本价 × %.2f）"
-                              % (1 + to_float(cfg["strategy"].get("short_stop")))],
+                              "持仓：合约 %+.6f @ %.2f" % (_amt, snap["fut_entry"]),
+                              _guide],
                              bar_date)
             return False
         if any("已被击穿" in x for x in s_acts):
             stop_closed["v"] = True
-            # 多头止损触发 → 锁仓等下次信号翻转（与回测引擎 long_stop 同口径）
+            # 多头止损触发 → 锁仓等下次信号翻转（与回测引擎 long_stop 同口径）。
+            # ⚠ 第44轮修：必须同时把 target_dir 置 0，否则 rd==1 的 acts 为空分支
+            #   会用原 target_dir=+1 立即买回，锁仓形同虚设、次日又被 guard 平掉形成双杀。
             if to_float(snap.get("fut_amt"), 0) > 0:
                 tst["long_stop_locked"] = True
                 tst["long_stop_locked_sig"] = int(target_dir)
+                target_dir = 0
             # 这不是失败，但属于「风控已经动过手」，必须让人知道
             send_trade_alert(cfg, "stop_triggered", "止损价被击穿，已市价平仓",
                              s_acts + ["持仓：合约 %+.6f @ %.2f"
@@ -2263,8 +2272,12 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                      % (len(rounds), sum(len(r.get("actions", [])) for r in rounds)),
                      ("→ 本次未下任何单，稍后重跑即可。"
                       if rd == 1 else
-                      "→ 请立即登录币安核对持仓与止损单；若空头无止损，手动挂 "
-                      "成本价 × %.2f" % (1 + to_float(cfg["strategy"].get("short_stop"))))],
+                      "→ 请立即登录币安核对持仓与止损单；%s"
+                      % ("若多头无止损，手动挂 SELL closePosition 成本价 × %.2f"
+                         % (1 - to_float(cfg["strategy"].get("long_stop")))
+                         if to_float(snap.get("fut_amt"), 0.0) > 0 else
+                         "若空头无止损，手动挂 BUY closePosition 成本价 × %.2f"
+                         % (1 + to_float(cfg["strategy"].get("short_stop")))))],
                     bar_date)
             log_rows.append([M.fdt(), bar_date, sig_label, "snap_fail", "futures", "-",
                              "-", "%.2f" % price, "0.00", "-", "FAIL",
@@ -2279,8 +2292,10 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             save_trade_state(tst)
             return False, rounds + [{"round": rd, "actions": [],
                                      "notes": ["第 %d 轮读账户失败：%s" % (rd, e)]}], snap
-        # 多头止损触发后的锁仓状态机（条件单由交易所实时触发，这里只管等信号翻转）
-        if rd == 1 and live:
+        # 多头止损触发后的锁仓状态机（条件单由交易所实时触发，这里只管等信号翻转）。
+        # ⚠ 同轮刚由 _sync_stop 击穿平多并写锁时 stop_closed["v"]=True 且 target_dir 已置 0，
+        #   此时不能再调 guard（会拿 0 != locked_sig 误判「信号翻转」而立刻解锁）。
+        if rd == 1 and live and not stop_closed["v"]:
             _td, _chg, _lk, _lsig, _note = long_stop_lock_guard(tst, target_dir)
             tst["long_stop_locked"], tst["long_stop_locked_sig"] = _lk, _lsig
             if _chg:
@@ -2684,11 +2699,17 @@ def preview(cfg, bnc, target_dir, expo, price, sig_label, resize=None, snap=None
     """
     if snap is None:
         snap = snapshot(bnc, price)
-    _mfd = (load_trade_state() or {}).get("manual_flat_dir")
+    _tst = load_trade_state() or {}
+    _mfd = _tst.get("manual_flat_dir")
     if _mfd and int(to_float(_mfd)) != int(target_dir):
         _mfd = None
-    acts, notes = build_actions(cfg, bnc, snap, target_dir, expo, sig_label, resize=resize,
+    # 第44轮修：邮件执行计划必须应用多头止损锁仓态，否则邮件写「买入开多」，
+    # 而 execute 经 long_stop_lock_guard 实际保持空仓，邮件与实盘分叉。
+    _td, _chg, _lk, _lsig, _note = long_stop_lock_guard(_tst, target_dir)
+    acts, notes = build_actions(cfg, bnc, snap, _td, expo, sig_label, resize=resize,
                                 manual_flat_dir=_mfd)
+    if _note:
+        notes.insert(0, _note)
     return snap, acts, notes
 
 
@@ -2744,17 +2765,24 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
         # 与 sync_stop_order 同一套口径：非活跃 algo 状态 / 方向与持仓不匹配的单
         # 都不提供保护（SELL closePosition 挂在空头上触发方向反了）。
         # 否则 --status 会把已失效/方向错的单显示成「已挂止损单」，人工验收误判。
-        _want_side = "SELL" if snap["fut_amt"] > 0 else "BUY"
+        # 第44轮修：空仓时必须显示**所有**残留 closePosition 单（孤儿单），
+        # 否则多头止损后撤单失败留下的 SELL 单被隐藏，下次开空会被提前平仓。
+        _want_side = ("SELL" if snap["fut_amt"] > 0 else
+                      ("BUY" if snap["fut_amt"] < 0 else None))
         _live_stops = [o for o in bnc.fut_open_orders()
                        if o.get("type") in ("STOP_MARKET", "STOP")
                        and str(o.get("closePosition")).lower() == "true"
                        and str(o.get("algoStatus") or "").upper() not in DEAD_ALGO
-                       and str(o.get("side") or "").upper() == _want_side]
+                       and (_want_side is None
+                            or str(o.get("side") or "").upper() == _want_side)]
     except Exception as e:
         _live_stops = None
         M.log("  已挂止损单：读取失败（%s）" % e)
     if _live_stops is not None:
         if _live_stops:
+            if _want_side is None:
+                M.log("  ⚠ 当前空仓但仍有 %d 张 closePosition 条件单（孤儿单，下次开仓可能被误平）→ 下轮 --live 会自动撤干净："
+                      % len(_live_stops))
             for o in _live_stops:
                 M.log("  已挂止损单 #%s：%s · 触发价 %s · %s"
                       % (o.get("orderId"), o.get("side"), o.get("stopPrice"),
