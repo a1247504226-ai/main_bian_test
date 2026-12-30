@@ -1,20 +1,18 @@
 # -*- coding: utf-8 -*-
-"""实盘下单入口（主网 2X 满仓滚仓，对齐回测口径）。
+"""实盘下单入口（默认币安测试网）。
 
 命令
 ----
     python trade.py status                 # 看策略应有状态 + 交易所实际持仓
-    python trade.py sync_state             # 跟随 step() 状态机（回测口径：8ATR止损+60h冷却+趋势失效）
-    python trade.py sync                   # 仅按 4h EMA 方向对齐（旧口径，无止损）
+    python trade.py sync                   # 让交易所持仓对齐策略信号（自动开/平/反手）
     python trade.py open long 150          # 手动开多，名义 150U
     python trade.py close                  # 手动全平
 
 安全
 ----
-* 主网 key 只从 exchange.key_file 指向的受保护文件读，不进 config/git。
+* 只读 config.json 的 exchange 段；testnet=True 时**不可能**连主网。
 * exchange.enabled=False 时任何下单命令都会被拒绝。
-* sync_state 幂等：先跑 live_monitor.step() 推进状态机，再让真实持仓 + 8ATR 止损单
-  完全跟随 state['mode'] / state['stop_price']；名义=真实可用余额×杠杆×0.97（满仓滚仓）。
+* sync 是幂等的：已经是目标状态就不会重复下单。
 """
 
 import argparse
@@ -29,44 +27,6 @@ from exchange import BinanceError, BinanceFutures
 
 LOG_PATH = os.path.join(L.HERE, "trade.log")
 LOCK_PATH = os.path.join(L.HERE, ".order.lock")
-# [坑66] 脚本自己开出的真实仓建档：用来做账实核对，脚本只管自己开的仓，
-# 绝不接管/挂止损/平掉用户手动开或改过的仓。独立文件，不进 state.json / git。
-POS_FILE = os.path.join(L.HERE, "script_position.json")
-
-
-def load_script_pos():
-    try:
-        with open(POS_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:                                # noqa: BLE001
-        return {}
-
-
-def save_script_pos(rec):
-    try:
-        tmp = POS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(rec, f, ensure_ascii=False)
-        os.replace(tmp, POS_FILE)
-    except Exception as err:                         # noqa: BLE001
-        log(f"[警告] 保存脚本持仓建档失败：{err}")
-
-
-def clear_script_pos():
-    try:
-        os.remove(POS_FILE)
-    except OSError:
-        pass
-
-
-def _pos_matches(rec, pos):
-    """真实持仓与脚本建档是否一致（方向相同 + 数量容差 1%）。"""
-    try:
-        return (rec.get("side") == pos["side"]
-                and abs(float(rec.get("qty", 0)) - pos["qty"])
-                <= max(1e-6, pos["qty"] * 0.01))
-    except Exception:                                # noqa: BLE001
-        return False
 
 
 def cfg_bool(v, default=False, name="配置"):
@@ -160,50 +120,26 @@ def log(msg, console=True):
         pass
 
 
-def load_key_file(path):
-    """从受保护凭据文件读取 BINANCE_API_KEY / BINANCE_API_SECRET（不进 config/git）。"""
-    out = {}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
-
-
 def build_client(cfg, allow_disabled=False):
     """创建交易所客户端。
 
     [坑41] `exchange.enabled=false` 只应拦住「下单」，不应拦住「查看」——
     否则用户想停下单确认仓位是否安全时，反而什么都看不到。
     status 命令传 allow_disabled=True。
-    [主网版] 密钥优先从 exchange.key_file 指向的受保护文件读取，
-    不写进 config.json、不进 git。
     """
     e = cfg.get("exchange") or {}
     enabled = cfg_bool(e.get("enabled"), default=False, name="exchange.enabled")
     if not enabled and not allow_disabled:
         sys.exit("[拒绝] config.json 里 exchange.enabled = false，下单已禁用"
                  "（查看持仓可用 trade.py status）")
-    key, secret = e.get("api_key"), e.get("api_secret")
-    kf = e.get("key_file")
-    if kf:
-        try:
-            kv = load_key_file(kf)
-            key = kv.get("BINANCE_API_KEY") or key
-            secret = kv.get("BINANCE_API_SECRET") or secret
-        except Exception as err:
-            sys.exit(f"[拒绝] 读取凭据文件 {kf} 失败：{err}")
-    if not key or not secret:
-        sys.exit("[拒绝] 未找到 API key/secret（既不在 config 也不在 key_file）")
+    if not e.get("api_key") or not e.get("api_secret"):
+        sys.exit("[拒绝] exchange.api_key / api_secret 未配置")
 
     testnet = cfg_bool(e.get("testnet"), default=True, name="exchange.testnet")
     allow_mainnet = cfg_bool(e.get("allow_mainnet"), default=False,
                              name="exchange.allow_mainnet")
     ex = BinanceFutures(
-        key, secret,
+        e["api_key"], e["api_secret"],
         testnet=testnet,
         allow_mainnet=allow_mainnet,
         log_file=LOG_PATH,
@@ -325,163 +261,6 @@ def cmd_sync(ex, e, cfg):
         f"成交 {order.get('executedQty')} @ {float(order.get('avgPrice') or 0):,.2f}")
 
 
-def cmd_sync_state(ex, e, cfg):
-    """仅在「信号变更」时让真实持仓 + 8×ATR 止损单跟随 step() 状态机（=回测口径）。
-
-    [约定] 只在 step() 产生真实事件（ENTER 开仓 / STOP 止损 / TREND 趋势失效）
-    时才动真实仓；无事件时本轮只推进状态机，绝不查仓、补仓、改仓或撤止损单。
-    这样用户手动平仓 / 手动干预后，不会被脚本在下一轮自动补回满仓。
-
-    回测 2410× 的完整逻辑（8×ATR 止损、60h 冷却、趋势失效、次根开盘成交）
-    都在 step() 里，已由 verify.py 验证与引擎逐点一致。有事件时：
-      1) 先跑 step(cfg) 推进状态机并落盘 state.json
-      2) 读 state['mode'] 作为唯一目标方向，state['stop_price'] 作为止损价
-      3) 真实持仓对齐目标；名义 = 真实可用余额 × 杠杆 × 0.97（满仓滚仓，留 3% 缓冲）
-      4) 开仓后挂 STOP_MARKET 止损单；空仓/反手时撤旧止损单
-    """
-    symbol = cfg.get("symbol", "BTCUSDT")
-    top_lev = float(cfg.get("leverage", 2.0))
-    lev = float(e.get("leverage", top_lev))
-    margin_type = e.get("margin_type", "CROSSED")
-    sl_mult = float(cfg.get("stop_atr", 8.0))
-    buf = float(e.get("notional_buffer", 0.97))
-
-    # 1) 推进状态机（含止损判定、趋势失效、60h 冷却、次根开盘成交）
-    s, snap, events = L.step(cfg)
-    if snap is None:
-        log("step() 本轮跳过（取数失败/预热未完成），不动真实持仓")
-        return
-    bar_t = int(snap.get("bar_t") or 0)
-    if bar_t:
-        age_h = (time.time() * 1000 - bar_t) / 3600000
-        if age_h > 3.0:
-            sys.exit(f"[拒绝] 行情过旧：最后一根 K 线在 {age_h:.1f} 小时前，不下单")
-
-    # [约定·信号变更才下单] 无事件 = 无信号变更，本轮只推进状态机，绝不碰真实账户。
-    # 这样用户手动平仓后不会被下一轮自动补回；止损单由交易所托管，也不依赖脚本校对。
-    events = events or []
-    if not events:
-        log(f"无信号变更，不动真实仓：state={s.get('mode', 'flat')} "
-            f"price={snap['price']:,.2f} events=[]")
-        return
-
-    target = s.get("mode", "flat")
-    stop_px = float(s.get("stop_price") or 0.0)
-    pos = ex.position(symbol)
-    log(f"[信号变更] events={[x[0] for x in events]} | 状态机 target={target} "
-        f"stop={stop_px:,.2f} | 交易所 {_fmt_pos(pos)} | price={snap['price']:,.2f}")
-
-    # [坑66] 账实核对：脚本只认自己开出的仓，绝不碰用户手动开/改/平的仓。
-    # 避免出现「状态机有信号 → 把用户手动仓当成自己的 → 挂止损/反手/平掉」= 06:13 重演。
-    # 规则：
-    #   - 真实有仓、建档却是空 → 这是用户手动仓，一律不接管，直接返回（连止损都不挂）
-    #   - 真实有仓、与建档不符（方向/数量变了）→ 用户手动改过，一律不接管，直接返回
-    #   - 真实与建档一致 → 确认是脚本的仓，才允许后续平仓/挂止损/反手
-    #   - 真实空仓、建档非空 → 脚本仓已被手动平/止损平，清建档，本轮按空仓处理
-    rec = load_script_pos()
-    if pos["side"] != "flat":
-        if not rec or not _pos_matches(rec, pos):
-            log(f"[账实核对·拒绝接管] 真实持仓 {_fmt_pos(pos)} 不是脚本建档的仓"
-                f"（建档={rec or '空'}）。判定为你手动开/改的仓，脚本不挂止损、"
-                f"不平仓、不反手，仅报警。")
-            return
-    elif rec:
-        log(f"[账实核对] 真实已空仓，清除脚本旧建档 {rec}；本轮不动，等下一轮信号")
-        clear_script_pos()
-        return
-
-    stopped = os.path.exists(os.path.join(L.HERE, "STOP.flag"))
-
-    # 2) 目标空仓 / 无持仓：平真实仓 + 撤止损单（平仓永不受 STOP.flag 拦）
-    # [坑63] 必须「先平仓、后撤止损」：若先撤止损而平仓失败，持仓瞬间裸奔。
-    # 止损单留到平仓完成后再撤，即便平仓途中触发止损也只是帮忙平掉，不会反开。
-    if target == "flat":
-        if pos["side"] != "flat":
-            log(f"平仓：状态机要求空仓（当前 {pos['side']} {pos['qty']}）")
-            ex.close_position(symbol)
-            clear_script_pos()
-            log(f"完成：{_fmt_pos(ex.position(symbol))}")
-        else:
-            log("无需操作：已是空仓")
-        ex.cancel_stop_orders(symbol)
-        return
-
-    # 3) 已有同向持仓：只核对/补挂止损单，不调仓（回测持仓期间不 resize）
-    if pos["side"] == target:
-        if stop_px > 0:
-            ex.place_stop_loss(symbol, target, stop_px)
-        else:
-            # [坑60] 持仓中状态机却没给止损价 = 数据异常，绝不留裸仓：撤掉旧单+平仓
-            log("[高危] 持仓中状态机止损价缺失，撤止损单并平仓以防裸奔")
-            ex.cancel_stop_orders(symbol)
-            ex.close_position(symbol)
-            clear_script_pos()
-            log(f"已避险平仓：{_fmt_pos(ex.position(symbol))}")
-            return
-        log(f"无需调仓：已持{target}，与状态机一致，止损单已校对")
-        return
-
-    # 4) 需要开新仓或反手
-    if stopped:
-        sys.exit("[拒绝] STOP.flag 存在（本机已停用），不开新仓。平仓不受限")
-    if pos["side"] != "flat":
-        log(f"反手：{pos['side']} → {target}，先平仓（止损单先保留，平完再撤）")
-        ex.close_position(symbol)
-        ex.cancel_stop_orders(symbol)
-        clear_script_pos()
-        pos = ex.position(symbol)
-        if pos["side"] != "flat":
-            log("[警告] 平仓后仍有持仓，中止开仓以免反向叠加")
-            return
-
-    # [坑62] 开新仓前强制清空所有残留止损单并复核：反手/空仓分支若撤单失败，
-    # 残留的 STOP_MARKET(closePosition=true) 会在新仓开出后误平，必须确保干净
-    ex.cancel_stop_orders(symbol)
-    left = ex.open_stop_orders(symbol)
-    if left:
-        sys.exit(f"[拒绝] 开仓前仍有 {len(left)} 张止损单未撤干净，"
-                 f"中止开仓避免误平新仓：{left}")
-
-    # 5) 满仓滚仓：名义 = 真实可用余额 × 杠杆 × 缓冲（留 3% 防 -2019 / 资金费）
-    bal = ex.balance()
-    notional = bal["available"] * lev * buf
-    log(f"开{target}：可用 {bal['available']:.2f}U × {lev:g}x × {buf:g} = 名义 {notional:.2f}U")
-    ex.open_position(symbol, target, notional, lev, margin_type=margin_type)
-    after = ex.position(symbol)
-    # [坑60] 开仓后挂止损一旦失败（如 -4120 / 网络 / 限流），就会留下【无止损裸仓】
-    # —— 宁可这一轮不开，也绝不留裸仓。任何挂单异常都立即回滚平仓，再向上抛错。
-    try:
-        # 止损价校验：用状态机 stop_price，但若相对实际成交价方向不对则用成交价±sl×ATR 兜底
-        if stop_px > 0:
-            atr = snap.get("atr") or 0.0
-            entry = float(after.get("entry") or snap["price"])
-            ok = (stop_px < entry) if target == "long" else (stop_px > entry)
-            if not ok and atr > 0:
-                stop_px = entry - (1 if target == "long" else -1) * sl_mult * atr
-                log(f"[兜底] 状态机止损价方向异常，按成交价±{sl_mult:g}×ATR 重算 stop={stop_px:,.2f}")
-            if stop_px > 0:
-                ex.place_stop_loss(symbol, target, stop_px)
-            else:
-                raise BinanceError(-1, "状态机止损价无效（<=0），拒绝留裸仓")
-        else:
-            raise BinanceError(-1, "状态机未给出止损价，拒绝开裸仓")
-    except Exception as sl_err:                       # noqa: BLE001
-        log(f"[高危] 挂止损失败：{sl_err} —— 立即回滚平仓，绝不留裸仓")
-        try:
-            ex.close_position(symbol)
-            ex.cancel_stop_orders(symbol)
-            log(f"回滚完成：{_fmt_pos(ex.position(symbol))}")
-        except Exception as rb_err:                    # noqa: BLE001
-            log(f"[严重] 回滚平仓也失败：{rb_err}！请立即人工核对持仓与止损单")
-        clear_script_pos()
-        raise
-    # [坑66] 开仓成功且止损单已挂妥，才登记为「脚本自己的仓」，供后续账实核对
-    save_script_pos({"side": target, "qty": after["qty"],
-                     "entry": after["entry"], "stop": stop_px,
-                     "at": int(time.time())})
-    log(f"完成：{_fmt_pos(after)}")
-
-
 def cmd_open(ex, e, cfg, direction, notional, lev):
     symbol = cfg.get("symbol", "BTCUSDT")
     # 本机先拦非法数值：notional=0 这类会被 `or 150` 吞掉的 bug 已修，
@@ -515,8 +294,7 @@ def main():
     ap = argparse.ArgumentParser(description="BTC 策略实盘下单（默认测试网）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="查看策略与交易所状态")
-    sub.add_parser("sync_state", help="跟随 step() 状态机（回测口径：8ATR止损+60h冷却+满仓滚仓）")
-    sub.add_parser("sync", help="仅按 4h EMA 方向对齐（旧口径）")
+    sub.add_parser("sync", help="让持仓对齐策略信号")
     p_open = sub.add_parser("open", help="手动开仓")
     p_open.add_argument("direction", choices=["long", "short"])
     p_open.add_argument("notional", nargs="?", type=float, default=None)
@@ -560,8 +338,6 @@ def main():
 
         if args.cmd == "status":
             cmd_status(ex, e, cfg)
-        elif args.cmd == "sync_state":
-            cmd_sync_state(ex, e, cfg)
         elif args.cmd == "sync":
             cmd_sync(ex, e, cfg)
         elif args.cmd == "open":
