@@ -7,10 +7,20 @@ __pycache__/
 .venv/
 telegram_history*.txt
 
-# 敏感 / 运行态文件（绝不入库；模板 .env.bot.example / config.example.yaml 保留）
+# 敏感 / 运行态文件（绝不入库；模板 .env.bot.example / config.example.* 保留）
 .env.bot
 .env.bot.local
 config.yaml
+# [修] 原先只忽略了 config.yaml，而各策略实际用的是 config.json —— 保护规则完全没生效，
+# 导致带明文密钥的 config.json 被提交进公开仓库。改为忽略所有 config.json，
+# 并保留脱敏模板 config.example.json 入库。
+config.json
+!**/config.example.json
+# [修] 其余含明文密钥的配置文件（163 授权码 / 币安 Key），同样移出追踪。
+# 本地文件保留，仅阻止其进入 git。脱敏模板见各自的 *.example.json。
+monitor_config.json
+email_config.json
+!**/*.example.json
 state/
 state_replay/
 logs/
@@ -23,6 +33,11 @@ signal_state.json
 signal_state.json.bak
 monitor_state.json
 monitor_log.txt
+# [修] STOP.flag 是「本机停用开关」，属于运行态状态，不该跟着仓库走：
+# 别人 clone 下来会莫名其妙处于停用状态。
+STOP.flag
+autotrade_state.json
+run_live.log
 
 # 旧交付包可能含密钥和会话，一律不入库
 *.zip

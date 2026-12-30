@@ -1,6 +1,7 @@
 import time
 import hmac
 import hashlib
+import os
 import requests
 from decimal import Decimal, ROUND_DOWN
 from urllib.parse import urlencode
@@ -11,16 +12,21 @@ from urllib.parse import urlencode
 ENV = "TEST"   # "TEST" or "MAIN"
 IGNORE_ERROR_CODES = {-4059}
 
+# [密钥外置] API Key / Secret 改为从环境变量读取，不再硬编码在本文件里。
+# 仓库是公开的，明文密钥等于公开凭据 —— 必须改。
+#   BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET  -> 测试网
+#   BINANCE_MAIN_API_KEY   / BINANCE_MAIN_API_SECRET    -> 主网
+# 取不到时留空，脚本会因签名失败而报错（这是预期的，不要回落到明文兜底）。
 CONFIG = {
     "TEST": {
         "BASE_URL": "https://testnet.binancefuture.com",
-        "API_KEY": "riufKUh5kdZNF0eOiHo2eLRPVXOFlPAxbVIdePgK3e0EIbeOmFqGIaryTTT0u9fb",
-        "API_SECRET": "FG6lfFCmNnG0ieStXhQ9QTfaM3ix1Pb5tLksdwvnwq8aUVSinGuzyH6ID2gZJQpO",
+        "API_KEY": os.environ.get("BINANCE_TESTNET_API_KEY", ""),
+        "API_SECRET": os.environ.get("BINANCE_TESTNET_API_SECRET", ""),
     },
     "MAIN": {
         "BASE_URL": "https://fapi.binance.com",
-        "API_KEY": "r7VH9su6ab0QAURp645Dj4jHPtvbNrFRMslM8MvEZRYaQrtwtKIz1ejuyFeu30nL",
-        "API_SECRET": "DJHelGTTbxyOAx4lbtFDDNsscy2ZM0JjEZIsiC40jzXGUDRkIFVsiGEUlolJ0jmG",
+        "API_KEY": os.environ.get("BINANCE_MAIN_API_KEY", ""),
+        "API_SECRET": os.environ.get("BINANCE_MAIN_API_SECRET", ""),
     }
 }
 

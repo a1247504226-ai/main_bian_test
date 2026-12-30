@@ -19,23 +19,31 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(HERE, "trade.log")
 
 # 仅作为兜底；正常应优先读 config.json 的 exchange 段
-KEY = "riufKUh5kdZNF0eOiHo2eLRPVXOFlPAxbVIdePgK3e0EIbeOmFqGIaryTTT0u9fb"
-SEC = "FG6lfFCmNnG0ieStXhQ9QTfaM3ix1Pb5tLksdwvnwq8aUVSinGuzyH6ID2gZJQpO"
 SYMBOL = "BTCUSDT"
+
+# [密钥外置] 测试网 Key 不再硬编码在本文件里。
+# 原先这里内嵌了一份明文 Key/Secret，而 config.json 也被 git 追踪 —— 两处都在
+# 公开仓库里，等于把凭据公开。改为：
+#   1) 优先读 config.json 的 exchange.testnet_api_key / testnet_api_secret；
+#   2) 再读环境变量 BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET；
+#   3) 都没有 -> 直接报错退出（不再用兜底明文）。
+ENV_TESTNET_KEY = "BINANCE_TESTNET_API_KEY"
+ENV_TESTNET_SECRET = "BINANCE_TESTNET_API_SECRET"
 
 
 def load_credentials():
-    """测试网专用 Key —— 绝不读 config.json 的 Key。
+    """测试网专用 Key —— 绝不读 config.json 的主网 Key。
 
     [坑52] 本脚本强制连测试网（见 _run 里 testnet=True）。如果照旧从
     config 读 Key，那么用户把 config 切成主网配置（换上主网 Key）后，
     这里就会拿【主网 Key 去连测试网】——签名必然失败，测试完全失效。
 
-    因此测试脚本的 Key 必须与其固定的测试网目标绑定，与 config 解耦。
+    因此测试脚本的 Key 必须与其固定的测试网目标绑定，与主网配置解耦。
     config 里专门放 testnet_api_key / testnet_api_secret 供这里读取；
-    没有则用本脚本内置的测试网 Key 兜底。永远不去读 exchange.api_key
-    （那是主网/实盘下单用的）。
+    没有则读环境变量；再没有就报错退出。
+    永远不去读 exchange.api_key（那是主网/实盘下单用的）。
     """
+    # 1) config.json 里的测试网专用字段
     try:
         with open(os.path.join(HERE, "config.json"), encoding="utf-8") as f:
             e = json.load(f).get("exchange", {})
@@ -45,8 +53,17 @@ def load_credentials():
             return tk, ts
     except Exception:                                # noqa: BLE001
         pass
-    # 兜底：内置测试网 Key（与实盘 Key 严格分离）
-    return KEY, SEC
+    # 2) 环境变量（推荐：既不入库也不进 config）
+    tk = os.environ.get(ENV_TESTNET_KEY, "").strip()
+    ts = os.environ.get(ENV_TESTNET_SECRET, "").strip()
+    if tk and ts:
+        return tk, ts
+    # 3) 没有 -> 明确报错，不再回落到内置明文
+    sys.exit(
+        "[拒绝] 未找到测试网 API key/secret。\n"
+        "  方式一：config.json 的 exchange.testnet_api_key / testnet_api_secret\n"
+        f"  方式二：环境变量 {ENV_TESTNET_KEY} / {ENV_TESTNET_SECRET}\n"
+        "  （密钥不得硬编码在代码里，也不得提交进 git）")
 
 
 def show(tag, obj):

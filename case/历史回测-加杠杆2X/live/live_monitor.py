@@ -38,18 +38,99 @@ LOG_PATH = os.path.join(HERE, "monitor.log")
 RECENT_PATH = os.path.join(HERE, "recent_trades.json")
 CST = datetime.timezone(datetime.timedelta(hours=8))
 
-# data-api.binance.vision 是币安官方公开行情镜像，通常比 api.binance.com 更稳，放第一位
-BINANCE = ["https://data-api.binance.vision", "https://api.binance.com",
-           "https://api1.binance.com", "https://api2.binance.com"]
-
 # 行情源兜底链：(base, klines 路径, ticker 路径)
-# 实测本机到币安主网（现货 4 个镜像）全部超时，只有测试网可达。
-# 测试网是 U 本位合约接口，K 线字段与现货一致、价格同步主网，故放第一位。
-# 主网镜像留在后面：换到能直连主网的机器时仍可用（顺序不影响结果）。
-BINANCE_SOURCES = (
-    [("https://testnet.binancefuture.com", "/fapi/v1/klines", "/fapi/v1/ticker/price")]
-    + [(h, "/api/v3/klines", "/api/v3/ticker/price") for h in BINANCE]
-)
+#
+# [修行情源路径] 每条源的 klines 路径与 ticker 路径必须与该域名的实际接口匹配：
+#   * fapi.*  是 U 本位合约域，对应 /fapi/v1/klines、/fapi/v1/ticker/price
+#   * api.*   是现货域，  对应 /api/v3/klines、 /api/v3/ticker/price
+# 恢复版曾把 "/fapi/v1/klines" 配到 api.binance.com / api1 / api2 这些**现货域**上，
+# 实测这些组合全部取不到数据（现货域没有 /fapi 路由）——一整条兜底链是死的。
+# 现在按域名的真实接口类型分别配置。
+#
+# [数据源可配置] 不同的机器网络环境不同，写死顺序会让某些机器完全取不到数：
+#   * 新加坡主网服务器：主网合约域直连可达 —— 必须优先用它（真实下单要主网价格）
+#   * 国内本机：主网合约域全部超时，实测 data-api.binance.vision 可用
+# 因此顺序由配置项 market_source_order 决定，默认 "auto"：
+#   auto     = 主网合约优先，其余兜底（本仓库服务器所在地）
+#   mainnet  = 只用主网合约域（真实下单最严格）
+#   local    = 国内本机用：跳过连不上的主网域，直接走公开镜像
+SRC_MAINNET = [
+    ("https://fapi.binance.com", "/fapi/v1/klines", "/fapi/v1/ticker/price"),
+    ("https://fapi1.binance.com", "/fapi/v1/klines", "/fapi/v1/ticker/price"),
+    ("https://fapi2.binance.com", "/fapi/v1/klines", "/fapi/v1/ticker/price"),
+]
+SRC_MIRROR = [
+    ("https://data-api.binance.vision", "/api/v3/klines", "/api/v3/ticker/price"),
+]
+SRC_TESTNET = [
+    ("https://testnet.binancefuture.com", "/fapi/v1/klines", "/fapi/v1/ticker/price"),
+]
+BINANCE_SOURCES = SRC_MAINNET + SRC_MIRROR + SRC_TESTNET
+# 实际取数用到的源（最后一次成功），写进日志与邮件，便于核对「这轮信号是哪个源算的」
+LAST_SOURCE = {"host": "", "klines": "", "ticker": ""}
+
+
+def set_market_source_order(mode):
+    """按配置选择行情源顺序。mode: auto / mainnet / local。
+
+    [修本机取不到数] 主网域在本机会各耗 6.5s 超时，写死「主网优先」会让
+    35s 取数预算在到达可用镜像前就耗光 —— 本机完全取不到 K 线。
+    local 模式直接跳过连不上的主网域。
+
+    auto 的语义是「主网优先，但允许降级」：见 _probe_sources —— 先用短超时
+    快速试探主网域，试探不通就用剩余预算走兜底源，而不是把预算耗光。
+    """
+    mode = str(mode or "auto").strip().lower()
+    if mode == "mainnet":
+        return SRC_MAINNET
+    if mode == "local":
+        return SRC_MIRROR + SRC_TESTNET
+    return BINANCE_SOURCES
+
+
+# 探测结果缓存：某个主网域在本机是否可达（进程内缓存 30 分钟）
+_PROBE = {"at": 0.0, "alive": set()}
+
+
+def _resolve_sources(sources):
+    """把配置好的源链解析成实际要遍历的顺序。
+
+    auto 模式且链里含主网域时，先做快速探测，把可达的排前面（见 _probe_sources）；
+    local 模式链里没有主网域，直接用（探测会白花 9s，故跳过）。
+    """
+    srcs = list(sources or BINANCE_SOURCES)
+    if not any(s[0] in {h for h, _k, _t in SRC_MAINNET} for s in srcs):
+        return srcs                       # local：无需探测
+    return _probe_sources(srcs)
+
+
+def _probe_sources(sources):
+    """auto 模式：快速探测主网域是否可达，把连不上的剔除。
+
+    [修auto在本机取不到数] 原本 auto = 主网域优先逐个超时（各 6.5s），
+    3 个主网域就把 35s 预算耗光，可达的镜像永远轮不到 —— 本机完全取不到数。
+    现在先对主网域各做一次 3s 短探测：探测确认连不上的**直接剔除**，
+    只保留可达的主网域 + 兜底源（镜像 / 测试网）。
+    """
+    now = time.time()
+    mainnet_hosts = {h for h, _k, _t in SRC_MAINNET}
+    if now - _PROBE["at"] > 1800:
+        alive = set()
+        for host, _k, _t in SRC_MAINNET:
+            try:
+                d = http_json(f"{host}/fapi/v1/ticker/price?symbol=BTCUSDT",
+                              tries=1, timeout=3)
+                if isinstance(d, dict) and d.get("price"):
+                    alive.add(host)
+            except Exception:                       # noqa: BLE001
+                continue
+        _PROBE["alive"] = alive
+        _PROBE["at"] = now
+    alive = _PROBE["alive"]
+    # 主网域探测通 -> 保留；探测不通 -> 剔除（否则每轮都要白白耗 6.5s 超时）
+    # 兜底源（公开镜像 / 测试网）始终保留
+    return [s for s in sources
+            if s[0] not in mainnet_hosts or s[0] in alive]
 MS = {"1h": 3600_000, "4h": 4 * 3600_000, "1d": 86400_000}
 
 
@@ -192,70 +273,81 @@ def http_json(url, tries=3, timeout=10, deadline=None):
 _SRV_OFFSET = {"ms": 0, "at": 0.0}
 
 
-def server_now_ms():
+def server_now_ms(sources=None):
     """服务器时间（毫秒），缓存 10 分钟。
 
     [坑37] 本机时钟可能有偏差（实测曾慢 15 秒）。若用本机时间判断 K 线是否收盘，
     刚收盘那根会被误判成"未收盘"而丢弃 → 信号整整晚 1 小时。
     取不到服务器时间时退化为本机时间。
+
+    [修] 原先只试固定的第一条源；现在遍历整条链，第一条不通就试下一条
+    （本机连不上主网合约域时仍能校时）。
     """
     now = time.time()
     if now - _SRV_OFFSET["at"] > 600:
-        try:
-            host = BINANCE_SOURCES[0][0]
-            d = http_json(f"{host}/fapi/v1/time", tries=1, timeout=6)
-            _SRV_OFFSET["ms"] = int(d["serverTime"]) - int(now * 1000)
-            _SRV_OFFSET["at"] = now
-        except Exception:                           # noqa: BLE001
-            pass
+        for host, _kpath, _tpath in _resolve_sources(sources):
+            try:
+                d = http_json(f"{host}/fapi/v1/time", tries=1, timeout=6)
+                if isinstance(d, dict) and "serverTime" in d:
+                    _SRV_OFFSET["ms"] = int(d["serverTime"]) - int(now * 1000)
+                    _SRV_OFFSET["at"] = now
+                    break
+            except Exception:                       # noqa: BLE001
+                continue
     return int(time.time() * 1000) + _SRV_OFFSET["ms"]
 
 
 def klines(symbol, interval, limit=400, closed_only=True, provider=None,
-           _budget=35.0):
+           _budget=35.0, sources=None):
     """带镜像兜底的 K 线拉取。closed_only=True 时剔除尚未收盘的 K 线（防前视）。
 
     _budget：本轮拉取的总时间预算（秒）。网络不可达时整体在预算内失败退出，
     让上层重试脚本可以及时重试，而不是卡死数分钟。
+    sources：可选的行情源链覆盖（见 set_market_source_order）。
     """
     if provider is not None:
         return provider(symbol, interval, limit, closed_only)
     deadline = time.time() + _budget
     last = None
-    for host, kpath, _tpath in BINANCE_SOURCES:
+    src_list = _resolve_sources(sources)
+    for host, kpath, _tpath in src_list:
         if time.time() > deadline:
             break
         url = f"{host}{kpath}?symbol={symbol}&interval={interval}&limit={limit}"
         try:
-            d = http_json(url, tries=2, deadline=deadline)
-            if isinstance(d, list) and d:
-                now_ms = server_now_ms()                # 用服务器时间，避免本机时钟偏差
-                bars = []
-                for r in d:
-                    ct = int(r[6])
-                    if closed_only and ct > now_ms:      # 未收盘 -> 丢弃
-                        continue
-                    bars.append({"t": int(r[0]), "open": float(r[1]), "high": float(r[2]),
-                                 "low": float(r[3]), "close": float(r[4]), "v": float(r[5])})
-                if bars:
-                    return bars
+                d = http_json(url, tries=2, deadline=deadline)
+                if isinstance(d, list) and d:
+                    now_ms = server_now_ms(src_list)     # 用服务器时间，避免本机时钟偏差
+                    bars = []
+                    for r in d:
+                        ct = int(r[6])
+                        if closed_only and ct > now_ms:      # 未收盘 -> 丢弃
+                            continue
+                        bars.append({"t": int(r[0]), "open": float(r[1]), "high": float(r[2]),
+                                     "low": float(r[3]), "close": float(r[4]), "v": float(r[5])})
+                    if bars:
+                        LAST_SOURCE["host"] = host
+                        LAST_SOURCE["klines"] = kpath
+                        return bars
         except Exception as e:                      # noqa: BLE001
             last = e
     raise RuntimeError(f"拉取 {symbol} {interval} K线失败: {last}")
 
 
-def last_price(symbol, provider=None, _budget=20.0):
+def last_price(symbol, provider=None, _budget=20.0, sources=None):
     """实时价格（用于止损判断，不用于指标计算）。"""
     if provider is not None:
         return provider(symbol)
     deadline = time.time() + _budget
     last = None
-    for host, _kpath, tpath in BINANCE_SOURCES:
+    for host, _kpath, tpath in _resolve_sources(sources):
         if time.time() > deadline:
             break
         try:
             d = http_json(f"{host}{tpath}?symbol={symbol}",
                           tries=2, deadline=deadline)
+            LAST_SOURCE["host"] = host
+            LAST_SOURCE["ticker"] = tpath
             return float(d["price"])
         except Exception as e:                      # noqa: BLE001
             last = e
@@ -398,6 +490,7 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
         ("杠杆 / 名义", f"{lev:g}x / {fmt(eq * lev)} USDT"),
         ("纸上权益（从1000U滚仓）",
          f"起始 {fmt(float(cfg.get('initial_equity', 1000)))}U → 当前 {fmt(eq)}U（{eq / float(cfg.get('initial_equity', 1000)):.2f}x）"),
+        ("行情源", LAST_SOURCE.get("host") or "未知"),
     ]
     if s.get("mode") in ("long", "short") and s.get("entry_price"):
         _et = (datetime.datetime.fromtimestamp(s.get("entry_time", 0) / 1000, CST).strftime("%m-%d %H:%M")
@@ -490,7 +583,7 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
         f"{recent_html}"
         f"{ev_html}"
         "<p style='color:#888;font-size:12px;margin-top:12px'>"
-        "纸上权益从 1000U 起、按本机实时信号滚仓（与历史回测的 491x 无关）。"
+        "纸上权益从 1000U 起、按本机实时信号滚仓（与历史回测的 2410x 终值无关，那是另一套历史序列）。"
         "仅为策略信号，不构成投资建议；实际仓位请自行决定。</p></div>")
 
 
@@ -499,10 +592,12 @@ def snapshot(cfg, provider=None, price_provider=None):
     """取数 + 算指标 + 判定应有状态。"""
     sym = cfg.get("symbol", "BTCUSDT")
     st_iv, ft_iv = cfg.get("signal_timeframe", "1h"), cfg.get("filter_timeframe", "4h")
+    # 按配置选择行情源顺序（auto / mainnet / local），见 set_market_source_order。
+    srcs = set_market_source_order(cfg.get("market_source_order", "auto"))
     # 注意：EMA(n) 的种子是前 n 根的 SMA，K 线取太少会让种子点不同、
     # 残留误差污染 EMA 值。EMA200 至少取 1000 根（残留误差约 0.03%）。
-    st = klines(sym, st_iv, 300, provider=provider)
-    ft = klines(sym, ft_iv, 1000, provider=provider)
+    st = klines(sym, st_iv, 300, provider=provider, sources=srcs)
+    ft = klines(sym, ft_iv, 1000, provider=provider, sources=srcs)
     c = [b["close"] for b in ft]
     ef = ema(c, int(cfg.get("ema_fast", 50)))
     es = ema(c, int(cfg.get("ema_slow", 200)))
@@ -518,7 +613,7 @@ def snapshot(cfg, provider=None, price_provider=None):
     want = "long" if up else ("short" if dn else "flat")
     # 实时价格单独取（未收盘价不影响 EMA/ATR 判定，只用于止损监控）
     try:
-        px = last_price(sym, price_provider)
+        px = last_price(sym, price_provider, sources=srcs)
     except Exception:                               # noqa: BLE001
         px = last_st["close"]
     # 当前这根 1h K 线（未收盘）的高低点：用于盘中止损判断，避免只按收盘价漏掉插针
@@ -526,7 +621,7 @@ def snapshot(cfg, provider=None, price_provider=None):
     # 正在形成那根的开盘价：跳空止损要用它，不能用已收盘那根的开盘价（否则会取错 K 线）
     bar_open = last_st["open"]
     try:
-        live1h = klines(sym, st_iv, 2, closed_only=False, provider=provider)
+        live1h = klines(sym, st_iv, 2, closed_only=False, provider=provider, sources=srcs)
         if live1h and live1h[-1]["t"] >= last_st["t"]:
             bar_hi = max(bar_hi, live1h[-1]["high"])
             bar_lo = min(bar_lo, live1h[-1]["low"])
@@ -577,7 +672,9 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
     # 不会浪费请求；有持仓时仍然每轮检查止损。
     if not force_email and not is_daily and provider is None:
         try:
-            probe = klines(sym, st_iv, 2, provider=provider)
+            probe = klines(sym, st_iv, 2, provider=provider,
+                           sources=set_market_source_order(
+                               cfg.get("market_source_order", "auto")))
             last_closed = probe[-1]["t"]
         except Exception as ex:                     # noqa: BLE001
             log(f"轻量探测失败，按完整流程重试：{ex}")
@@ -590,6 +687,16 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
                 if s.get("last_filter_bar") else True
             need = have_pos or new_filter_bar or s.get("pending")
             if not need:
+                # [修心跳误报] 快速跳过**也要刷新心跳并落盘**。
+                # 本轮轻量探测成功 = 定时任务确实在跑、网络可达，这本身就是
+                # 「没中断」的证据。之前跳过时不更新 last_run，而空仓时完整流程
+                # 每 4h（一个新的 4h 收盘）才跑一次，于是每日 08:02 邮件算出的
+                # gap_h ≈ 4h > 2h → 每次都误报「⚠️ 监测中断约 4 小时」。
+                # 中断告警的语义是「定时任务没在跑」，不是「这轮没交易动作」。
+                s["last_run"] = int(time.time())
+                save_state(s)
+                log(f"本轮跳过（无新信号、无持仓）：持仓 {s.get('mode', 'flat')}，"
+                    f"等待下次触发")
                 # 跳过（非失败）：返回带标记的 snap，避免上层重试脚本误判
                 return s, {"skipped": True, "want": s.get("mode", "flat"),
                            "price": s.get("last_price", 0.0),
@@ -690,8 +797,12 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
     s["last_price"] = price
     save_state(s)
     # 心跳日志：每轮都写一行，便于确认计划任务确实跑过
+    # [可审计] 一并记录本轮实际用的行情源 —— 实盘必须确认信号来自主网，
+    # 万一悄悄降级到测试网/现货镜像，止损价会算在略有偏差的价格上。
+    src = LAST_SOURCE.get("host") or "未知"
     log(f"本轮完成：应有状态 {want}，当前持仓 {s['mode']}，价格 {fmt(price)}，"
-        f"权益 {fmt(eq)} USDT" + (f"，发生 {len(events)} 个事件" if events else ""))
+        f"权益 {fmt(eq)} USDT" + (f"，发生 {len(events)} 个事件" if events else "")
+        + f"，行情源 {src}")
 
     # ---- 3) 推送（HTML 表格邮件；每日 8 点起、当天未发成功则补发） ----
     sent_daily = False

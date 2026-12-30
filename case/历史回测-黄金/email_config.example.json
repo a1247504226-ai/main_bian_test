@@ -2,7 +2,7 @@
   "enabled": true,
   "from": "a1247504226@163.com",
   "to": "656677027@qq.com",
-  "password": "XKCINXNMOMMDCAFI",
+  "password": "",
   "server": "smtp.163.com",
   "port": 465,
   "max_retries": 3,
@@ -10,5 +10,6 @@
   "notify_on_new_short": false,
   "notify_on_long_exit": true,
   "fund_mode": true,
-  "recent_days": 7
+  "recent_days": 7,
+  "_说明": "【脱敏模板】本文件是副本，密钥字段已清空，仅供查阅结构与说明。真实配置请用本机 config.json / monitor_config.json，并确保其不被提交进 git。"
 }

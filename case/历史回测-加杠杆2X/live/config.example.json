@@ -11,12 +11,13 @@
   "fee": 0.0005,
   "slip": 0.0003,
   "daily_email_hour": 8,
+  "market_source_order": "auto",
   "email": {
     "enabled": true,
-    "sender": "a1247504226@163.com",
-    "password": "XKCINXNMOMMDCAFI",
+    "sender": "your-account@163.com",
+    "password": "",
     "to": [
-      "1247504226@qq.com"
+      "your-inbox@qq.com"
     ],
     "server": "smtp.163.com",
     "port": 465,
@@ -24,17 +25,17 @@
     "max_retries": 3
   },
   "exchange": {
-    "enabled": true,
+    "enabled": false,
     "testnet": true,
-    "api_key": "riufKUh5kdZNF0eOiHo2eLRPVXOFlPAxbVIdePgK3e0EIbeOmFqGIaryTTT0u9fb",
-    "api_secret": "FG6lfFCmNnG0ieStXhQ9QTfaM3ix1Pb5tLksdwvnwq8aUVSinGuzyH6ID2gZJQpO",
-    "testnet_api_key": "riufKUh5kdZNF0eOiHo2eLRPVXOFlPAxbVIdePgK3e0EIbeOmFqGIaryTTT0u9fb",
-    "testnet_api_secret": "FG6lfFCmNnG0ieStXhQ9QTfaM3ix1Pb5tLksdwvnwq8aUVSinGuzyH6ID2gZJQpO",
+    "api_key": "",
+    "api_secret": "",
+    "testnet_api_key": "",
+    "testnet_api_secret": "",
     "leverage": 2.0,
     "notional_usdt": 150,
     "margin_type": "CROSSED",
     "min_interval_sec": 1.0,
     "_key_note": "api_key/api_secret=实盘下单用(切主网时换主网Key并设testnet=false,allow_mainnet=true)；testnet_api_key/testnet_api_secret=test_order.py测试网自测专用,永远不要改成主网Key",
-    "comment": "testnet=True 时只连测试网；enabled=False 则完全不触发真实下单"
+    "_secret_note": "本文件是脱敏模板，严禁把真实密钥填好后再提交进 git。实盘请用 key_file 指向受保护的凭据文件（见 trade.py 的 load_key_file），或用环境变量。"
   }
 }

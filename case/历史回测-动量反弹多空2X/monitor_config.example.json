@@ -1,10 +1,10 @@
 {
-  "_说明": "每日策略检测的全部可调参数。改完直接生效，无需改代码。",
+  "_说明": "【脱敏模板】本文件是副本，密钥字段已清空，仅供查阅结构与说明。真实配置请用本机 config.json / monitor_config.json，并确保其不被提交进 git。",
   "email": {
     "_说明": "password 是 163 邮箱的 SMTP 授权码（不是登录密码），以明文保存在本机，注意不要外传此文件。",
     "enabled": true,
     "sender": "a1247504226@163.com",
-    "password": "XKCINXNMOMMDCAFI",
+    "password": "",
     "to": [
       "1247504226@qq.com"
     ],
@@ -48,7 +48,7 @@
     "halving_long_blackout_start": 17,
     "halving_long_blackout_end": 30,
     "short_stop": 0.05,
-    "long_stop": 0.20,
+    "long_stop": 0.2,
     "regime_ma": 50,
     "warmup": 60,
     "cache_max_age_hours": 1,

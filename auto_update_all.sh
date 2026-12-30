@@ -286,15 +286,32 @@ else
     fi
 fi
 
-# [2026-12-28] 已临时停用本块：仓库 case/历史回测-加杠杆2X/live 仍是旧版，
-# 会在 state=flat 时把主网 2X 实盘代码覆盖回旧版（无 load_key_file / Algo 止损 /
-# 深跌过滤），导致 hourly timer 失败。主网 2X 现由本地 _deploy_main 手动同步，
-# 待正确代码同步进仓库后再启用本块。
-if false; then
+# [2026-12-30] 本块**仍然停用**，等人工确认后再启用。
+#
+# 停用的原因（2026-12-28 起）原为：仓库里是「收编主网实盘代码」提交(096301f)
+# 之后的旧版 —— 缺 load_key_file / Algo 止损条件单 / sync_state 状态机下单，
+# 在 state=flat 时会把主网 2X 实盘代码覆盖回旧版，导致 hourly timer 失败。
+# 主网 2X 现由本地 _deploy_main 手动同步。
+#
+# 2026-12-30 已把仓库代码恢复为完整主网版并修好行情源路径，同时在本块内补了
+# **能力差异守卫**（见 B2X_CAP_MARKERS）：服务器上的代码若含有仓库没有的能力
+# 标记（深跌过滤 / 逆行保护 / 权益回撤闸等），说明服务器比仓库新 ——
+# 这时跳过覆盖并告警，避免「用旧代码覆盖服务器新代码」再次发生。
+#
+# ⚠ 为什么仍不启用：服务器上的 btc_2x_main 是本策略**唯一在跑真钱**的副本，
+#   而仓库版本是否真的等价于服务器版本，尚未在服务器上核对过。
+#   启用前请先在服务器执行：
+#       grep -inE 'deep_drop|drop_pct|margin_loss|equity_dd|深跌' \
+#            /home/botuser/btc_2x_main/{trade,exchange,live_monitor,run_live}.py
+#   若有输出（服务器含仓库没有的能力）→ 保持停用，先把服务器版本回流仓库；
+#   若无输出（两边一致）→ 可把下面的 B2X_ENABLED 改为 true。
+#
+B2X_ENABLED=0
+
 # ---------- 5. BTC 2X 主网实盘脚本（独立白名单，仅更新 4 个代码文件）----------
 # 说明：/home/botuser/btc_2x_main 由 btc2x-main.timer 每小时 :01 触发 run_live.py --once
 #       （主网真实下单），源码唯一维护源 = 仓库 case/历史回测-加杠杆2X/live/。
-#       只覆盖 4 个 .py，绝不碰 config.json / .env.subaccount（主网密钥）/
+#       只覆盖 4~5 个 .py，绝不碰 config.json / .env.subaccount（主网密钥）/
 #       state.json / autotrade_state.json / *.log；有持仓时跳过，避免打断。
 B2X_APP="/home/botuser/btc_2x_main"
 B2X_SRC="$TMP/repo/case/历史回测-加杠杆2X/live"
@@ -302,7 +319,14 @@ B2X_LOG="$B2X_APP/autoupdate.log"
 B2X_SUB="btc_2x_main"
 B2X_WHITELIST=(run_live.py trade.py exchange.py live_monitor.py)
 
+# 能力标记：服务器若有、仓库没有 => 服务器更新，禁止覆盖（防降级）
+B2X_CAP_MARKERS=(深跌 deep_drop drop_pct margin_loss_stop equity_dd 反向保护 逆行)
+
 b2x_log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$B2X_SUB] $*" >> "$B2X_LOG" 2>/dev/null; echo "[$B2X_SUB] $*"; }
+
+if [ "$B2X_ENABLED" != "1" ]; then
+    b2x_log "本块已停用（B2X_ENABLED=0）：主网 2X 代码不自动更新，等人工确认后再启用"
+else
 
 b2x_log "===== 开始检查更新 ($B2X_APP <- 仓库/case/历史回测-加杠杆2X/live) ====="
 
@@ -326,6 +350,29 @@ else
         if [ "$_b2x_compile" -ne 1 ]; then
             b2x_log "新代码 py_compile 失败，保持现有代码不变"
         else
+            # [防降级守卫] 服务器上的代码若含有「仓库没有」的能力标记，
+            # 说明服务器比仓库新（主网 2X 曾由本地 _deploy_main 手动同步过）。
+            # 这时用仓库代码覆盖 = 把新能力抹掉，正是当初停用本块的原因。
+            # 检测到就跳过覆盖并告警，等服务器版本回流仓库后自动恢复正常更新。
+            _b2x_stale=""
+            for f in "${B2X_WHITELIST[@]}"; do
+                [ -f "$B2X_APP/$f" ] || continue
+                [ -f "$B2X_STAGE/$f" ] || continue
+                for mk in "${B2X_CAP_MARKERS[@]}"; do
+                    # 用 -i（大小写不敏感）：服务器代码里可能是 DEEP_DROP_PCT 这类大写常量，
+                    # 用大小写敏感的 grep 会漏判，导致守卫失效、照样覆盖降级。
+                    if grep -qiF "$mk" "$B2X_APP/$f" 2>/dev/null && \
+                       ! grep -qiF "$mk" "$B2X_STAGE/$f" 2>/dev/null; then
+                        _b2x_stale="$f:$mk"
+                        break
+                    fi
+                done
+                [ -n "$_b2x_stale" ] && break
+            done
+            if [ -n "$_b2x_stale" ]; then
+                b2x_log "⚠ 服务器版含仓库没有的能力（$_b2x_stale）→ 判定服务器更新，跳过覆盖"
+                b2x_log "  需把服务器版本同步回仓库 case/历史回测-加杠杆2X/live/ 后再启用自动更新"
+            else
             _b2x_diff=0
             for f in "${B2X_WHITELIST[@]}"; do
                 [ -f "$B2X_STAGE/$f" ] || continue
@@ -346,10 +393,11 @@ else
                 chown -R "$RUN_USER":"$RUN_USER" "$B2X_APP" 2>/dev/null || true
                 b2x_log "已更新 $_b2x_n 个文件（config.json / .env.subaccount / state.json / log 均未动）"
             fi
+            fi
         fi
     fi
 fi
 
-fi
+fi   # B2X_ENABLED
 
 echo "===== 本次更新检查完成 ====="

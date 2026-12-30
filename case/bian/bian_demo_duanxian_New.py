@@ -1,4 +1,5 @@
 import requests, smtplib, time, json, os, logging, traceback, pytz, shutil
+import os
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -41,7 +42,7 @@ CONFIG = {
     'email': {
         'from': 'a1247504226@163.com',
         'to': '1247504226@qq.com',
-        'password': 'XKCINXNMOMMDCAFI',
+        'password': os.environ.get('STRATEGY_EMAIL_PASSWORD', ''),
         'server': 'smtp.163.com',
         'port': 465,
         'max_retries': 3,
