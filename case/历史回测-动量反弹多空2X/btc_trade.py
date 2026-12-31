@@ -838,7 +838,12 @@ class Binance:
         # 取出来供 build_actions 按「当前标记价」换算开仓数量，而不是用昨日收盘价。
         _m_flat = 0.0
         if parsed and isinstance(parsed[0], tuple) and isinstance(parsed[0][0], dict):
-            _m_flat = max(to_float(parsed[0][0].get("markPrice")), 0.0)
+            # ⚠ 用 finite_float：max(nan, 0.0) 仍返回 nan，而 nan 是 truthy，
+            #   build_actions 的 `or` 回退不会生效 → qty_problem 对 NaN 恒放行 →
+            #   发出 qty_str='NaN' 的无效单。非有限一律回退到参考价。
+            _m_flat, _m_bad = finite_float(parsed[0][0].get("markPrice"))
+            if _m_bad or _m_flat <= 0:
+                _m_flat = 0.0
         return {"amt": 0.0, "entry": 0.0, "upnl": 0.0, "lev": None,
                 "margin": 0.0, "liq": 0.0, "mark": _m_flat, "isolated": None}
 
@@ -1247,6 +1252,13 @@ def config_problems(cfg):
         mr = 1.0
     if mr >= 1.0:
         bad.append("binance.margin_use_ratio=%s 必须 < 1（满仓会被拒单）" % b.get("margin_use_ratio"))
+
+    # 止损触发基准：拼错的小写/别名会被当成 CONTRACT_PRICE 发给交易所导致挂单失败，
+    # 且与「击穿判断」口径不一致。只认这两个大写值（缺省按 MARK_PRICE）。
+    _wt = str(b.get("stop_working_type") or "MARK_PRICE").upper()
+    if _wt not in ("MARK_PRICE", "CONTRACT_PRICE"):
+        bad.append("binance.stop_working_type=%r 非法：只能是 MARK_PRICE 或 CONTRACT_PRICE"
+                   % b.get("stop_working_type"))
     return bad
 
 
@@ -1301,7 +1313,13 @@ def build_actions(cfg, bnc, snap, target_dir, expo, sig_text_now, resize=None,
     # 以前直接用调用方传的 price（= 昨日收盘价 bars[-1].close），隔夜跳空 3~5% 时，
     # 目标名义按权益×敞口算对了，BTC 数量却按昨日价换算 → 实际开出名义整体偏大/偏小。
     # 优先用 positionRisk 里现成的当前标记价（零额外请求），读不到再回退参考价。
-    price = to_float(snap.get("fut_mark")) or to_float(snap.get("price"))
+    # ⚠ 同 futures_position 空仓分支：两处都必须挡 NaN/Inf，否则 NaN 穿透
+    #   qty_problem（`q*NaN < need` 恒 False）会发出 qty_str='NaN' 的无效单。
+    price, _p_bad = finite_float(snap.get("fut_mark"))
+    if _p_bad or price <= 0:
+        price, _p_bad = finite_float(snap.get("price"))
+        if _p_bad:
+            price = 0.0
     tol = float(b.get("rebalance_tolerance", 0.02))
     min_notional_cfg = float(b.get("min_notional_usdt", 20.0))
     fee_buffer = float(b.get("fee_buffer", 0.002))
@@ -1969,10 +1987,26 @@ def sync_stop_order(cfg, bnc, snap, price):
     want = (math.floor(want / tick) if is_long else math.ceil(want / tick)) * tick
     want_s = ("%.8f" % want).rstrip("0").rstrip(".")
 
-    wt = b.get("stop_working_type") or "MARK_PRICE"
+    wt = str(b.get("stop_working_type") or "MARK_PRICE").upper()
     # 触发基准：条件单按 MARK_PRICE 触发时，判断「是否已击穿」也必须用标记价，
     # 否则会被一根插针骗着提前平仓（或反过来该平不平）。
-    basis = to_float(snap.get("fut_mark")) if wt == "MARK_PRICE" else to_float(price)
+    # CONTRACT_PRICE 必须取交易所【最新成交价】：旧的 else 分支用 to_float(price)
+    # （= 昨日收盘价）判击穿，会条件单没触发就提前市价平仓并 immediate 重进，
+    # 白付一轮手续费/滑点。取不到绝不回退昨收，写 errors 让本轮停下告警。
+    if wt == "MARK_PRICE":
+        basis, _bad = finite_float(snap.get("fut_mark"))
+    else:
+        basis, _bad = 0.0, True
+        try:
+            _tk = bnc._request("GET", bnc.fut, "/fapi/v1/ticker/price",
+                               {"symbol": bnc.symbol})
+            basis, _bad = finite_float(_tk.get("price") if isinstance(_tk, dict) else None)
+        except Exception as e:
+            errors.append("stop_working_type=CONTRACT_PRICE 取最新成交价失败：%s" % e)
+        if _bad or basis <= 0:
+            basis = 0.0
+            errors.append("stop_working_type=CONTRACT_PRICE 无法取得最新成交价，"
+                          "不能按昨收判断击穿（本轮不挂/不撤单，请核对配置）")
     breached = basis > 0 and (basis <= want if is_long else basis >= want)
 
     # 挑出「方向正确（BUY 平空）+ 触发价匹配」的那一张留下，其余算旧单。
@@ -2539,7 +2573,11 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                         return False, rounds, snap
                     # 对齐且止损就位 = 本次运行完全成功 → 清掉上一次的 last_error，
                     # 否则失败记录会永远挂着（--status 一直显示旧错误，且自动重试闸会天天触发）。
-                    tst.pop("last_error", None)
+                    # ⚠ 演练模式绝不清除：演练没下过单，抹掉上次真实失败标记会让
+                    #   monitor 的省权重闸（_trade_state_needs_account）不再触发，
+                    #   半吊子仓位 / 没挂上的止损从此无人补。只有真实成功才清。
+                    if live:
+                        tst.pop("last_error", None)
                     # 持仓归属：仅「仓位已对齐 + 止损挂妥」后才登记建档；空仓则清档。
                     # 若刚写了 reentry_due（击穿平仓后本轮无法重进），必须保留该标记。
                     _sync_owned_registry(snap, keep_reentry=bool(tst.get("reentry_due")))
@@ -2865,14 +2903,14 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
     if target_dir > 0 and E.LONG_ON_FUT:
         M.log("  目标：合约多头 %.3f %s（当前 %+.3f）· 占用保证金 ≈ %.2f USDT"
               % (snap["equity"] * expo * _sf_now / price, bnc.symbol, snap["fut_amt"],
-                 snap["equity"] * expo * _sf_now / max(cfg["binance"]["leverage"], 1)))
+                 snap["equity"] * expo * _sf_now / max(to_float(cfg["binance"].get("leverage"), 1), 1)))
     elif target_dir > 0:
         M.log("  目标：现货持有 %.6f %s（当前 %.6f）"
               % (snap["equity"] * expo / price, bnc.base, snap["spot_qty"]))
     elif target_dir < 0:
         M.log("  目标：合约空头 %.3f %s（当前 %+.3f）· 占用保证金 ≈ %.2f USDT"
               % (snap["equity"] * expo * _sf_now / price, bnc.symbol, snap["fut_amt"],
-                 snap["equity"] * expo * _sf_now / max(cfg["binance"]["leverage"], 1)))
+                 snap["equity"] * expo * _sf_now / max(to_float(cfg["binance"].get("leverage"), 1), 1)))
     else:
         M.log("  目标：空仓（当前现货 %.6f / 合约 %+.3f）"
               % (snap["spot_qty"], snap["fut_amt"]))
@@ -2980,9 +3018,21 @@ def main():
     # 解析 --refresh：日志多处提示「可加 --refresh 重拉」，以前这里没解析，
     # 用户照做却仍用旧缓存。现在真正生效（强制重拉行情）。
     refresh = "--refresh" in argv
+    # 本机时钟校准：closed_bars 用「本机现在」判断哪根已收盘，时钟快几个小时就会
+    # 把还在走的那根当成已收盘、用半成品收盘价算信号并真下单。btc_monitor 入口
+    # 已有同样的校准，手动跑 btc_trade.py --live 的入口不能缺。
+    # _send_once 只在 _offset is None 时才 sync_time，这里复用已算好的偏移不额外打请求。
+    clock_off = 0
+    try:
+        clock_off = bnc._offset if bnc._offset is not None else bnc.sync_time()
+    except Exception as e:
+        M.log("  （时钟校准跳过：%s）" % e)
+    if abs(clock_off) > 600000:
+        M.log("  ⚠ 本机时钟偏差 %.1f 分钟，已按服务器时间修正（建议校准系统时间）"
+              % (clock_off / 60000.0))
     raw = M.load_bars(st["symbol"], force=refresh,
                       max_age_h=float(st.get("cache_max_age_hours", 1)))
-    bars = M.closed_bars(raw)
+    bars = M.closed_bars(raw, now_ms=int(time.time() * 1000) + clock_off)
     if not bars:
         # 一根已收盘日线都没有（数据异常 / 首次运行没拉到）→ 绝不能靠猜下单
         M.log("")
@@ -3052,7 +3102,7 @@ def main():
             M.log("")
             M.log("=" * 100)
             return 4
-        _lag = (time.time() * 1000.0 - bars[-1]["t"]) / 86400000.0
+        _lag = (time.time() * 1000.0 + clock_off - bars[-1]["t"]) / 86400000.0
         if _lag > M.STALE_BAR_DAYS:
             M.log("")
             M.log("  ✘ 行情不是最新的：最新已收盘日线是 %s，距今 %.1f 天（阈值 %.1f）→ 拒绝下单。"

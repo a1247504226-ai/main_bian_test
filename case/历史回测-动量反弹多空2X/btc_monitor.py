@@ -1050,18 +1050,22 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
             actions.append("应持 %.6f BTC（名义 %.2f USDT，敞口 %.2f×）"
                            % (pos["qty"], pos["notional"], pos["expo"]))
             if pos.get("stop_px"):
+                # 与 preview / sync_stop_order 同算法取整到 tickSize，否则邮件上
+                # 写的价可能根本挂不上；此处无 API Key，只能用推演成本价，明确标注。
+                _side = "short" if sig < 0 else "long"
+                _sp = float(cfg["strategy"].get("short_stop" if sig < 0 else "long_stop") or 0.0)
+                _disp = _stop_trigger_price(pos["entry_px"], _sp, _fut_tick(cfg), _side) \
+                    or pos["stop_px"]
                 if sig < 0:
-                    actions.append("【要挂的止损单】方向：买入平空 · 触发价 %.2f · 类型：止损市价单"
-                                   "（成本价 %.2f × %.2f = %.2f，即逆行 %.0f%%）"
-                                   % (pos["stop_px"], pos["entry_px"],
-                                      1.0 + pos["short_stop"], pos["stop_px"],
-                                      pos["short_stop"] * 100.0))
+                    actions.append("【要挂的止损单·推演参考】方向：买入平空 · 触发价 %.2f · 止损市价单"
+                                   "（推演成本价 %.2f × %.2f，即逆行 %.0f%%）"
+                                   % (_disp, pos["entry_px"],
+                                      1.0 + pos["short_stop"], pos["short_stop"] * 100.0))
                 else:
-                    actions.append("【要挂的止损单】方向：卖出平多 · 触发价 %.2f · 类型：止损市价单"
-                                   "（成本价 %.2f × %.2f = %.2f，即逆行 %.0f%%，等信号翻转再开）"
-                                   % (pos["stop_px"], pos["entry_px"],
-                                      1.0 - pos["long_stop"], pos["stop_px"],
-                                      pos["long_stop"] * 100.0))
+                    actions.append("【要挂的止损单·推演参考】方向：卖出平多 · 触发价 %.2f · 止损市价单"
+                                   "（推演成本价 %.2f × %.2f，即逆行 %.0f%%，等信号翻转再开）"
+                                   % (_disp, pos["entry_px"],
+                                      1.0 - pos["long_stop"], pos["long_stop"] * 100.0))
         return actions, notes
 
     if no_account:
@@ -1085,9 +1089,20 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
                 actions.append("参考成本价 %.2f，当前 %.2f，浮动盈亏 %s USDT（%s）"
                                % (pos["entry_px"], pos["cur_px"],
                                   money(pos["upnl"]), pct(pos["upnl_pct"])))
-            if sig < 0 and pos.get("stop_px"):
-                actions.append("【止损参考】买入平空 · 触发价 %.2f（逆行 %.0f%% 市价买回）"
-                               % (pos["stop_px"], pos["short_stop"] * 100.0))
+            if pos.get("stop_px"):
+                # 双向 + 与 sync_stop_order 同算法取整到 tickSize（省权重路径没有
+                # 实盘成本价，只能按推演成本价给参考，文案明确标「参考」）。
+                _side = "short" if sig < 0 else "long"
+                _sp = float(cfg["strategy"].get("short_stop" if sig < 0 else "long_stop") or 0.0)
+                _disp = _stop_trigger_price(pos["entry_px"], _sp, _fut_tick(cfg), _side) \
+                    or pos["stop_px"]
+                if sig < 0:
+                    actions.append("【止损参考·推演】买入平空 · 触发价 %.2f（逆行 %.0f%% 市价买回）"
+                                   % (_disp, pos["short_stop"] * 100.0))
+                else:
+                    actions.append("【止损参考·推演】卖出平多 · 触发价 %.2f"
+                                   "（逆行 %.0f%%，触发后等信号翻转再开）"
+                                   % (_disp, pos["long_stop"] * 100.0))
         return actions, notes
 
     import btc_trade as T
@@ -1127,6 +1142,12 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
     _manual_flat_now = bool(sig != 0 and _tst_p.get("manual_flat_dir")
                             and int(T.to_float(_tst_p.get("manual_flat_dir"))) == int(sig))
     _skip_stop_hint = _locked_now or _manual_flat_now
+    if _skip_stop_hint:
+        # 账户实际空仓（多头止损锁仓中 / 用户手动平仓后的静默期）：
+        # 执行计划已不提示挂单，但邮件详情卡的 stop_row 只看 pos["stop_px"]，
+        # 仍会显示「止损价…跌到此价市价卖出」→ 照着挂会留孤儿条件单。
+        # 这里统一清掉，让详情卡与执行计划口径一致。
+        pos["stop_px"] = None
 
     # ⚠ 止损价必须按「实盘成本价」算，不能按引擎推演价：
     #   加仓（--rebalance）后交易所的成本价会变成加权平均（实测 80847 → 77743），
@@ -2677,6 +2698,12 @@ def main():
         notes = []
     else:
         orders, notes = build_order_plan(pos, cfg, bnc, ref_price, snap=_acct_snap)
+    # build_order_plan 内 T.preview 抛异常时只写 notes「读取账户失败 → 跳过下单」，
+    # 但 live_enabled 不看 notes → 仍会真实下单，与「跳过下单」的承诺相反。
+    # 计划没算完整就绝不下单（宁可不下单，也不要下错单）。
+    _plan_blocked = any(str(n).startswith("读取账户失败") for n in notes)
+    if _plan_blocked:
+        block_live = True
     live_enabled = (_enabled_ok and bool(live) and not block_live and bnc is not None
                     and _need_account and _acct_snap is not None
                     and (not pending or explicit_live))
@@ -2698,6 +2725,8 @@ def main():
             _blk_why = "价格疑似错位"
         elif bnc is None:
             _blk_why = "下单模块未就绪（初始化失败）"
+        elif _plan_blocked:
+            _blk_why = "执行计划读取账户失败（预览未完成）"
         elif _need_account and _acct_snap is None:
             _blk_why = "读取币安账户失败"
         else:
@@ -2768,7 +2797,10 @@ def main():
         "bnc": bnc, "ref_price": ref_price,
         # 账户快照复用：本轮查过就传给邮件卡片，避免同一轮重复读账户；
         # 没查就带 acct_cache（上次查询结果），卡片显示「上次查询」。
-        "acct_snap": _acct_snap, "acct_queried": _need_account,
+        # ⚠ queried 必须是「本轮真的拿到快照」，不能用 _need_account：
+        #   _need_account=True 但 snapshot 失败时，卡片会以 queried=True 再打一次
+        #   snapshot + fut_open_orders，违背省权重、正是 418 限流诱因。
+        "acct_snap": _acct_snap, "acct_queried": _acct_snap is not None,
         "acct_cache": state.get("acct_cache"),
     }
 

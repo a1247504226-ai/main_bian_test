@@ -85,7 +85,10 @@ HALVING_DATES_UTC = (
     1713571200000,   # 2024-04-20 00:00 UTC
 )
 HALVING_EXTRAPOLATE_DAYS = 1421
-SHORT_STOP = None           # 空头固定止损（None = 关闭；0.05 = 逆行 5% 平仓）
+SHORT_STOP = 0.05           # 空头固定止损（None = 关闭；现行 0.05 = 逆行 5% 平仓）
+                            # ⚠ 内置默认必须跟现行口径：配置读取失败/解析异常时
+                            #   _apply_monitor_config 会 return，用这里的默认值继续跑，
+                            #   旧值 None 会让整个回测静默变成「空头无止损」的另一套策略。
 # 多头腿的载体：False = 现货（不付资金费，但买不了超过本金的量）；
 #                  True  = 合约（付资金费，但敞口可以 >1，代价是有爆仓线）。
 # ⚠ 必须与 EXPOSURE_CAP 自洽：cap > 1 时只能是 True —— 现货买不到超过权益的量，
@@ -187,10 +190,13 @@ def _apply_monitor_config():
     VT = _f(s, "vt", VT)
     EXPOSURE_CAP = _f(s, "exposure_cap", EXPOSURE_CAP)
     WARMUP = int(_f(s, "warmup", WARMUP))
+    if WARMUP < 1:                   # 0 会让 i=0 时 sig[-1]/bars[-1] 取到未来K线
+        WARMUP = 1
+        log("  ⚠ strategy.warmup < 1 → 已钳到 1（0 会造成静默前视偏差）")
     REGIME_MA = int(_f(s, "regime_ma", REGIME_MA))
     ATR_N = int(_f(s, "atr_n", ATR_N))
     if ATR_N < 1:                    # atr() 里要除以窗口，0 会直接除零
-        ATR_N = 14
+        ATR_N = 10                   # 回退到现行窗口，别退回旧的 Wilder 14
     _h0 = int(_f(s, "halving_long_blackout_start", HALVING_BLACKOUT_START))
     _h1 = int(_f(s, "halving_long_blackout_end", HALVING_BLACKOUT_END))
     if (_h0 == 0 and _h1 == 0) or (0 <= _h0 < _h1 <= 60):
@@ -655,6 +661,11 @@ def _check_args(capital, L, atr_n, vt, exposure_cap, warmup):
     for nm, v in (("vt", vt), ("exposure_cap", exposure_cap), ("warmup", warmup)):
         if v != v or v < 0:
             bad.append("%s 不能为负或 NaN（当前 %r）" % (nm, v))
+    # config_problems 已在下单入口拦 warmup<=0，但本函数会被回测/分析脚本直接调用；
+    # 0 会让 i=0 用 sig[-1]/bars[-1]（最后一根未来K线），且 audit_hybrid 同缺陷，
+    # 自检仍显示「一致」—— 必须在这里也挡住。
+    if warmup == warmup and warmup < 1:
+        bad.append("预热期 warmup 必须 >= 1（当前 %r；0 会造成静默前视偏差）" % warmup)
     if bad:
         raise ValueError("参数非法：" + "；".join(bad))
 
@@ -1172,8 +1183,13 @@ def main():
     sig_s = [min(x, 0) for x in sig]
     r_l = backtest_hybrid(bars, sig_l, capital=CAPITAL, L=LEVERAGE)
     r_s = backtest_hybrid(bars, sig_s, capital=CAPITAL, L=LEVERAGE)
-    # 全程做多、但保留波动率目标仓位（不择时）——用来看「仓位管理」单独值多少
-    r_b = backtest_hybrid(bars, [1] * len(bars), capital=CAPITAL, L=1.0)
+    # 全程做多、但保留波动率目标仓位（不择时）——用来看「仓位管理」单独值多少。
+    # ⚠ 两个坑：① 不能沿用默认 long_stop=0.20 —— 多头 20% 止损触发后 ml_locked
+    #   等「信号翻转」解锁，而这里信号恒为 +1 → 永久锁仓，0.62× 是锁仓假象；
+    #   ② L 必须跟现行 LEVERAGE=3，L=1 会被保证金闸门把敞口截到 1×，
+    #   波动率定仓根本没生效。两条都修好才是干净的「只做仓位管理」对照。
+    r_b = backtest_hybrid(bars, [1] * len(bars), capital=CAPITAL,
+                          L=LEVERAGE, long_stop=None)
 
     def _sumline(label, rr):
         s2 = rr["stats"]
@@ -1430,6 +1446,14 @@ def main():
     ymap = yearly_map(bars)
     wf_eq, picks = walk_forward_equity(rets, PARAM_SETS, ymap, WARMUP, n, 5)
     wf_st = stats(wf_eq)
+    # ⚠ stats() 用「非 None 点数 / 365.25」当年数；WF 曲线前 WARMUP 根是 None，
+    #   于是年数被少算 WARMUP 根 → 年化/Calmar 系统性高估，甚至把
+    #   「WF 是否优于当前方案」的结论翻转。这里按整段 n 重算年化与 Calmar。
+    _wf_years = n / 365.25
+    wf_st["cagr"] = (wf_st["final"] ** (1.0 / _wf_years) - 1.0
+                     if wf_st["final"] > 0 and _wf_years > 0 else -1.0)
+    wf_st["calmar"] = (wf_st["cagr"] / abs(wf_st["mdd"])
+                       if wf_st["mdd"] < 0 else 0.0)
     hr("-")
     log(row([("方案", 34, "left"), ("终值", 10, "right"), ("年化", 9, "right"),
              ("最大回撤", 10, "right"), ("Calmar", 8, "right")]))
@@ -1612,7 +1636,10 @@ def main():
 
     _scan = []
     for _ma in (20, 30, 40, 50, 60, 80, 100, 120):
-        s2 = regime_long(bars, sig_ema_cross(bars, PRIMARY_SET[0], PRIMARY_SET[1]), _ma)
+        # 必须与现行策略同口径（含减半禁多）：否则「sig=0 改做空」的敏感性扫描
+        #   评估的是另一套策略，与第 1 步/第 6 步的结论自相矛盾。
+        s2 = halving_blackout(bars, regime_long(
+            bars, sig_ema_cross(bars, PRIMARY_SET[0], PRIMARY_SET[1]), _ma))
         a2 = backtest_hybrid(bars, s2, capital=CAPITAL, L=LEVERAGE)["stats"]["final"]
         b2 = backtest_hybrid(bars, [-1 if x == 0 else x for x in s2],
                              capital=CAPITAL, L=LEVERAGE)["stats"]["final"]
