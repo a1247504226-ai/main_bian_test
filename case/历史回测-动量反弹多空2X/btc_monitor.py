@@ -2678,7 +2678,13 @@ def main():
     _can_manual_enter = (_enabled_ok and bool(live) and not block_live
                          and bnc is not None and _need_account
                          and _acct_snap is not None and (not pending or explicit_live))
+    # 第46轮修：若本轮翻转了参与起点，但随后 T.preview 抛异常导致计划没算完整、
+    # 实际不下单，必须把参与起点回滚，否则「实盘一笔没下却已按这笔滚仓记账，
+    # 次日 _need_account=False 永不补开」（#153 同类回归）。
+    _entered_this_run = False
+    _prev_participate_from = state.get("participate_from")
     if pending and pos["dir"] != 0 and (pos["dir"] != old or _can_manual_enter):
+        _entered_this_run = True
         participating, pending = True, False
         pos["pending"] = False
         pos["now_equity"] = pos["base"] + pos["upnl"]
@@ -2704,6 +2710,14 @@ def main():
     _plan_blocked = any(str(n).startswith("读取账户失败") for n in notes)
     if _plan_blocked:
         block_live = True
+        if _entered_this_run:
+            participating, pending = False, True
+            pos["pending"] = True
+            if _prev_participate_from is None:
+                state.pop("participate_from", None)
+            else:
+                state["participate_from"] = _prev_participate_from
+            log("      ↩ 执行计划读取账户失败，已回滚本轮参与起点翻转（未下单，不计入账户）")
     live_enabled = (_enabled_ok and bool(live) and not block_live and bnc is not None
                     and _need_account and _acct_snap is not None
                     and (not pending or explicit_live))

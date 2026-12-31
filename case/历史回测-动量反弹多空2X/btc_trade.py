@@ -2004,9 +2004,9 @@ def sync_stop_order(cfg, bnc, snap, price):
         except Exception as e:
             errors.append("stop_working_type=CONTRACT_PRICE 取最新成交价失败：%s" % e)
         if _bad or basis <= 0:
-            basis = 0.0
-            errors.append("stop_working_type=CONTRACT_PRICE 无法取得最新成交价，"
-                          "不能按昨收判断击穿（本轮不挂/不撤单，请核对配置）")
+            # 第46轮修：必须立即返回！否则会继续撤掉旧止损单或挂错新单，
+            # 与「本轮不挂/不撤单」的承诺相反，可能把唯一有效保护撤掉。
+            return acts, notes, errors
     breached = basis > 0 and (basis <= want if is_long else basis >= want)
 
     # 挑出「方向正确（BUY 平空）+ 触发价匹配」的那一张留下，其余算旧单。

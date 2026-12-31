@@ -1446,14 +1446,11 @@ def main():
     ymap = yearly_map(bars)
     wf_eq, picks = walk_forward_equity(rets, PARAM_SETS, ymap, WARMUP, n, 5)
     wf_st = stats(wf_eq)
-    # ⚠ stats() 用「非 None 点数 / 365.25」当年数；WF 曲线前 WARMUP 根是 None，
-    #   于是年数被少算 WARMUP 根 → 年化/Calmar 系统性高估，甚至把
-    #   「WF 是否优于当前方案」的结论翻转。这里按整段 n 重算年化与 Calmar。
-    _wf_years = n / 365.25
-    wf_st["cagr"] = (wf_st["final"] ** (1.0 / _wf_years) - 1.0
-                     if wf_st["final"] > 0 and _wf_years > 0 else -1.0)
-    wf_st["calmar"] = (wf_st["cagr"] / abs(wf_st["mdd"])
-                       if wf_st["mdd"] < 0 else 0.0)
+    # ⚠ 第46轮修（回退 cb2956a 的错误「修正」）：stats() 先滤掉 None 再用
+    #   「非 None 点数 / 365.25」当年数，final = eq[-1]/eq[0] 也是从第一个非 None 点算起，
+    #   分子分母本就自洽。若强行按整段 n 重算年化/Calmar，等于把前 WARMUP 根空仓期
+    #   计入年数却不计入收益起点 → 年化被系统性低估（189.93%→184.57%）、
+    #   Calmar 4.151→4.033，反而把「WF 是否优于当前方案」的结论翻转。保持 stats() 原值。
     hr("-")
     log(row([("方案", 34, "left"), ("终值", 10, "right"), ("年化", 9, "right"),
              ("最大回撤", 10, "right"), ("Calmar", 8, "right")]))
