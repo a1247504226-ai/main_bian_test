@@ -53,6 +53,17 @@ BINANCE_SOURCES = (
 )
 MS = {"1h": 3600_000, "4h": 4 * 3600_000, "1d": 86400_000}
 
+# [修B3] 关键参数的权威缺省值（与 config.json / 回测引擎口径一致）。
+# 之前同一文件里 ema_slow 缺省既有 200 又有 185、short_mayer_min 缺省 0.0
+# （=静默关掉深跌过滤），config 缺字段时主程序与 verify.py 会一起用错值，
+# 交叉验证照样报「0 不一致」—— 形成验证盲区。统一到这一处作为唯一来源。
+CFG_DEFAULTS = {
+    "ema_fast": 50, "ema_slow": 185, "stop_atr": 7.0,
+    "max_stop_pct": 0.25, "cooldown_bars": 60,
+    "short_mayer_min": 0.82, "mayer_ma": 200, "leverage": 2.0,
+    "signal_timeframe": "1h", "filter_timeframe": "4h",
+}
+
 
 # ------------------------------------------------------------------ 工具
 def log(msg):
@@ -69,7 +80,15 @@ def load_cfg():
     if not os.path.exists(CFG_PATH):
         raise SystemExit(f"找不到配置文件 {CFG_PATH}，请先运行 install.bat")
     with io.open(CFG_PATH, encoding="utf-8") as f:
-        return json.load(f)
+        cfg = json.load(f)
+    # [修B3] 缺关键字段时明确告警（不阻断运行，回退到权威缺省值），
+    # 避免「配置漏字段 -> 静默换一套参数」却无人知晓。
+    missing = [k for k in CFG_DEFAULTS if k not in cfg]
+    if missing:
+        log("警告：config.json 缺少关键字段 " + ", ".join(missing)
+            + "；回退到权威缺省值 "
+            + ", ".join(f"{k}={CFG_DEFAULTS[k]}" for k in missing))
+    return cfg
 
 
 def load_state():
@@ -555,13 +574,13 @@ def snapshot(cfg, provider=None, price_provider=None):
     ft = klines(sym, ft_iv, 1000, provider=provider)
     c = [b["close"] for b in ft]
     ef = ema(c, int(cfg.get("ema_fast", 50)))
-    es = ema(c, int(cfg.get("ema_slow", 200)))
+    es = ema(c, int(cfg.get("ema_slow", CFG_DEFAULTS["ema_slow"])))
     a = atr_wilder(st, 14)
     last_ft, last_st = ft[-1], st[-1]
     efv, esv = ef[-1], es[-1]
     # 与回测引擎一致：引擎要求最后一根已收盘 4h K 线的下标 >= ema_slow+1，
     # 即已收盘根数 >= ema_slow+2。少一根就会提前一个 4h 周期入场。
-    if efv is None or esv is None or len(ft) < int(cfg.get("ema_slow", 200)) + 2:
+    if efv is None or esv is None or len(ft) < int(cfg.get("ema_slow", CFG_DEFAULTS["ema_slow"])) + 2:
         raise RuntimeError("4h EMA 预热未完成，请稍后再试")
     up = (efv > esv) and (last_ft["close"] > esv)
     dn = (efv < esv) and (last_ft["close"] < esv)
@@ -569,7 +588,7 @@ def snapshot(cfg, provider=None, price_provider=None):
     # 做空端深跌过滤（Mayer 倍数）：1d 收盘 / 1d SMA200 < short_mayer_min 时不开新空。
     # 只拦「开新空」的入场，不改 want 本身（已有空单的止损/趋势失效离场仍按原逻辑走）。
     mayer = None
-    smin = float(cfg.get("short_mayer_min", 0.0) or 0.0)
+    smin = float(cfg.get("short_mayer_min", CFG_DEFAULTS["short_mayer_min"]) or 0.0)
     if smin > 0:
         try:
             d1 = klines(sym, "1d", 300, provider=provider)
@@ -578,12 +597,18 @@ def snapshot(cfg, provider=None, price_provider=None):
             if len(c1) >= n_ma:
                 ma1 = sum(c1[-n_ma:]) / n_ma
                 mayer = (c1[-1] / ma1) if ma1 > 0 else None
+            else:
+                # [修B4] 1d 数据不足、Mayer 算不出来：按红线1「不确定的分支一律
+                # 拒绝操作」处理，与 except 分支一致，不做新空。
+                log(f"做空端深跌过滤 1d 数据不足（{len(c1)}<{n_ma}），本轮不做空")
         except Exception as ex:                     # noqa: BLE001
             log(f"做空端深跌过滤取 1d 数据失败，本轮不做空：{ex}")
             want_entry = "flat" if want == "short" else want
             mayer = None
         else:
-            want_entry = "flat" if (want == "short" and mayer is not None and mayer < smin) else want
+            # [修B4] mayer 算不出（数据不足 / MA=0）时同样不许开新空。
+            # 旧逻辑 mayer is None 会放行开空，与取数失败时的保守策略相反。
+            want_entry = "flat" if (want == "short" and (mayer is None or mayer < smin)) else want
     else:
         want_entry = want
     # 实时价格单独取（未收盘价不影响 EMA/ATR 判定，只用于止损监控）
@@ -666,6 +691,13 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
                 if s.get("last_filter_bar") else True
             need = have_pos or new_filter_bar or s.get("pending")
             if not need:
+                # [修B1] 跳过也是一次成功运行：必须刷新心跳并落盘。
+                # 否则空仓时完整流程 4h 才跑一次，gap_h 会累积到 4h，
+                # 每日邮件每轮都误报「监测中断约 X 小时」（阈值 2h）。
+                # 不动 last_filter_bar / last_bar_t，保持快速路径语义。
+                s["last_run"] = int(time.time())
+                save_state(s)
+                log("本轮跳过（无新 4h 收盘且空仓），心跳已刷新")
                 # 跳过（非失败）：返回带标记的 snap，避免上层重试脚本误判
                 return s, {"skipped": True, "want": s.get("mode", "flat"),
                            "price": s.get("last_price", 0.0),
@@ -774,7 +806,7 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
                 f"≥ {max_stop_pct*100:.0f}%，本轮不进场")
     elif mode == "flat" and not s.get("pending") and want == "short" and want_entry == "flat":
         mm = snap.get("mayer")
-        log(f"[做空端深跌过滤] 1d Mayer={mm:.3f} < {float(cfg.get('short_mayer_min', 0)):.2f}，本轮不开空"
+        log(f"[做空端深跌过滤] 1d Mayer={mm:.3f} < {float(cfg.get('short_mayer_min', CFG_DEFAULTS['short_mayer_min'])):.2f}，本轮不开空"
             if mm is not None else "[做空端深跌过滤] 1d 数据不足，本轮不开空")
 
     s["equity"] = eq

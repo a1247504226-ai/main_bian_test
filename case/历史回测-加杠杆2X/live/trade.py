@@ -96,10 +96,13 @@ def _commit_fresh_pend(cfg, fresh_pend, target, stop_px, bar_t, snap, fill_px=0.
     # [坑75] 成交发生在信号 bar 收盘后的下一根开盘（= bar_t + 1h），
     # 冷却与持仓时长必须从「成交 bar」起算，才与回测引擎 last_exit_i=成交bar 一致；
     # 旧写法从信号 bar 起算，趋势失效离场后比引擎早 1 小时解除冷却。
-    bar_ms = 3600_000
-    fill_t = bar_t + bar_ms if bar_t else bar_t
+    # [修B5] 与 step() 一致按 MS[signal_timeframe] 取周期毫秒数，
+    # 不再硬编码 3600_000。手册禁止改 signal_timeframe，但硬编码会在
+    # 未来真改周期时让「成交时刻 / 冷却」与状态机分叉。
+    st_ms = L.MS.get(cfg.get("signal_timeframe", "1h"), 3600_000)
+    fill_t = bar_t + st_ms if bar_t else bar_t
     if fresh_pend == "exit":
-        cd_ms = int(cfg.get("cooldown_bars", 60)) * 3600_000
+        cd_ms = int(cfg.get("cooldown_bars", 60)) * st_ms
         lev = float(cfg.get("leverage", 2.0))
         cost = 2.0 * (float(cfg.get("fee", 0.0005)) + float(cfg.get("slip", 0.0003)))
         entry_px = float(s.get("entry_price") or 0.0)

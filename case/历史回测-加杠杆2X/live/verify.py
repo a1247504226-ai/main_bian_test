@@ -17,7 +17,7 @@ ST, FTL, DTL = D.load("1h"), D.load("4h"), D.load("1d")
 # 参数一律从 config.json 读，改策略参数后验证自动跟随（不再写死 50/200）
 _CFG = L.load_cfg()
 _EF = int(_CFG.get("ema_fast", 50))
-_ES = int(_CFG.get("ema_slow", 200))
+_ES = int(_CFG.get("ema_slow", L.CFG_DEFAULTS["ema_slow"]))
 P = D.make("1h", "4h", entry_mode="state", ema_fast=_EF, ema_slow=_ES)
 FT = E.build_filter(FTL, P)
 ST_CLOSE = [b["t"] + P["st_ms"] for b in ST]
@@ -107,7 +107,7 @@ def replay():
     cd = int(cfg.get("cooldown_bars", 60))
     sl = float(cfg.get("stop_atr", 7.0))
     lev = float(cfg.get("leverage", 2.0))
-    smin = float(cfg.get("short_mayer_min", 0.0) or 0.0)
+    smin = float(cfg.get("short_mayer_min", L.CFG_DEFAULTS["short_mayer_min"]) or 0.0)
     msp = float(cfg.get("max_stop_pct", 0.25))
     res = E.run(ST, FTL, D.make("1h", "4h", entry_mode="state", rr=0.0, sl_atr=sl,
                                 state_exit=True, max_stop_pct=msp, cooldown=cd,

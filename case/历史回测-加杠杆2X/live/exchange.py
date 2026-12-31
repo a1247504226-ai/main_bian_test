@@ -1120,10 +1120,13 @@ class BinanceFutures:
         report["balance"] = self.balance()
         report["position"] = self.position(symbol)
         f = self.filters(symbol)
+        # [修B2] 复用 min_notional()（坑36 已兼容 MIN_NOTIONAL / NOTIONAL 双字段），
+        # 不再硬取 f["MIN_NOTIONAL"] —— 币安改字段名后此处会 KeyError 崩溃。
+        mn = self.min_notional(symbol)
         report["filters"] = {
             "stepSize": f["LOT_SIZE"]["stepSize"],
             "tickSize": f["PRICE_FILTER"]["tickSize"],
-            "minNotional": f["MIN_NOTIONAL"]["notional"],
+            "minNotional": str(mn),
         }
         try:
             t = self._request("GET", "/fapi/v1/ticker/price", {"symbol": symbol})
@@ -1131,7 +1134,7 @@ class BinanceFutures:
         except BinanceError:
             report["price"] = None
         if report["price"]:
-            min_qty = self.round_qty(symbol, Decimal(f["MIN_NOTIONAL"]["notional"]) / Decimal(str(report["price"])))
+            min_qty = self.round_qty(symbol, mn / Decimal(str(report["price"])))
             report["min_qty_for_notional"] = str(min_qty)
             report["margin_for_min_notional"] = round(
                 float(min_qty) * report["price"] / leverage, 2)
