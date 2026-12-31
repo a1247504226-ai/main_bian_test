@@ -597,18 +597,16 @@ def snapshot(cfg, provider=None, price_provider=None):
             if len(c1) >= n_ma:
                 ma1 = sum(c1[-n_ma:]) / n_ma
                 mayer = (c1[-1] / ma1) if ma1 > 0 else None
-            else:
-                # [修B4] 1d 数据不足、Mayer 算不出来：按红线1「不确定的分支一律
-                # 拒绝操作」处理，与 except 分支一致，不做新空。
-                log(f"做空端深跌过滤 1d 数据不足（{len(c1)}<{n_ma}），本轮不做空")
         except Exception as ex:                     # noqa: BLE001
             log(f"做空端深跌过滤取 1d 数据失败，本轮不做空：{ex}")
             want_entry = "flat" if want == "short" else want
             mayer = None
         else:
-            # [修B4] mayer 算不出（数据不足 / MA=0）时同样不许开新空。
-            # 旧逻辑 mayer is None 会放行开空，与取数失败时的保守策略相反。
-            want_entry = "flat" if (want == "short" and (mayer is None or mayer < smin)) else want
+            # [审查回退·修B4] 必须与回测引擎 signals() 的 Mayer 过滤口径一致：
+            # 引擎在 1d SMA200 未预热（mayer=None）时放行开空，若这里拦掉会导致
+            # verify.py 回放分叉（8311.55x/197笔 vs 引擎 11124.38x/199笔）。
+            # 实盘 1d 固定取 300 根、SMA200 需 200 根，只有取数异常才走 except 保守分支。
+            want_entry = "flat" if (want == "short" and mayer is not None and mayer < smin) else want
     else:
         want_entry = want
     # 实时价格单独取（未收盘价不影响 EMA/ATR 判定，只用于止损监控）
