@@ -255,15 +255,18 @@ def _unknown_args(argv, known, value_flags=()):
     实际连主网真下单。宁可报错退出，也不能猜。
     value_flags 是「后面跟一个取值」的参数（如 --json <路径>），其取值不算未知。
     """
-    bad, skip = [], False
-    for a in argv:
-        if skip:
-            skip = False
-            continue
+    # 第48轮修：value_flags 的取值若以 -- 开头，说明是漏填参数（如 `--dump-html --no-mail`），
+    # 旧写法会无条件吞掉后一参数 → --no-mail 失效、生成名为 --no-mail 的文件并照常发信。
+    bad, i = [], 0
+    while i < len(argv):
+        a = argv[i]
         if a in value_flags:
-            skip = True
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                bad.append("%s 缺少参数值" % a)
+            i += 2
             continue
         if a in known:
+            i += 1
             continue
         bad.append(a)
     return bad
@@ -2269,6 +2272,9 @@ def main():
             html_out = argv[argv.index("--dump-html") + 1]
         except IndexError:
             html_out = os.path.join(HERE, "monitor_mail_preview.html")
+        # 第48轮修：头部注释明确「本地预览用，不发邮件」，但此前只挡了 auto_live，
+        # 未置 no_mail → 已启用邮件且当日未发过时 --dump-html 会真的发一封信。
+        no_mail = True
 
     try:
         cfg = load_config()
@@ -2368,7 +2374,8 @@ def main():
     clock_off = 0
     try:
         import btc_trade as T
-        clock_off = T.Binance(cfg, testnet_override).sync_time()
+        # 第48轮修：对时失败时 sync_time() 返回 None，不能拿 None 做 abs()/加法
+        clock_off = T.Binance(cfg, testnet_override).sync_time() or 0
     except Exception as e:
         log("      （时钟校准跳过：%s）" % e)
     if abs(clock_off) > 600000:
@@ -2683,6 +2690,8 @@ def main():
     # 次日 _need_account=False 永不补开」（#153 同类回归）。
     _entered_this_run = False
     _prev_participate_from = state.get("participate_from")
+    _prev_now_equity = pos.get("now_equity")
+    _prev_now_mult = pos.get("now_mult")
     if pending and pos["dir"] != 0 and (pos["dir"] != old or _can_manual_enter):
         _entered_this_run = True
         participating, pending = True, False
@@ -2710,17 +2719,24 @@ def main():
     _plan_blocked = any(str(n).startswith("读取账户失败") for n in notes)
     if _plan_blocked:
         block_live = True
-        if _entered_this_run:
-            participating, pending = False, True
-            pos["pending"] = True
-            if _prev_participate_from is None:
-                state.pop("participate_from", None)
-            else:
-                state["participate_from"] = _prev_participate_from
-            log("      ↩ 执行计划读取账户失败，已回滚本轮参与起点翻转（未下单，不计入账户）")
     live_enabled = (_enabled_ok and bool(live) and not block_live and bnc is not None
                     and _need_account and _acct_snap is not None
                     and (not pending or explicit_live))
+    # 第48轮修：#189 回滚条件太窄 —— 除 T.preview 异常外，信号翻转 + 读账户失败/stale/
+    # 错价/bnc 未就绪时 live_enabled 同样为 False，实盘零下单却已按该笔滚仓记账。
+    # 演练模式（live=False）不回滚，保持邮件推演口径；自动下单模式只要没真下单就回滚。
+    _must_rollback = _plan_blocked or (_enabled_ok and bool(live) and not live_enabled)
+    if _must_rollback and _entered_this_run:
+        participating, pending = False, True
+        pos["pending"] = True
+        pos["now_equity"] = _prev_now_equity
+        pos["now_mult"] = _prev_now_mult
+        if _prev_participate_from is None:
+            state.pop("participate_from", None)
+        else:
+            state["participate_from"] = _prev_participate_from
+        log("      ↩ 本轮未真实下单（%s），已回滚参与起点翻转（不计入账户）"
+            % ("执行计划读取账户失败" if _plan_blocked else "下单闸拦截"))
 
     if _enabled_ok and live and not _need_account:
         log("[6/6] 本轮无信号变化（也无需核对账户）→ 不查币安账户、不下单（省 API 权重）。")

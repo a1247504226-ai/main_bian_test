@@ -628,9 +628,11 @@ class Binance:
                     return self._offset
             except Exception:
                 continue
-        self._offset = 0
-        M.log("      ⚠ 连不上币安的服务器时间接口，按本机时钟处理（可能需要代理）")
-        return 0
+        # 第48轮修：对时失败不再返回 0 伪装成「零偏移」——调用方需要区分
+        # 「真的零偏移」和「压根没对上时」，后者用本机时钟算 closed_bars 会有前视风险。
+        self._offset = None
+        M.log("      ⚠ 连不上币安的服务器时间接口，无法校准本机时钟（可能需要代理）")
+        return None
 
     def preflight(self):
         """开跑前探一下交易接口通不通，返回 (是否可用, 说明)。
@@ -1811,8 +1813,13 @@ def run_action(bnc, act, cfg):
             # 不必再查一次 orderStatus —— 每次查询都是额外的权重，
             # 测试网共享 IP 配额极低，能省一次是一次。
             _r_status = str(r.get("status") or "").upper()
-            _r_filled = to_float(r.get("executedQty"))
-            _r_avg = to_float(r.get("avgPrice"))
+            # 第48轮修：成交确认必须用 finite_float 挡 NaN/Inf —— max(nan, x) 仍返回 nan，
+            # 会让 `filled <= 0` 与 `0 < filled < need` 全为 False，把 0/部分成交当全平，
+            # 撤光止损后剩余仓位裸奔。非有限一律按 0 成交停下告警。
+            _r_filled, _b1 = finite_float(r.get("executedQty"))
+            _r_avg, _b2 = finite_float(r.get("avgPrice"))
+            _r_filled = 0.0 if _b1 else _r_filled
+            _r_avg = 0.0 if _b2 else _r_avg
             # ⚠ 除了 FILLED + 有成交量，还要求「均价 > 0」才跳过查询。
             #   实测测试网 RESULT 响应里 avgPrice 是 0，日志会写成「成交 0.1096 @ 0.00」，
             #   看着像没成交。均价为 0 时补查一次。
@@ -1823,8 +1830,10 @@ def run_action(bnc, act, cfg):
             #   而 "0" 是 truthy，`or` 根本不会回退到下单响应里的真实成交量 →
             #   日志永远显示「成交 0」，而且「没成交」还被当成成功，下一轮重复下单。
             #   取两者最大值才是对的。
-            filled = max(to_float(st.get("executedQty")), _r_filled)
-            avg = max(to_float(st.get("avgPrice")), to_float(r.get("avgPrice")))
+            _s_filled, _b3 = finite_float(st.get("executedQty"))
+            _s_avg, _b4 = finite_float(st.get("avgPrice"))
+            filled = max(0.0 if _b3 else _s_filled, _r_filled)
+            avg = max(0.0 if _b4 else _s_avg, _r_avg)
             if filled <= 0 and status not in ("NEW", "PARTIALLY_FILLED"):
                 # 状态说成交了，但成交量是 0 —— 对不上，宁可停下让人查，也别继续加仓
                 return False, oid, ("%s · 成交 0（订单状态与成交量不一致，已停止，"
@@ -2055,8 +2064,11 @@ def sync_stop_order(cfg, bnc, snap, price):
         try:
             r = bnc.futures_market_order(close_side, qs, reduce_only=True)
             oid = r.get("orderId", "-")
-            _r_filled = to_float(r.get("executedQty"))
-            _r_avg = to_float(r.get("avgPrice"))
+            # 第48轮修：同开仓成交确认，挡 NaN/Inf 穿透（否则误判全平并撤光止损）
+            _r_filled, _b1 = finite_float(r.get("executedQty"))
+            _r_avg, _b2 = finite_float(r.get("avgPrice"))
+            _r_filled = 0.0 if _b1 else _r_filled
+            _r_avg = 0.0 if _b2 else _r_avg
             _st = {}
             # 响应没有明确的成交量/均价时补查一次，确认真的成交
             if not (_r_filled > 0 and _r_avg > 0):
@@ -2064,7 +2076,8 @@ def sync_stop_order(cfg, bnc, snap, price):
                     _st = bnc.order_status("futures", oid) or {}
                 except Exception:
                     _st = {}
-            filled = max(to_float(_st.get("executedQty")), _r_filled)
+            _s_filled, _b3 = finite_float(_st.get("executedQty"))
+            filled = max(0.0 if _b3 else _s_filled, _r_filled)
         except Exception as e:
             _m = str(e)
             if "-2022" in _m or "ReduceOnly" in _m:
@@ -2246,7 +2259,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                 s_acts, s_notes, s_err = sync_stop_order(cfg, bnc, snap, price)
                 if s_err and any("成本价为 0" in e for e in s_err) and attempt == 1:
                     time.sleep(2)
-                    snap = snapshot(bnc, price)
+                    # 第48轮修：原地更新共享字典，不能只重绑局部 snap —— 否则外层
+                    # _execute 仍见 fut_entry=0，owned_pos 建档成本价为 0、跳过漂移校验。
+                    snap.update(snapshot(bnc, price))
                     continue
                 break
         except Exception as e:
@@ -3022,11 +3037,20 @@ def main():
     # 把还在走的那根当成已收盘、用半成品收盘价算信号并真下单。btc_monitor 入口
     # 已有同样的校准，手动跑 btc_trade.py --live 的入口不能缺。
     # _send_once 只在 _offset is None 时才 sync_time，这里复用已算好的偏移不额外打请求。
-    clock_off = 0
+    clock_off = None
     try:
-        clock_off = bnc._offset if bnc._offset is not None else bnc.sync_time()
+        # 第48轮修：强制本次真实对时，避免复用 preflight 阶段留下的 0 偏移
+        bnc._offset = None
+        clock_off = bnc.sync_time()
     except Exception as e:
         M.log("  （时钟校准跳过：%s）" % e)
+    if clock_off is None:
+        M.log("  ⚠ 无法与币安服务器对时，本机时钟可能不准 → 拒绝下单"
+              "（避免把未收盘日线当成已收盘）")
+        if live:
+            M.log("=" * 100)
+            return 9
+        clock_off = 0
     if abs(clock_off) > 600000:
         M.log("  ⚠ 本机时钟偏差 %.1f 分钟，已按服务器时间修正（建议校准系统时间）"
               % (clock_off / 60000.0))
