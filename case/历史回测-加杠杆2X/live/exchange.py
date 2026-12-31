@@ -50,6 +50,110 @@ BASE_TESTNET = "https://testnet.binancefuture.com"
 BASE_MAINNET = "https://fapi.binance.com"
 CST = datetime.timezone(datetime.timedelta(hours=8))
 
+# ------------------------------------------------------------------ 共享权重账本
+# 与 bot_ch1/bot_ch2 的 binance_futures.SharedWeightBook、live_weekly_report.py
+# 完全同协议：同一出口 IP 下所有脚本合力限速，绝不互相抢爆 2400/分。
+WEIGHT_LIMIT_1M = 2400
+WEIGHT_SOFT_LIMIT = 1800
+_ENDPOINT_WEIGHT = {
+    ("GET", "/fapi/v2/balance"): 5,
+    ("GET", "/fapi/v2/positionRisk"): 5,
+    ("GET", "/fapi/v1/order"): 1,
+    ("POST", "/fapi/v1/order"): 1,
+    ("DELETE", "/fapi/v1/order"): 1,
+    ("POST", "/fapi/v1/algoOrder"): 40,
+    ("GET", "/fapi/v1/algoOrder"): 40,
+    ("DELETE", "/fapi/v1/algoOrder"): 40,
+    ("GET", "/fapi/v1/openAlgoOrders"): 40,
+    ("DELETE", "/fapi/v1/allOpenOrders"): 1,
+    ("GET", "/fapi/v1/openOrders"): 1,
+    ("GET", "/fapi/v1/premiumIndex"): 1,
+    ("GET", "/fapi/v1/exchangeInfo"): 1,
+    ("GET", "/fapi/v1/klines"): 1,
+    ("GET", "/fapi/v1/time"): 1,
+    ("GET", "/fapi/v1/ping"): 1,
+    ("POST", "/fapi/v1/leverage"): 1,
+    ("POST", "/fapi/v1/marginType"): 1,
+    ("GET", "/fapi/v1/userTrades"): 5,
+    ("GET", "/fapi/v1/income"): 5,
+    ("GET", "/fapi/v1/positionSide/dual"): 30,
+}
+
+
+class SharedWeightBook:
+    """跨进程共享权重账本：<path>.d/<pid>.jsonl，每行 [时间戳, 权重]。"""
+
+    def __init__(self, path=None):
+        self.path = (path or os.environ.get("BINANCE_WEIGHT_BOOK", "").strip()
+                     or "/home/botuser/.binance_weight_book.json")
+        self.d = self.path + ".d"
+        self.me = os.path.join(self.d, f"{os.getpid()}.jsonl")
+        try:
+            os.makedirs(self.d, exist_ok=True)
+        except Exception:
+            pass
+        self._srv_weight = 0
+        self._srv_at = 0.0
+
+    def read(self, now, window=60):
+        total = 0
+        try:
+            for fn in os.listdir(self.d):
+                if not fn.endswith(".jsonl"):
+                    continue
+                p = os.path.join(self.d, fn)
+                try:
+                    if now - os.path.getmtime(p) > 300:
+                        # [坑73] 顺手清理过期 pid 文件：每小时一个进程，一年会攒
+                        # 数千个文件拖慢 os.listdir；read 窗口仅 60s，300s 后必无用。
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                        continue
+                    with open(p, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                t, w = json.loads(line)
+                                if now - t <= window:
+                                    total += w
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return total
+
+    def append(self, now, weight):
+        try:
+            with open(self.me, "a", encoding="utf-8") as f:
+                f.write(json.dumps([now, weight]) + "\n")
+        except Exception:
+            pass
+
+    def gate(self, weight, timeout=180, urgent=False):
+        """发请求前等共享权重回落到软上限以下；超时则报错跳过，绝不硬撞限流。"""
+        deadline = time.time() + timeout
+        waited = 0
+        while True:
+            now = time.time()
+            srv = self._srv_weight if (self._srv_weight and now - self._srv_at < 60) else 0
+            used = max(self.read(now), srv)
+            if used + weight <= WEIGHT_SOFT_LIMIT:
+                return
+            if now >= deadline:
+                if urgent:
+                    return   # 保护单（平仓）宁可撞也不能不发 → 裸仓代价更大
+                raise RuntimeError(
+                    f"共享权重持续超软上限（{used}/{WEIGHT_SOFT_LIMIT}，已等 {waited}s），"
+                    "本次跳过，避免撞 IP 限流")
+            time.sleep(2)
+            waited += 2
+
 
 def find_curl():
     """跨平台定位 curl：PATH 优先；Windows 再查 System32（部分环境 PATH 不含它）。"""
@@ -147,6 +251,10 @@ class BinanceFutures:
         self._info_cache = {}
         self._done = set()           # 本实例内已设置过的 (杠杆/保证金类型)，避免重复请求
         self._dual_side = None
+        # [坑64] 实例内缓存未成交 algo 止损单（openAlgoOrders 权重 40/次，很贵）。
+        # 一次 sync_state 进程内所有撤/挂/查共享同一份，任何写操作同步更新缓存，
+        # 整个流程只需拉 1 次，不再重复查 3~4 次白烧权重。
+        self._algo_cache = {}
         self._ctx = ssl.create_default_context()
         # [坑11] 本机到 testnet 的 DNS 会轮换到多个 CDN 节点，部分节点握手必挂。
         # curl 自带多 IP 重试（happy eyeballs），实测 3/3 稳定；Python 直连像抽奖。
@@ -156,7 +264,14 @@ class BinanceFutures:
         # 用最小请求间隔做节流；exchangeInfo 等静态数据已缓存，不会重复拉。
         self.min_interval = 0.35
         self._last_req_at = 0.0
-        self.sync_time()
+        # 跨进程共享权重账本（与两 bot / 周报 / 自动更新脚本同协议）
+        self._wb = SharedWeightBook()
+        # curl 响应头转储文件：用于读 X-MBX-USED-WEIGHT-1M（服务端按出口 IP 的真实权重）
+        self._hdr_path = os.path.join(tempfile.gettempdir(), f"bnf_hdr_{os.getpid()}.txt")
+        # [坑65] 懒加载校时：只在首次发 signed 请求前校准，不在 __init__ 里无条件发
+        # 2 次 /fapi/v1/time。无信号轮次（events=[]）一个 signed 请求都不发，
+        # 于是连校时都省掉，只剩 1 次公开 K 线探测，真正做到「非必要不查币安」。
+        self._time_synced = False
 
     def _throttle(self):
         gap = time.time() - self._last_req_at
@@ -263,6 +378,7 @@ class BinanceFutures:
     def _via_curl(self, method, target, body, headers):
         """用 curl 发请求：自带多 IP 重试，规避 Python 直连抽奖问题。"""
         cmd = [self._curl, "-s", "-S", "--max-time", str(self.timeout),
+               "-D", self._hdr_path,
                "-w", "\n__HTTP__%{http_code}", "-X", method]
         for k, v in headers.items():
             cmd += ["-H", f"{k}: {v}"]
@@ -275,6 +391,16 @@ class BinanceFutures:
             raise RuntimeError("curl 超时")
         out = p.stdout.decode(errors="replace")
         text, sep, code = out.rpartition("\n__HTTP__")
+        # 读服务端按出口 IP 报的真实权重，纳入共享账本决策
+        try:
+            with open(self._hdr_path, encoding="utf-8", errors="replace") as hf:
+                for line in hf:
+                    if line.lower().startswith("x-mbx-used-weight-1m:"):
+                        self._wb._srv_weight = int(line.split(":", 1)[1].strip())
+                        self._wb._srv_at = time.time()
+                        break
+        except Exception:
+            pass
         if not sep:
             err = p.stderr.decode(errors="replace")[:200]
             raise RuntimeError(f"curl 无响应(exit={p.returncode}): {err}")
@@ -291,28 +417,48 @@ class BinanceFutures:
         conn.close()
         return status, text
 
-    def _raw_request(self, method, path, params, signed=False, retry=True):
+    def _raw_request(self, method, path, params, signed=False, retry=True, urgent=None):
         """[坑7][坑11] 网络失败自动换 IP 重试；[坑1] -1021 自动校时重试。"""
         params = dict(params or {})
         if signed:
+            # [坑65] 首次发 signed 请求前才校时；sync_time 内部是 signed=False，不会递归。
+            if not self._time_synced:
+                self.sync_time()
+                self._time_synced = True
             params["timestamp"] = self._ts()
             params["recvWindow"] = self.recv_window
         target, body, headers = self._build(method, path, params, signed)
 
-        # [坑29] 下单请求网络异常时**绝不自动重试**：
+        # [坑29][坑59] 下单请求网络异常时**绝不自动重试**：
         # POST 超时只代表"没收到响应"，订单可能已经在交易所成交了，
-        # 盲目重试 = 双开仓位。宁可报错让人工核对，也不错下单。
+        # 盲目重试 = 双开仓位 / 双挂止损。宁可报错让人工核对，也不错下单。
+        # [坑59] 自 2025-12-09 条件单迁移后，POST /fapi/v1/algoOrder 也是下单端点
+        # （挂 STOP_MARKET 止损单），必须同样纳入"网络异常不重试"保护。
         # 注意：-1021 / -1003 属于"明确被拒"，订单未创建，仍可安全重试。
-        is_order_post = (method == "POST" and path == "/fapi/v1/order")
+        is_order_post = (method == "POST"
+                         and path in ("/fapi/v1/order", "/fapi/v1/algoOrder"))
+        # 平仓/撤单是保护单，权重紧张时也要发（裸仓代价更大）
+        # [坑59] 撤 algo 止损单（DELETE /fapi/v1/algoOrder）是反手/空仓的必做保护，
+        # 旧单不撤可能在新仓开出后误平，必须同样 urgent。
+        urgent = bool(urgent) or (
+            (method == "POST" and path == "/fapi/v1/order"
+             and str(params.get("reduceOnly", "")).lower() == "true")
+            or (method == "POST" and path == "/fapi/v1/algoOrder"
+                and str(params.get("closePosition", "")).lower() == "true")
+            or (method == "DELETE"
+                and path in ("/fapi/v1/order", "/fapi/v1/algoOrder")))
+        weight = _ENDPOINT_WEIGHT.get((method.upper(), path), 5)
 
         attempts = self.max_retries if retry else 1
         last_err = None
         for i in range(attempts):
             try:
+                self._wb.gate(weight, urgent=urgent)
                 self._throttle()
                 status, text = self._transport(method, target, body, headers)
 
                 if status == 200:
+                    self._wb.append(time.time(), weight)
                     return json.loads(text)
 
                 try:
@@ -362,8 +508,9 @@ class BinanceFutures:
                 time.sleep(wait)
         raise last_err
 
-    def _request(self, method, path, params=None, signed=False):
-        return self._raw_request(method, path, params or {}, signed=signed, retry=True)
+    def _request(self, method, path, params=None, signed=False, urgent=None):
+        return self._raw_request(method, path, params or {}, signed=signed,
+                                 retry=True, urgent=urgent)
 
     # ---------------------------------------------------------------- 合约参数
     @staticmethod
@@ -552,7 +699,8 @@ class BinanceFutures:
         return f"{prefix}{int(time.time()*1000)%10**10}{rnd}"[:36]
 
     def market_order(self, symbol, side, qty, reduce_only=False,
-                     position_side=None, client_id=None, require_full=True):
+                     position_side=None, client_id=None, require_full=True,
+                     urgent=False):
         """市价单。side: BUY/SELL；qty: 正数数量（已按精度取整）。
 
         require_full=True：成交不足 95% 视为异常并抛错（开仓用，宁可报错）。
@@ -605,7 +753,8 @@ class BinanceFutures:
             # [坑5] 单向模式平仓必须 reduceOnly，否则反向开仓
             params["reduceOnly"] = "true"
 
-        r = self._request("POST", "/fapi/v1/order", params, signed=True)
+        r = self._request("POST", "/fapi/v1/order", params, signed=True,
+                          urgent=urgent)
         r = self._confirm_fill(symbol, r)
 
         # [坑23] 部分成交检测：市价单在流动性差时可能只成交一部分。
@@ -792,11 +941,13 @@ class BinanceFutures:
             side = "SELL" if pos["side"] == "long" else "BUY"
             self._log(f"平仓 {pos['side']} {symbol} qty={qty}")
             try:
+                # [坑83] 平仓必须 urgent：双向持仓模式下不带 reduceOnly，
+                # 旧 urgent 判定会漏掉平仓单，权重紧张时 gate 超时导致裸仓。
                 order = self.market_order(
                     symbol, side, qty,
                     reduce_only=True,
                     position_side=("LONG" if pos["side"] == "long" else "SHORT"),
-                    require_full=False)
+                    require_full=False, urgent=True)
             except BinanceError as e:
                 self._audit("FAIL", symbol, act="close", side=pos["side"],
                             qty=str(qty), err=str(e)[:100])
@@ -813,6 +964,152 @@ class BinanceFutures:
 
         pos = self.position(symbol)
         raise BinanceError(-1, f"平仓未彻底，仍有 {pos['side']} {pos['qty']}，请人工处理")
+
+    # ---------------------------------------------------------------- 止损条件单（Algo Order API）
+    # [坑58] 自 2025-12-09 起，币安 U 本位合约把所有条件单（STOP_MARKET /
+    # TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT / TRAILING_STOP_MARKET）强制迁移到
+    # Algo Service：旧 POST /fapi/v1/order 发条件单直接报 -4120
+    # "Order type not supported for this endpoint. Please use the Algo Order API endpoints instead."
+    # 因此止损单必须走 POST /fapi/v1/algoOrder：
+    #   algoType=CONDITIONAL、triggerPrice（替代 stopPrice）、clientAlgoId（替代 newClientOrderId）；
+    #   查未成交用 GET /fapi/v1/openAlgoOrders，撤单用 DELETE /fapi/v1/algoOrder(algoId)。
+    # workingType=CONTRACT_PRICE 与回测 K 线价口径一致；由交易所执行，不依赖脚本在线。
+    @staticmethod
+    def _own_stop(o):
+        """是否脚本自己挂的止损单（clientAlgoId 以 sl 开头）；用户手动挂的单绝不碰。"""
+        return str(o.get("clientAlgoId") or "").startswith("sl")
+
+    def open_stop_orders(self, symbol, refresh=False, own_only=False):
+        """查该 symbol 未成交的 STOP_MARKET algo 条件单（实例内缓存，省 40 权重/次）。
+
+        [坑64] 同一进程内撤/挂/查共享缓存；写操作会同步更新缓存，通常无需 refresh。
+        [坑68] own_only=True 只返回脚本自己挂的（clientAlgoId 前缀 sl）；
+        用户手动挂的止损单绝不撤销、不修改。
+        """
+        symbol = self.normalize_symbol(symbol)
+        if refresh or symbol not in self._algo_cache:
+            rows = self._request("GET", "/fapi/v1/openAlgoOrders",
+                                 {"symbol": symbol}, signed=True)
+            stops = [r for r in rows
+                     if str(r.get("orderType") or r.get("type") or "").upper() == "STOP_MARKET"]
+            self._algo_cache[symbol] = stops
+        rows = list(self._algo_cache[symbol])
+        if own_only:
+            rows = [o for o in rows if self._own_stop(o)]
+        return rows
+
+    def cancel_stop_orders(self, symbol, own_only=True):
+        """撤掉脚本自己挂的 STOP_MARKET algo 条件单（默认只撤自己的，用户手动单不动），
+        返回撤销数量（同步更新缓存）。"""
+        symbol = self.normalize_symbol(symbol)
+        n = 0
+        remain = []
+        for o in self.open_stop_orders(symbol):
+            if own_only and not self._own_stop(o):
+                remain.append(o)          # 用户手动挂的单：保留，不撤
+                continue
+            try:
+                self._request("DELETE", "/fapi/v1/algoOrder",
+                              {"symbol": symbol, "algoId": o["algoId"]}, signed=True)
+                n += 1
+            except BinanceError as err:
+                self._log(f"撤止损单失败 algoId={o.get('algoId')}: {err}")
+                remain.append(o)          # 撤失败的保留在缓存，下次仍会尝试撤
+        self._algo_cache[symbol] = remain
+        return n
+
+    def place_stop_loss(self, symbol, direction, stop_price):
+        """挂 STOP_MARKET algo 止损单（direction=持仓方向 long/short，止损单反向平仓）。
+        幂等 + 唯一：同方向同价已存在则跳过；其它冲突/旧价止损单先撤，保证任一时刻
+        只有一张正确的止损单，绝不出现两张不同止损价打架。
+        [坑68] 只管理脚本自己挂的单（clientAlgoId 前缀 sl）；用户手动挂的止损单原样保留。
+        """
+        symbol = self.normalize_symbol(symbol)
+        direction = str(direction).strip().lower()
+        if direction not in ("long", "short"):
+            raise BinanceError(-1, f"止损方向非法：{direction!r}")
+        try:
+            stop_price = float(stop_price)
+        except (TypeError, ValueError):
+            raise BinanceError(-1, f"止损价非法：{stop_price!r}")
+        if not (0 < stop_price < 1_000_000):
+            raise BinanceError(-1, f"止损价明显异常：{stop_price!r}，拒绝挂单")
+        stop_str = format(self.round_price(symbol, Decimal(str(stop_price))), "f")
+        dual = self.dual_side()
+        close_side = "SELL" if direction == "long" else "BUY"
+        pos_side = "LONG" if direction == "long" else "SHORT"
+
+        keep = None
+        old = []                      # 需要撤掉的脚本旧单/冲突单
+        foreign = []
+        for o in self.open_stop_orders(symbol):
+            if not self._own_stop(o):
+                foreign.append(o)          # 用户手动挂的止损单：不撤不改
+                continue
+            same = (o.get("side") == close_side
+                    and abs(float(o.get("triggerPrice") or 0) - float(stop_str)) < 1e-6
+                    and (not dual or o.get("positionSide") == pos_side))
+            if same and keep is None:
+                keep = o
+                continue
+            old.append(o)
+
+        def _cancel_old():
+            failed = []
+            for o in old:
+                try:
+                    self._request("DELETE", "/fapi/v1/algoOrder",
+                                  {"symbol": symbol, "algoId": o["algoId"]}, signed=True)
+                    self._log(f"撤旧/冲突止损单：algoId={o.get('algoId')} "
+                              f"trigger={o.get('triggerPrice')} side={o.get('side')}")
+                except BinanceError as err:
+                    self._log(f"撤止损单失败 algoId={o.get('algoId')}: {err}")
+                    failed.append(o)
+            return failed
+
+        if foreign:
+            self._log(f"[警告] 存在 {len(foreign)} 张非脚本挂的止损单（用户手动），"
+                      f"原样保留不撤：{[(x.get('algoId'), x.get('triggerPrice')) for x in foreign]}")
+        if keep:
+            failed = _cancel_old()
+            self._algo_cache[symbol] = [keep] + failed + foreign
+            self._log(f"止损单已存在，跳过重复挂单：{direction} trigger@{stop_str}")
+            return keep
+
+        # [坑74] 必须先挂新单、成功后再撤旧单：
+        # 旧顺序「先撤旧单 → 再 POST 新单」在 POST 失败（网络/-4120/-2019/限流）时，
+        # 旧止损单已被撤掉而新单没挂上 = 持仓瞬间裸奔，且下一次有事件前不会自愈。
+        # 改为先 POST 新单：失败时旧单原样保留（仍有保护）；成功后再撤旧单，
+        # 极端情况下短暂并存两张单也都是 closePosition=true 的只减仓单，不会反手。
+        params = {
+            "symbol": symbol,
+            "side": close_side,
+            "type": "STOP_MARKET",
+            "algoType": "CONDITIONAL",
+            "triggerPrice": stop_str,
+            "closePosition": "true",
+            "workingType": "CONTRACT_PRICE",
+            "clientAlgoId": self._client_id("sl"),
+        }
+        if dual:
+            params["positionSide"] = pos_side
+        r = self._request("POST", "/fapi/v1/algoOrder", params, signed=True)
+        # [坑78] 回执字段兜底：缓存里的新单必须能被 _own_stop()(clientAlgoId 前缀 sl)
+        # 和 open_stop_orders()(orderType==STOP_MARKET) 识别，否则下一次校对会把它
+        # 当成「用户手动单」而重复挂单、漏撤旧单。交易所正常会返回这些字段，缺失时补齐。
+        if not r.get("clientAlgoId"):
+            r["clientAlgoId"] = params["clientAlgoId"]
+        if not r.get("orderType") and not r.get("type"):
+            r["orderType"] = "STOP_MARKET"
+        if not r.get("side"):
+            r["side"] = close_side
+        if not r.get("triggerPrice"):
+            r["triggerPrice"] = stop_str
+        self._log(f"挂止损单：{direction} trigger@{stop_str} side={close_side} "
+                  f"algoId={r.get('algoId')}")
+        failed = _cancel_old()
+        self._algo_cache[symbol] = [r] + failed + foreign
+        return r
 
     # ---------------------------------------------------------------- 风控自检
     def preflight(self, symbol="BTCUSDT", leverage=2.0):

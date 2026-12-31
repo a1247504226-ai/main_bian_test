@@ -13,8 +13,12 @@ import dataio as D
 import engine as E
 
 CST = datetime.timezone(datetime.timedelta(hours=8))
-ST, FTL = D.load("1h"), D.load("4h")
-P = D.make("1h", "4h", entry_mode="state")
+ST, FTL, DTL = D.load("1h"), D.load("4h"), D.load("1d")
+# 参数一律从 config.json 读，改策略参数后验证自动跟随（不再写死 50/200）
+_CFG = L.load_cfg()
+_EF = int(_CFG.get("ema_fast", 50))
+_ES = int(_CFG.get("ema_slow", 200))
+P = D.make("1h", "4h", entry_mode="state", ema_fast=_EF, ema_slow=_ES)
 FT = E.build_filter(FTL, P)
 ST_CLOSE = [b["t"] + P["st_ms"] for b in ST]
 FI = E.align(FT, ST_CLOSE)
@@ -38,11 +42,11 @@ def check_states():
         t_end = ST[i]["t"]
         ft = [b for b in FTL if b["t"] + 4 * 3600_000 <= ST_CLOSE[i]][-1000:]
         st = [b for b in ST if b["t"] <= t_end][-300:]
-        if len(ft) < 201 or len(st) < 30:
+        if len(ft) < _ES + 1 or len(st) < 30:
             miss += 1
             continue
         c = [b["close"] for b in ft]
-        ef, es = L.ema(c, 50)[-1], L.ema(c, 200)[-1]
+        ef, es = L.ema(c, _EF)[-1], L.ema(c, _ES)[-1]
         up = (ef > es) and (ft[-1]["close"] > es)
         dn = (ef < es) and (ft[-1]["close"] < es)
         lv = 1 if up else (-1 if dn else 0)
@@ -63,13 +67,17 @@ def replay():
     """把历史数据注入 step() 重放全程。"""
     st_t = [b["t"] for b in ST]
     ft_close = [b["t"] + 4 * 3600_000 for b in FTL]
+    d1_close = [b["t"] + 86400_000 for b in DTL]
     st_cut = [bisect.bisect_right(st_t, ST[i]["t"]) for i in range(N)]
     ft_cut = [bisect.bisect_right(ft_close, ST[i]["t"] + 3600_000) for i in range(N)]
+    d1_cut = [bisect.bisect_right(d1_close, ST[i]["t"] + 3600_000) for i in range(N)]
     cur = {"i": 0}
 
     def provider(symbol, interval, limit, closed_only=True):
         if interval == "1h":
             return ST[max(0, st_cut[cur["i"]] - limit):st_cut[cur["i"]]]
+        if interval == "1d":
+            return DTL[max(0, d1_cut[cur["i"]] - limit):d1_cut[cur["i"]]]
         return FTL[max(0, ft_cut[cur["i"]] - limit):ft_cut[cur["i"]]]
 
     def price_provider(symbol):
@@ -97,13 +105,18 @@ def replay():
 
     # 从 config.json 读参数，避免写死 cooldown 导致改配置后验证失配
     cd = int(cfg.get("cooldown_bars", 60))
-    sl = float(cfg.get("stop_atr", 8.0))
+    sl = float(cfg.get("stop_atr", 7.0))
     lev = float(cfg.get("leverage", 2.0))
+    smin = float(cfg.get("short_mayer_min", 0.0) or 0.0)
+    msp = float(cfg.get("max_stop_pct", 0.25))
     res = E.run(ST, FTL, D.make("1h", "4h", entry_mode="state", rr=0.0, sl_atr=sl,
-                                state_exit=True, max_stop_pct=0.9, cooldown=cd,
+                                state_exit=True, max_stop_pct=msp, cooldown=cd,
                                 sizing="fixed", notional=lev, liquidate=True,
-                                max_notional_mult=100.0), start_i=i0)
-    print(f"  验证参数：cooldown={cd}根, sl_atr={sl}, 杠杆={lev:g}x（来自 config.json）")
+                                max_notional_mult=100.0,
+                                ema_fast=_EF, ema_slow=_ES,
+                                short_mayer_min=smin), start_i=i0, d1=DTL)
+    print(f"  验证参数：cooldown={cd}根, sl_atr={sl}, max_stop_pct={msp:g}, 杠杆={lev:g}x, "
+          f"EMA{_EF}/{_ES}, 空单Mayer下限={smin}（来自 config.json）")
     print(f"  回测引擎同参数：终值 {res['curve'][-1]/10000:.2f}x，{len(res['trades'])} 笔")
     print("  说明：实盘脚本按「轮询时刻」推进，引擎按「每根K线」推进；"
           "轮询间隔内的多次状态变化会被合并，因此笔数会略少。")

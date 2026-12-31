@@ -2,18 +2,19 @@
 """
 BTC 趋势策略实盘监测器（选项 B）
 ================================
-规则：
-  4h EMA50 > EMA200 且 收盘 > EMA200  -> 做多
-  4h EMA50 < EMA200 且 收盘 < EMA200  -> 做空
+规则（参数一律以 config.json 为准，当前 EMA50/EMA185）：
+  4h EMA50 > EMA185 且 收盘 > EMA185  -> 做多
+  4h EMA50 < EMA185 且 收盘 < EMA185  -> 做空
   其余                                -> 空仓
+  做空端深跌过滤：1d 收盘 / 1d SMA200 < short_mayer_min(0.82) 时不开新空
 风控（回测验证）：
-  止损 = 8 × ATR(14)（1小时）
-  被止损后冷却 60 根 1小时才允许再进场（由 config.json 的 cooldown_bars 控制）
+  止损 = 7 × ATR(14)（1小时）
+  被止损/趋势失效后冷却 60 根 1小时才允许再进场（cooldown_bars）
   不设固定止盈（回测证明固定止盈在 2x 杠杆下必然归零）
-  趋势失效（EMA 状态反转）-> 平仓
+  趋势失效（EMA 状态反转）-> 次根开盘平仓
 
-本脚本只做「信号监测 + 邮件推送 + 纸上权益跟踪」，不自动下单。
-需要自动下单请自行接交易所 API（脚本里留了 on_signal 钩子）。
+本脚本做「信号监测 + 邮件推送 + 纸上权益跟踪」；真实下单由 trade.py sync_state
+按 step() 的事件门控执行（仅信号变更才操作真实账户，绝不接管手动仓）。
 
 依赖：仅 Python 标准库（urllib / smtplib / json），无需 pip install。
 """
@@ -275,6 +276,19 @@ def ema(vals, n):
     return out
 
 
+def sma(vals, n):
+    """简单均线（与 engine.sma 口径一致：取最近 n 个值算术平均）。"""
+    out = [None] * len(vals)
+    if len(vals) < n or n <= 0:
+        return out
+    s = sum(vals[:n])
+    out[n - 1] = s / n
+    for i in range(n, len(vals)):
+        s += vals[i] - vals[i - n]
+        out[i] = s / n
+    return out
+
+
 def rsi_wilder(closes, n=14):
     out = [None] * len(closes)
     if len(closes) <= n:
@@ -376,8 +390,17 @@ def _today_action(s, want, price, snap, cfg):
     if mode == "flat" and want in ("long", "short"):
         d = 1 if want == "long" else -1
         atr = snap.get("atr") or 0.0
-        stop = price - d * float(cfg.get("stop_atr", 8.0)) * atr
-        return f"开{st[want]}：入场≈{fmt(price)}，止损≈{fmt(stop)}"
+        sl_mult = float(cfg.get("stop_atr", 7.0))
+        # [坑79] 预估止损同样遵守 max_stop_pct 护栏（超过则截断，与 step()/引擎一致）
+        max_sp = float(cfg.get("max_stop_pct", 0.25))
+        sd = (sl_mult * atr / price) if (atr > 0 and price > 0) else 0.0
+        eff_sl = min(sl_mult, max_sp * price / atr) if sd >= max_sp and atr > 0 else sl_mult
+        stop = price - d * eff_sl * atr
+        buf = float(cfg.get("exchange", {}).get("notional_buffer", 0.97))
+        _lev = float(cfg.get("leverage", 2.0))
+        return (f"开{st[want]}：入场≈{fmt(price)}，止损≈{fmt(stop)}；"
+                f"参考保证金≈{fmt(1000 * buf)}U/千U可用，名义≈{fmt(1000 * _lev * buf)}U"
+                f"（按真实可用余额等比换算）")
     return "空仓观望，暂无信号"
 
 
@@ -392,11 +415,14 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
     summary = [
         ("时间（北京时间）", datetime.datetime.fromtimestamp(now / 1000, CST).strftime("%Y-%m-%d %H:%M")),
         ("BTC 价格", f"{fmt(price)} USDT"),
-        ("4h EMA50 / EMA200", f"{fmt(snap['ema_fast'])} / {fmt(snap['ema_slow'])}"),
+        (f"4h EMA{cfg.get('ema_fast', 50)} / EMA{cfg.get('ema_slow', 185)}",
+         f"{fmt(snap['ema_fast'])} / {fmt(snap['ema_slow'])}"),
         ("应有状态", _st(want)),
         ("当前持仓", _st(s.get("mode", "flat"))),
-        ("杠杆 / 名义", f"{lev:g}x / {fmt(eq * lev)} USDT"),
-        ("纸上权益（从1000U滚仓）",
+        ("杠杆", f"{lev:g}x（全仓 CROSSED）"),
+        ("真实下单名义", f"币安可用余额 × 杠杆 × {float(cfg.get('exchange', {}).get('notional_buffer', 0.97)):g}"
+                      "（由 trade.py 实时计算，本邮件不查账户）"),
+        ("纸上权益（仅统计，不参与下单）",
          f"起始 {fmt(float(cfg.get('initial_equity', 1000)))}U → 当前 {fmt(eq)}U（{eq / float(cfg.get('initial_equity', 1000)):.2f}x）"),
     ]
     if s.get("mode") in ("long", "short") and s.get("entry_price"):
@@ -406,14 +432,34 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
         _d = 1 if s["mode"] == "long" else -1
         _upnl_pct = _d * (price / s["entry_price"] - 1) * lev * 100
         _upnl_usdt = eq * _d * (price / s["entry_price"] - 1) * lev
-        summary.append(("浮动盈亏（持有中）", f"{_upnl_pct:+.2f}%　{_upnl_usdt:+,.2f} U"))
+        summary.append(("纸上浮动盈亏（持有中）", f"{_upnl_pct:+.2f}%　{_upnl_usdt:+,.2f} U"))
     if s.get("stop_price"):
         summary.append(("止损价", f"{fmt(s['stop_price'])}（距现价 {abs(price / s['stop_price'] - 1) * 100:.2f}%）"))
     elif s.get("mode", "flat") == "flat" and want in ("long", "short") and snap.get("atr"):
-        # 空仓但有信号：直接给出「若按此方向开仓」的入场价与止损价
+        # 空仓但有信号：给出「若按此方向开仓」的入场价、止损价与参考保证金（本地计算，不查账户）
         _d = 1 if want == "long" else -1
-        _stop = price - _d * float(cfg.get("stop_atr", 8.0)) * snap["atr"]
+        _atr = snap["atr"]
+        _sl_mult = float(cfg.get("stop_atr", 7.0))
+        _stop = price - _d * _sl_mult * _atr
+        _buf = float(cfg.get("exchange", {}).get("notional_buffer", 0.97))
+        _ref_eq = 1000.0
+        _ref_margin = _ref_eq * _buf
+        _ref_notional = _ref_eq * lev * _buf
+        _ref_qty = _ref_notional / price if price > 0 else 0.0
+        _sl_pct = abs(price / _stop - 1.0) * 100 if _stop > 0 else 0.0
+        _eq_risk = _sl_pct * lev
+        _liq_pct = (1.0 / lev - 0.005) * 100 if lev > 0 else 0.0
+        _liq_px = price * (1 + _liq_pct / 100) if want == "short" else price * (1 - _liq_pct / 100)
         summary.append((f"待开仓（{_st(want)}）", f"入场≈{fmt(price)}，止损≈{fmt(_stop)}"))
+        summary.append(("参考保证金（每 1000U 可用）",
+                        f"≈ {fmt(_ref_margin)} U（可用余额 × {_buf:g}，{lev:g}x 满仓）"))
+        summary.append(("参考名义 / 数量",
+                        f"≈ {fmt(_ref_notional)} U / ≈ {_ref_qty:.4f} BTC（按现价）"))
+        summary.append((f"止损风险（按 {_sl_mult:g}ATR）",
+                        f"价格反向 {_sl_pct:.2f}% → 约 {_eq_risk:.1f}% 权益（{fmt(_ref_eq * _eq_risk / 100)} U/千U）"))
+        _order = "止损先于强平" if _sl_pct < _liq_pct else "⚠ 止损宽于强平距离，强平会先触发"
+        summary.append((f"强平参考价（{lev:g}x 全仓）",
+                        f"≈ {fmt(_liq_px)}（距现价 {_liq_pct:.1f}%，{_order}）"))
     if s.get("cooldown_until", 0) > now:
         left = (s["cooldown_until"] - now) / MS[snap["st_iv"]]
         summary.append(("冷却中", f"还剩 {left:.0f} 根 {snap['st_iv']}"))
@@ -477,7 +523,7 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
             f"<tr><th style='{th}'>动作</th><th style='{th}'>方向</th>"
             f"<th style='{th};text-align:right'>成交价</th>"
             f"<th style='{th};text-align:right'>本笔收益</th>"
-            f"<th style='{th};text-align:right'>权益(U)</th></tr>{ev_rows}</table>")
+            f"<th style='{th};text-align:right'>纸上权益(U)</th></tr>{ev_rows}</table>")
     else:
         ev_html = ""
 
@@ -490,7 +536,11 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
         f"{recent_html}"
         f"{ev_html}"
         "<p style='color:#888;font-size:12px;margin-top:12px'>"
-        "纸上权益从 1000U 起、按本机实时信号滚仓（与历史回测的 491x 无关）。"
+        f"真实下单名义 = 币安主网真实可用余额 × 杠杆 × "
+        f"{float(cfg.get('exchange', {}).get('notional_buffer', 0.97)):g}"
+        f"（{lev:g}x 满仓滚仓，随真实盈亏变化；"
+        "本邮件仅为信号通知，不查询账户余额，实际成交见 trade.log）。"
+        "纸上权益仅用于与历史回测对照，与真实账户是两套账、不参与下单金额计算；"
         "仅为策略信号，不构成投资建议；实际仓位请自行决定。</p></div>")
 
 
@@ -516,6 +566,26 @@ def snapshot(cfg, provider=None, price_provider=None):
     up = (efv > esv) and (last_ft["close"] > esv)
     dn = (efv < esv) and (last_ft["close"] < esv)
     want = "long" if up else ("short" if dn else "flat")
+    # 做空端深跌过滤（Mayer 倍数）：1d 收盘 / 1d SMA200 < short_mayer_min 时不开新空。
+    # 只拦「开新空」的入场，不改 want 本身（已有空单的止损/趋势失效离场仍按原逻辑走）。
+    mayer = None
+    smin = float(cfg.get("short_mayer_min", 0.0) or 0.0)
+    if smin > 0:
+        try:
+            d1 = klines(sym, "1d", 300, provider=provider)
+            n_ma = int(cfg.get("mayer_ma", 200))
+            c1 = [b["close"] for b in d1]
+            if len(c1) >= n_ma:
+                ma1 = sum(c1[-n_ma:]) / n_ma
+                mayer = (c1[-1] / ma1) if ma1 > 0 else None
+        except Exception as ex:                     # noqa: BLE001
+            log(f"做空端深跌过滤取 1d 数据失败，本轮不做空：{ex}")
+            want_entry = "flat" if want == "short" else want
+            mayer = None
+        else:
+            want_entry = "flat" if (want == "short" and mayer is not None and mayer < smin) else want
+    else:
+        want_entry = want
     # 实时价格单独取（未收盘价不影响 EMA/ATR 判定，只用于止损监控）
     try:
         px = last_price(sym, price_provider)
@@ -534,7 +604,8 @@ def snapshot(cfg, provider=None, price_provider=None):
     except Exception:                               # noqa: BLE001
         pass
     return {
-        "st": st, "ft": ft, "want": want, "atr": a[-1],
+        "st": st, "ft": ft, "want": want, "want_entry": want_entry,
+        "mayer": mayer, "atr": a[-1],
         "price": px, "bar_high": bar_hi, "bar_low": bar_lo,
         "ema_fast": efv, "ema_slow": esv,
         "bar_t": last_st["t"], "st_iv": st_iv,
@@ -586,7 +657,12 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
             have_pos = s.get("mode") in ("long", "short")
             # 有持仓 -> 必须每轮检查止损；空仓 -> 只在新的 4h 收盘后才重新判定信号
             ft_ms = MS[cfg.get("filter_timeframe", "4h")]
-            new_filter_bar = (last_closed // ft_ms) != (s.get("last_filter_bar", 0) // ft_ms) \
+            # [坑67] 必须按 1h 收盘时刻（open + st_ms）落在哪个 4h 周期来判定，
+            # 不能用开盘时刻 last_closed 取整：否则 4h 收盘（如 00:00 UTC）后
+            # 要等到下一根 1h 收盘（01:00 UTC）才会触发完整 snapshot，信号晚 1 小时。
+            st_ms = MS[st_iv]
+            bar_close = last_closed + st_ms
+            new_filter_bar = (bar_close // ft_ms) != ((s.get("last_filter_bar", 0) + st_ms) // ft_ms) \
                 if s.get("last_filter_bar") else True
             need = have_pos or new_filter_bar or s.get("pending")
             if not need:
@@ -608,11 +684,13 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
         log(f"本轮跳过：{ex}")
         return s, None, []
     price, want = snap["price"], snap["want"]
+    want_entry = snap.get("want_entry", want)
     now = snap["bar_t"]
     lev = float(cfg.get("leverage", 2.0))
     cost = 2.0 * (float(cfg.get("fee", 0.0005)) + float(cfg.get("slip", 0.0003)))
     slip = float(cfg.get("slip", 0.0003))
-    sl_mult = float(cfg.get("stop_atr", 8.0))
+    sl_mult = float(cfg.get("stop_atr", 7.0))
+    max_stop_pct = float(cfg.get("max_stop_pct", 0.25))  # [坑72] 与回测引擎 max_stop_pct 对齐
     cd_bars = int(cfg.get("cooldown_bars", 60))   # 与 config.json / 优化口径一致
     cd_ms = cd_bars * MS[snap["st_iv"]]
     mode = s.get("mode", "flat")
@@ -649,10 +727,13 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
     # ---- 1) 持仓中：盘中止损（用当前 K 线高低点 + 实时价） ----
     if mode in ("long", "short"):
         d = 1 if mode == "long" else -1
-        stop = s.get("stop_price", 0.0)
+        stop = float(s.get("stop_price") or 0.0)
         adverse = snap.get("bar_low") if mode == "long" else snap.get("bar_high")
-        hit_stop = (adverse <= stop) if mode == "long" else (adverse >= stop)
-        hit_stop = hit_stop or ((price <= stop) if mode == "long" else (price >= stop))
+        # [坑84] stop<=0 视为状态异常，绝不能当有效止损价：空单 stop=0 时
+        # adverse>=0 恒真，会立刻触发假 STOP 事件并把真实空仓平掉。
+        hit_stop = stop > 0 and (
+            ((adverse <= stop) if mode == "long" else (adverse >= stop))
+            or ((price <= stop) if mode == "long" else (price >= stop)))
         if hit_stop:
             # 跳空优先：若「刚收盘那根」或「正在形成那根」的开盘价已越过止损，
             # 按该开盘价成交（与引擎逐根 K 线判定一致）。取最坏（对持仓最不利）的成交价。
@@ -678,11 +759,23 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
 
     # ---- 2) 空仓：状态匹配且不在冷却 -> 挂起进场，下一轮开盘成交 ----
     if mode == "flat" and not events and not s.get("pending") \
-            and want in ("long", "short") and now >= s.get("cooldown_until", 0):
-        if snap["atr"] and snap["atr"] > 0:
-            s["pending"] = want
+            and want_entry in ("long", "short") and now >= s.get("cooldown_until", 0):
+        atr = snap["atr"] or 0.0
+        # 与回测引擎一致：sd = sl_atr * ATR / 开盘价，超过 max_stop_pct 拒绝进场。
+        # 2x 满仓下 25% 价格止损 = 50% 权益风险，极端波动期宁可空仓不进场。
+        px0 = float(snap["st"][-1]["close"]) if snap.get("st") else price
+        sd = (sl_mult * atr / px0) if (atr > 0 and px0 > 0) else 0.0
+        if 0 < sd < max_stop_pct:
+            s["pending"] = want_entry
             s["pending_bar"] = now
-            s["pending_atr"] = snap["atr"]
+            s["pending_atr"] = atr
+        else:
+            log(f"[极端波动护栏] {sl_mult:g}ATR 止损距离 {sd*100:.1f}% "
+                f"≥ {max_stop_pct*100:.0f}%，本轮不进场")
+    elif mode == "flat" and not s.get("pending") and want == "short" and want_entry == "flat":
+        mm = snap.get("mayer")
+        log(f"[做空端深跌过滤] 1d Mayer={mm:.3f} < {float(cfg.get('short_mayer_min', 0)):.2f}，本轮不开空"
+            if mm is not None else "[做空端深跌过滤] 1d 数据不足，本轮不开空")
 
     s["equity"] = eq
     s["trades"] = int(s.get("trades", 0)) + sum(1 for e in events if e[0] == "ENTER")
@@ -690,21 +783,23 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
     s["last_price"] = price
     save_state(s)
     # 心跳日志：每轮都写一行，便于确认计划任务确实跑过
-    log(f"本轮完成：应有状态 {want}，当前持仓 {s['mode']}，价格 {fmt(price)}，"
+    filt_txt = "（深跌过滤→不开新空）" if want_entry != want else ""
+    log(f"本轮完成：应有状态 {want}{filt_txt}，当前持仓 {s['mode']}，价格 {fmt(price)}，"
         f"权益 {fmt(eq)} USDT" + (f"，发生 {len(events)} 个事件" if events else ""))
 
     # ---- 3) 推送（HTML 表格邮件；每日 8 点起、当天未发成功则补发） ----
     sent_daily = False
     if events or force_email or is_daily:
         lev_txt = f"{lev:g}x 合约"
+        want_show = want_entry if s.get("mode") == "flat" else want
         if is_daily:
-            subj = f"BTC策略·今日操作（{lev_txt}）：{_action_tag(s, want)}"
+            subj = f"BTC策略·今日操作（{lev_txt}）：{_action_tag(s, want_show)}"
         elif events:
             subj = f"BTC策略信号（{lev_txt}）：" + "；".join(
                 {"ENTER": "开仓", "STOP": "止损", "TREND": "趋势失效平仓"}[e[0]] for e in events)
         else:
             subj = f"BTC策略信号（{lev_txt}）：状态播报"
-        html_body = _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h)
+        html_body = _build_email_html(now, price, snap, s, want_show, lev, eq, events, cfg, gap_h)
         sent_daily = send_email(cfg, subj, html_body, html=True)
     # 只有「每日邮件真的发出去了」才标记当天已发；发失败就不标记，下一轮继续补发
     if is_daily and sent_daily:
@@ -740,8 +835,8 @@ def main():
             raise SystemExit(1)
         st = load_state()
         print(f"BTC 价格      {fmt(snap['price'])}")
-        print(f"4h EMA50      {fmt(snap['ema_fast'])}")
-        print(f"4h EMA200     {fmt(snap['ema_slow'])}")
+        print(f"4h EMA{cfg.get('ema_fast', 50):<5} {fmt(snap['ema_fast'])}")
+        print(f"4h EMA{cfg.get('ema_slow', 185):<5} {fmt(snap['ema_slow'])}")
         print(f"应有状态      {snap['want']}")
         print(f"当前持仓      {st.get('mode','flat')}")
         print(f"纸上权益      {fmt(equity_of(cfg, st))} USDT")
