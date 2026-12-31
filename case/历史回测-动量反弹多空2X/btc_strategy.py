@@ -10,12 +10,12 @@
         · 过滤  SMA50 只约束多头（收盘价在均线下方时不开多，空头照做）
                 + 减半周期 17–30 月禁多（只禁多不反手，空头照做；以 monitor_config.json 为准）
         · 载体  双腿均走合约 2.5×（默认全仓，见 binance.margin_type；付资金费）；long_leg="spot" 则多头走现货（旧方案）
-        · 仓位  波动率目标 6%/日，敞口上限 2.5×，ATR 窗口 10（均以 monitor_config.json 为准）
+        · 仓位  波动率目标 6%/日，敞口上限 2.5×，ATR 窗口 7（均以 monitor_config.json 为准）
    3) 输出回测数据到 ./回测结果/ 目录（CSV，Excel 可直接打开）
       并在控制台打印可读汇总
 
  现行口径（2026-12-29 第35/36轮，参数唯一来源 monitor_config.json）：
-   · EMA10/30 + SMA50 只约束多头 + 减半后 17–30 月禁多 + ATR10 波动率目标 6%/日；
+   · EMA10/30 + SMA50 只约束多头 + 减半后 17–30 月禁多 + ATR7 波动率目标 6%/日；
    · 杠杆固定整数 3×、敞口上限 2.5×（3× 才能开满 2.5×，2× 只能开到 1.98×）；
    · 名义仓位 = 当时权益 × 敞口比例，公式里没有杠杆；只要杠杆 ≥ 敞口上限，
      净值曲线几乎与杠杆无关，杠杆只决定保证金占用与爆仓线；
@@ -71,7 +71,7 @@ MARGIN_CN = "全仓"          # 报告/邮件里显示的中文名，跟着 MARG
                             # ⚠ 必须 ≥ EXPOSURE_CAP，否则敞口开不出去（引擎会缩到 权益×L）
 REGIME_MA = 50              # 只约束多头的趋势过滤：收盘价 > SMA(50) 才允许做多；0 = 关闭
 PRIMARY_SET = (10, 30)      # 双均线参数（快线, 慢线）
-ATR_N = 10                  # ATR 窗口（波动率目标的输入）
+ATR_N = 7                   # ATR 窗口（波动率目标的输入；2026-12-31 第47轮由 10 调至 7）
 # 减半周期禁多窗口（距最近一次减半的月数，[start, end)）；0/0 = 关闭。
 # 第29轮实测：减半后第 15~30 月是「牛市见顶→熊市初」，多头假突破最密集；
 # 取 17~30 月取得最佳 Calmar 4.067 / DD −45.8% / 块自助 P=98.8%，且 walk-forward 通过。
@@ -196,7 +196,7 @@ def _apply_monitor_config():
     REGIME_MA = int(_f(s, "regime_ma", REGIME_MA))
     ATR_N = int(_f(s, "atr_n", ATR_N))
     if ATR_N < 1:                    # atr() 里要除以窗口，0 会直接除零
-        ATR_N = 10                   # 回退到现行窗口，别退回旧的 Wilder 14
+        ATR_N = 7                    # 回退到现行窗口，别退回旧的 Wilder 14/10
     _h0 = int(_f(s, "halving_long_blackout_start", HALVING_BLACKOUT_START))
     _h1 = int(_f(s, "halving_long_blackout_end", HALVING_BLACKOUT_END))
     if (_h0 == 0 and _h1 == 0) or (0 <= _h0 < _h1 <= 60):

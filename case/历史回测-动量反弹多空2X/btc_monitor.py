@@ -134,7 +134,7 @@ DEFAULT_CFG = {
         "proxy": "",
     },
     "strategy": {
-        "symbol": "BTCUSDT", "vt": 0.06, "exposure_cap": 2.5, "atr_n": 10,
+        "symbol": "BTCUSDT", "vt": 0.06, "exposure_cap": 2.5, "atr_n": 7,
         # 减半后 17–30 月禁多（只禁多不反手，空头照做）；0/0 关闭
         "halving_long_blackout_start": 17, "halving_long_blackout_end": 30,
         # 多头载体：btc_strategy 读的是 strategy.long_leg（以前默认值错放在
