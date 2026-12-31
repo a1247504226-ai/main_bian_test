@@ -165,7 +165,7 @@ chmod +x /opt/btc_strategy/*.sh
 | `binance.auto_live` | 先 `false`，确认几天后再 `true` | true 时定时任务会自动下单 |
 | `binance.auto_stop_order` | `true` | 自动维护空头 5% 止损单，务必开 |
 | `binance.margin_type` | `CROSSED` | 全仓 |
-| `binance.leverage` | `2` | 不要 >3（爆仓线太近） |
+| `binance.leverage` | `3` | 正整数 1/2/3，不要 >3（爆仓线太近）；cap=2.5 需 3× 才开满 |
 | `binance.proxy` | 按机器情况 | 交易域名连不上时填 `http://127.0.0.1:7890` |
 | `email.*` | 填全 | 告警邮件走这里，失败会推邮件 |
 
@@ -225,7 +225,7 @@ print("cron 应写：", utc.astimezone().strftime("%M %H") , "（分 时）", ut
 PY
 ```
 
-假设输出 `02 8`（北京时间），编辑 crontab：
+假设输出 `01 8`（北京时间），编辑 crontab：
 
 ```bash
 crontab -e
@@ -307,7 +307,7 @@ bash install.sh --uninstall
 | 2 | **`bash daily_check.sh`（不带 --no-mail）** | **真的收到一封邮件**；信号/收盘价正常，配置闸没报警 |
 | 3 | `bash daily_check.sh --no-mail` | 自检通过（退出码 0），邮件没重复发 |
 | 4 | `bash place_order.sh`（演练后输入 Y） | 开仓成功，日志显示「已设置 CROSSED 全仓 3×」 |
-| 5 | `python3 btc_trade.py --status` | 有持仓、**已挂止损单 1 张**，触发价 = 成本 ×1.05 |
+| 5 | `python3 btc_trade.py --status` | 有持仓、**已挂止损单 1 张**，空头触发价 = 成本 ×1.05 / 多头 = 成本 ×0.80 |
 | 6 | 再跑一次 `bash place_order.sh` | 「已对齐，无需操作」，**不重复开仓** |
 | 7 | 币安 App 手动平掉一半 | 再跑 → 「持仓期间不调仓」，不动 |
 | 8 | 币安 App 手动全平 | 再跑 → 补回仓位，**止损单仍只剩 1 张** |

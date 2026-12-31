@@ -1091,9 +1091,10 @@ def main():
         % (CAPITAL, VT * 100, EXPOSURE_CAP, SLIP * 100))
     log(" 双均线 EMA %d/%d | ATR 窗口 %d | 预热 %d 根"
         % (PRIMARY_SET[0], PRIMARY_SET[1], ATR_N, WARMUP))
-    log(" 多头止损：%s"
-        % ("价格逆行 %.0f%% 止损（Algo 条件单实时触发），等下次信号翻转再开（历史 0 触发）"
-           % (LONG_STOP * 100) if LONG_STOP else "关闭"))
+    log(" 止损：空头 %s | 多头 %s"
+        % (("逆行 %.0f%% 市价买回（下一根立即重进）" % (SHORT_STOP * 100)) if SHORT_STOP else "关闭",
+           ("逆行 %.0f%% 止损（Algo 条件单实时触发），等下次信号翻转再开" % (LONG_STOP * 100))
+           if LONG_STOP else "关闭"))
     log(" 参数来源：%s" % CFG_SOURCE)
     hr()
     log("")
@@ -1136,6 +1137,8 @@ def main():
                 if (HALVING_BLACKOUT_START and HALVING_BLACKOUT_END) else "关闭"],
                ["波动率目标", "%.2f" % VT], ["敞口上限", "%.2f" % EXPOSURE_CAP],
                ["ATR窗口", ATR_N],
+               ["空头止损", ("价格逆行 %.0f%% 市价买回，下一根立即重进"
+                          % (SHORT_STOP * 100)) if SHORT_STOP else "关闭"],
                ["多头止损", ("价格逆行 %.0f%% 清仓，等信号翻转"
                           % (LONG_STOP * 100)) if LONG_STOP else "关闭"],
                ["现货手续费", "%.4f" % SPOT_FEE], ["合约手续费", "%.4f" % FUT_FEE],

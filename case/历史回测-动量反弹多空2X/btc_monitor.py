@@ -1116,13 +1116,25 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
     notes.extend(pnotes)
     actions = [a["text"] for a in acts] or ["已与目标对齐，本轮无需操作"]
 
+    # 第45轮修：多头止损锁仓中 / 用户手动平仓后保持空仓时，不能再提示「要挂止损单」——
+    # 账户里没有仓位，照着挂会留下孤儿 SELL closePosition 单，下次开空可能被误平。
+    try:
+        _tst_p = T.load_trade_state() or {}
+    except Exception:
+        _tst_p = {}
+    _locked_now = bool(sig > 0 and _tst_p.get("long_stop_locked")
+                       and int(T.to_float(_tst_p.get("long_stop_locked_sig"), 0)) == int(sig))
+    _manual_flat_now = bool(sig != 0 and _tst_p.get("manual_flat_dir")
+                            and int(T.to_float(_tst_p.get("manual_flat_dir"))) == int(sig))
+    _skip_stop_hint = _locked_now or _manual_flat_now
+
     # ⚠ 止损价必须按「实盘成本价」算，不能按引擎推演价：
     #   加仓（--rebalance）后交易所的成本价会变成加权平均（实测 80847 → 77743），
     #   而 derive_position 只知道引擎推演的入场价。按引擎价挂止损，
     #   实际止损幅度会从 5% 变成 9.2% —— 风控等于失效。
     #   第44轮补齐多头双向（SELL closePosition，成本×(1-long_stop) 向下取整）。
     _real_entry = T.to_float(snap.get("fut_entry"))
-    if sig != 0 and pos.get("stop_px"):
+    if not _skip_stop_hint and sig != 0 and pos.get("stop_px"):
         _side = "short" if sig < 0 else "long"
         _sp = float(cfg["strategy"].get("short_stop" if sig < 0 else "long_stop") or 0.0)
         _old_stop = pos["stop_px"]
@@ -1145,7 +1157,7 @@ def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
                             abs(_old_stop - pos["stop_px"]) / (pos["stop_px"] or 1.0) * 100.0,
                             pos["stop_px"]))
 
-    if sig != 0 and pos.get("stop_px"):
+    if not _skip_stop_hint and sig != 0 and pos.get("stop_px"):
         _disp_entry2 = pos.get("entry_px_real") or pos.get("entry_px")
         if sig < 0:
             actions.append("【要挂的止损单】方向：买入平空 · 触发价 %.2f · 类型：止损市价单"
@@ -2408,7 +2420,10 @@ def main():
     if not (_h0 == 0 and _h1 == 0) and 0 <= _h0 < _h1 <= 60:
         _hm = E.halving_months_since(bars[-1]["t"])
         _ss = float(cfg["strategy"].get("short_stop") or 0.0)
+        _ls = float(cfg["strategy"].get("long_stop") or 0.0)
         _ss_txt = ("空头 %g%% 止损照常" % (_ss * 100)) if _ss > 0 else "⚠ 当前未设空头止损（short_stop=0）"
+        if _ls > 0:
+            _ss_txt += "、多头 %g%% 止损照常（触发后锁仓等信号翻转）" % (_ls * 100)
         log("      减半周期：距最近减半 %.1f 个月（%d–%d 月禁多，空头照做）" % (_hm, _h0, _h1))
         # 邮件提醒（warnings 会渲染成醒目的橙色提示框；每天这根日线只发一封，不会刷屏）
         if _h0 <= _hm < _h1:
@@ -2675,8 +2690,19 @@ def main():
         log("[6/6] ⚠ 手动 --live 强制进场：当前仍是未参与状态，但你显式要求下单 → "
             "按真实账户执行（等信号翻转的自动保护仅对 cron 生效）。")
     if _enabled_ok and live and block_live:
-        log("[6/6] %s，已跳过真实下单（只给计划）"
-            % ("数据滞后 %.1f 天" % lag_days if stale else "价格疑似错位"))
+        # 第45轮修：按真实原因输出（以前非 stale 一律写「价格疑似错位」，
+        # 读账户失败/初始化失败时误导排障）
+        if stale:
+            _blk_why = "数据滞后 %.1f 天" % lag_days
+        elif price_anomaly:
+            _blk_why = "价格疑似错位"
+        elif bnc is None:
+            _blk_why = "下单模块未就绪（初始化失败）"
+        elif _need_account and _acct_snap is None:
+            _blk_why = "读取币安账户失败"
+        else:
+            _blk_why = "风控拦截"
+        log("[6/6] %s，已跳过真实下单（只给计划）" % _blk_why)
     _live_bad = False
     if live_enabled:
         log("[6/6] 真实下单已开启，执行中 ...")

@@ -1168,7 +1168,9 @@ def config_problems(cfg):
         lev = float(b.get("leverage"))
     except Exception:
         lev = 0.0
-    if lev <= 0:
+    if math.isnan(lev) or math.isinf(lev):
+        bad.append("binance.leverage=%s 非法：必须是整数 1/2/3" % b.get("leverage"))
+    elif lev <= 0:
         bad.append("binance.leverage 必须 > 0（当前 %s）" % b.get("leverage"))
     elif lev > 3:
         bad.append("binance.leverage=%.1f 超过 3×：多头爆仓线只差 %.0f%%，历史验证会被打到"
@@ -1198,6 +1200,9 @@ def config_problems(cfg):
     if ss <= 0:
         bad.append("strategy.short_stop=%s：空头没有止损保护（仓位会裸奔）；"
                    "确要关闭请先把策略改为多头专用并确认风险" % s.get("short_stop"))
+    elif ss >= 1:
+        bad.append("strategy.short_stop=%s 非法：须为 0~1 之间的价格逆行比例"
+                   "（≥1 意味着止损价 ≥ 成本价×2，永远不会触发）" % s.get("short_stop"))
     # 多头价格逆行止损：0/空 = 关闭，其余必须 0 < x < 1
     try:
         lstop = float(s.get("long_stop", 0) or 0)
@@ -1206,6 +1211,17 @@ def config_problems(cfg):
     if not (0 <= lstop < 1):
         bad.append("strategy.long_stop=%s 非法：须为 0（关闭）或 0~1 之间的价格逆行比例"
                    % s.get("long_stop"))
+
+    # 减半禁多窗口：0/0 关闭，其余必须 0 <= start < end <= 60（与 btc_strategy 同口径）
+    try:
+        _h0 = int(s.get("halving_long_blackout_start", 17))
+        _h1 = int(s.get("halving_long_blackout_end", 30))
+    except (TypeError, ValueError):
+        _h0, _h1 = -1, -1
+    if not ((_h0 == 0 and _h1 == 0) or (0 <= _h0 < _h1 <= 60)):
+        bad.append("strategy.halving_long_blackout_start/end=%s/%s 非法：须为 0/0（关闭）"
+                   "或满足 0 ≤ start < end ≤ 60（当前配置会被引擎静默忽略回退到 17/30）"
+                   % (s.get("halving_long_blackout_start"), s.get("halving_long_blackout_end")))
 
     # 波动率目标：0/负数 → 敞口恒为 0，策略静默永不开仓
     try:
@@ -2178,7 +2194,11 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         """
         仓位动作做完后再对齐止损单 —— 顺序不能反：先有仓位才有止损。
         只有 auto_stop_order=true 才做，默认关闭（手动挂单的人不需要程序碰条件单）。
+        ⚠ 第45轮修：击穿多头止损后要改外层的 target_dir，必须声明 nonlocal；
+          漏了会让 target_dir 变成局部变量，`int(target_dir)` 直接 UnboundLocalError，
+          整个击穿处理（平仓确认/锁仓/告警/落盘）全部中断。
         """
+        nonlocal target_dir
         # ⚠ 用 strict_bool：to_float("true") 返回默认 0.0 → 写成带引号的 "true" 会被
         #   静默当成关闭，开空不挂止损还不报错（config_problems 已认可 "true" 合法）。
         if not live or not M.strict_bool(cfg["binance"].get("auto_stop_order"),
@@ -2263,6 +2283,9 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             else:
                 M.log("      ⚠ 前面轮次可能已下单 → 仓位可能已变、止损单可能未挂 → 请立即到币安核对！")
             if live:
+                # 第45轮修：方向优先看本轮实际持仓，读不到时退回信号方向 target_dir
+                # （rd>1 时 snap 还是上一轮旧快照，fut_amt=0 会被误判成空头指引）。
+                _hint_dir = to_float(snap.get("fut_amt"), 0.0) or int(target_dir)
                 send_trade_alert(
                     cfg, "stop_fail",
                     ("第 1 轮读账户失败，本次未下单" if rd == 1
@@ -2275,7 +2298,7 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                       "→ 请立即登录币安核对持仓与止损单；%s"
                       % ("若多头无止损，手动挂 SELL closePosition 成本价 × %.2f"
                          % (1 - to_float(cfg["strategy"].get("long_stop")))
-                         if to_float(snap.get("fut_amt"), 0.0) > 0 else
+                         if _hint_dir > 0 else
                          "若空头无止损，手动挂 BUY closePosition 成本价 × %.2f"
                          % (1 + to_float(cfg["strategy"].get("short_stop")))))],
                     bar_date)
@@ -2361,18 +2384,24 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
                 _clear_owned()
                 tst.pop("manual_flat_dir", None)
                 if _od > 0:
-                    # 多头止损触发 → 锁仓等下次信号翻转才重新开多（与回测 long_stop 同口径）
-                    tst["long_stop_locked"] = True
-                    tst["long_stop_locked_sig"] = int(target_dir)
-                    target_dir = 0
-                    msg = "脚本的多头止损单触发/强平已平仓 → 锁仓等下次信号翻转再开多"
+                    # 多头止损触发：只有信号仍为多头时才锁仓等翻转；若信号已翻（如已转空），
+                    # 按新信号正常执行，不能把新方向也锁死（第45轮修：旧代码写 locked_sig=target_dir，
+                    # 信号已翻时会写成 -1，次日 guard 见 td==-1 继续锁仓，整段空头趋势都不开空）。
+                    if int(target_dir) == _od:
+                        tst["long_stop_locked"] = True
+                        tst["long_stop_locked_sig"] = _od
+                        target_dir = 0
+                        msg = "脚本的多头止损单触发/强平已平仓 → 锁仓等下次信号翻转再开多"
+                    else:
+                        msg = "脚本的多头止损单触发/强平已平仓，信号已翻转 → 按新信号正常执行"
                 else:
                     msg = ("脚本的止损单触发/强平已平仓（非手动平仓）→ 按策略 immediate 口径在本开盘窗口立即重进")
                 M.log("")
                 M.log("      ↻ " + msg)
                 for _x in _ext_lines:
                     M.log("         " + _x)
-                send_trade_alert(cfg, "stop_reentry", "止损触发平仓，" + ("锁仓等信号翻转" if _od > 0 else "按策略立即重进"),
+                send_trade_alert(cfg, "stop_reentry",
+                                 "止损触发平仓，" + ("锁仓等信号翻转" if (tst.get("long_stop_locked") and _od > 0) else "按信号正常执行"),
                                  [msg] + list(_ext_lines), bar_date, level="warn")
                 log_rows.append([M.fdt(), bar_date, sig_label, "stop_reentry", "futures",
                                  "-", "-", "%.2f" % price, "0.00", "-", "WARN", msg])
@@ -2614,13 +2643,18 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             M.log("      ✘ 下单后读账户失败：%s" % e)
             M.log("      ⚠ 仓位可能已开/已平，但止损单尚未挂 → 请立即到币安核对！")
             if live:
+                _hint_dir2 = int(target_dir)
                 send_trade_alert(
                     cfg, "stop_fail", "下单后读账户失败，止损可能未挂（仓位可能裸奔）",
                     ["异常：%s" % e,
                      "已完成 %d 轮对账 / %d 个动作"
                      % (len(rounds), sum(len(r.get("actions", [])) for r in rounds)),
-                     "→ 请立即登录币安核对持仓与止损单；若空头无止损，手动挂 "
-                     "成本价 × %.2f" % (1 + to_float(cfg["strategy"].get("short_stop")))],
+                     "→ 请立即登录币安核对持仓与止损单；%s"
+                     % ("若多头无止损，手动挂 SELL closePosition 成本价 × %.2f"
+                        % (1 - to_float(cfg["strategy"].get("long_stop")))
+                        if _hint_dir2 > 0 else
+                        "若空头无止损，手动挂 BUY closePosition 成本价 × %.2f"
+                        % (1 + to_float(cfg["strategy"].get("short_stop"))))],
                     bar_date)
             log_rows.append([M.fdt(), bar_date, sig_label, "stop_alert", "futures", "-",
                              "-", "%.2f" % price, "0.00", "-", "FAIL",
