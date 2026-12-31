@@ -53,6 +53,12 @@ class Config:
     # 避免信号延迟导致在高点追单（BLESS 滑点3.91%→成交即亏）。0 关闭。
     max_slip_pct: float = 1.0
     max_funding_rate_pct: float = 0.1
+    # 2026-12-31：RSI(14,4h) 开仓过滤阈值（原硬编码）。>90 或 <10 任何方向都不开；
+    # >80 不开空；<20 不开多。任一项填 0 表示关闭该条。
+    rsi_extreme_hi: float = 90.0
+    rsi_extreme_lo: float = 10.0
+    rsi_overbought: float = 80.0
+    rsi_oversold: float = 20.0
     max_total_margin_pct: float = 1.00   # 总保证金上限（1.00=允许满仓两仓）
     max_open_positions: int = 2
     max_symbol_exposure_pct: float = 1.50

@@ -665,6 +665,8 @@ class Trader:
 
         # 2026-11-26：RSI(14, 4h) 极端行情过滤。
         # 规则：RSI>90 或 <10 不做任何方向；>80 不做空；<20 不做多。
+        # 2026-12-31：四个阈值改为配置项（rsi_extreme_hi / rsi_extreme_lo /
+        # rsi_overbought / rsi_oversold），默认值就是上面这组；填 0 关掉对应那条。
         # RSI 查询失败(None) → 放行（它只是补充过滤，不能因它丢单）。
         # offline/回放不查（避免刷权重）。
         if not getattr(self.ex.c, "offline", False):
@@ -674,13 +676,18 @@ class Trader:
                 rsi = None
                 log.debug("%s RSI 查询异常: %s", sym, e)
             if rsi is not None:
+                _rsi_hi = float(getattr(self.cfg, "rsi_extreme_hi", 90.0) or 0)
+                _rsi_lo = float(getattr(self.cfg, "rsi_extreme_lo", 10.0) or 0)
+                _rsi_ob = float(getattr(self.cfg, "rsi_overbought", 80.0) or 0)
+                _rsi_os = float(getattr(self.cfg, "rsi_oversold", 20.0) or 0)
                 blocked = ""
-                if rsi > 90 or rsi < 10:
+                if ((_rsi_hi > 0 and rsi > _rsi_hi)
+                        or (_rsi_lo > 0 and rsi < _rsi_lo)):
                     blocked = f"RSI {rsi:.1f} 极端超买/超卖"
-                elif rsi > 80 and ev.direction == "short":
-                    blocked = f"RSI {rsi:.1f} >80 不做空"
-                elif rsi < 20 and ev.direction == "long":
-                    blocked = f"RSI {rsi:.1f} <20 不做多"
+                elif _rsi_ob > 0 and rsi > _rsi_ob and ev.direction == "short":
+                    blocked = f"RSI {rsi:.1f} >{_rsi_ob:g} 不做空"
+                elif _rsi_os > 0 and rsi < _rsi_os and ev.direction == "long":
+                    blocked = f"RSI {rsi:.1f} <{_rsi_os:g} 不做多"
                 if blocked:
                     log.info("跳过 %s %s：%s", sym, ev.direction, blocked)
                     self.stats["ignore"] += 1
@@ -957,7 +964,7 @@ class Trader:
 
     @staticmethod
     def _sl_fallback_chain(level: int, tp_all: list, entry: float,
-                           direction: str, mark_now: float = 0.0):
+                           direction: str):
         """止损回退价链（2026-12-01 用户明确规则，★别改顺序）：
 
         到达 TP{N} → 止损挂该目标价外侧 0.5%；挂不上(-2021)
@@ -1035,19 +1042,42 @@ class Trader:
                      sym, ev.level)
             self.stats["skip"] += 1
             return
-        if info.get("status") != "protected":
+        # 2026-12-31：缺 status 的历史记录按 provisional 算（PendingStore
+        # 的 provisional()/stale() 本来就是这么判的），避免旧落盘记录和
+        # dry-run 记录被判成「状态不支持」静默跳过。
+        if info.get("status", "provisional") != "protected":
             # 2026-12-03：有仓但仍是兜底保护（频道从没给过真实 TPSL，或分条发
             # 没匹配上）。旧版只告警跳过 → 频道喊到 TP1 了仓位还在 7%/5% 兜底，
             # 只能等用户手动，实盘 RIVER 就是这样。改为和「tp_all 为空」一致：
             # 按合约现价移损锁利（做多下方/做空上方 0.5/1/1.5%），不再干等。
             log.warning("%s 收到 TP%d 通知，但仍是兜底保护，改用合约现价移损",
                         sym, ev.level)
-            self.ex._critical(
-                f"⚠️ {sym} 频道喊到 TP{ev.level}，但本仓仍是 7%/5% 兜底保护"
-                f"（真实止盈止损没挂上）" + chr(10)
-                + f"   已自动按现价移损锁利；请抽空检查仓位是否要手动处理",
-                key=f"tp_hit_unprotected_{sym}")
-            await self._handle_profit_move(ev)
+            # 2026-12-31：先执行再告警。旧版在 _handle_profit_move 之前就发
+            # 「已自动按现价移损锁利」，移损被跳过/失败时告警仍在撒谎，
+            # 用户会以为仓位已经锁利。现在按实际结果分两条文案。
+            _before_sl = float(info.get("sl") or info.get("provisional_sl") or 0)
+            _before_st = info.get("status", "provisional")
+            try:
+                await self._handle_profit_move(ev)
+            except Exception as e:
+                log.warning("%s 兜底仓移损异常: %s", sym, e)
+            _now = self.ex.pending.get(sym) or {}
+            _after_sl = float(_now.get("sl") or _now.get("provisional_sl") or 0)
+            _moved = (_after_sl != _before_sl
+                      or _now.get("status", "provisional") != _before_st)
+            if _moved:
+                self.ex._critical(
+                    f"⚠️ {sym} 频道喊到 TP{ev.level}，但本仓仍是 7%/5% 兜底保护"
+                    f"（真实止盈止损没挂上）" + chr(10)
+                    + f"   已自动按现价移损锁利（止损 {_before_sl:.6g} → {_after_sl:.6g}）；"
+                      f"请抽空检查仓位是否要手动处理",
+                    key=f"tp_hit_unprotected_{sym}")
+            else:
+                self.ex._critical(
+                    f"⚠️ {sym} 频道喊到 TP{ev.level}，本仓仍是 7%/5% 兜底保护，"
+                    f"且自动移损【未生效】（止损仍为 {_after_sl:.6g}）" + chr(10)
+                    + f"   请立即手动检查并处理仓位（止损可能仍在 5% 兜底位）",
+                    key=f"tp_hit_unprotected_fail_{sym}")
             return
 
         tp_all = info.get("tp_all") or []
@@ -1178,7 +1208,7 @@ class Trader:
                     # 逐级检查「会不会立即触发」+「是否优于当前止损」，
                     # 取第一个能挂上的；全不行才真跳过。
                     chain = self._sl_fallback_chain(
-                        level, tp_all, entry, direction, mark_now)
+                        level, tp_all, entry, direction)
                     picked = None
                     for label, price in chain[1:]:   # chain[0] 就是当前失败的目标价
                         _trig = (price <= mark_now * (1 + buf) if direction == "short"
@@ -1322,7 +1352,7 @@ class Trader:
             return
         # 2026-12-03：放宽到 provisional（兜底保护）仓——RIVER 那种「频道喊到
         # TP1 但真实 TPSL 从没挂上」的仓就停在这里，必须能按现价移损锁利。
-        _st = info.get("status")
+        _st = info.get("status", "provisional")
         if _st not in ("protected", "provisional"):
             log.info("盈利移损 %s：状态 %s 不支持，跳过", sym or "-", _st)
             self.stats["skip"] += 1
@@ -1369,9 +1399,18 @@ class Trader:
         # 必须【当场逐档重试】，不是只挑第一档失败后等下轮（下轮还是同一价）。
         # 2026-12-21（用户口径）：给盈利侧呼吸空间——最小 1.5%，不再 0.3% 洗仓。
         # 浮盈早期贴现价太近会把正常回调当成止损，STRK 就是这样丢掉 TP2/TP3 大行情。
+        # 2026-12-31：档位必须是【绝对档位】。旧版 (min, 2min, 3min) 在 12-28
+        # 把 profit_trail_min_pct 由 0.3 调到 1.5 后被放大成 1.5/3/4.5%，
+        # -2021 逐档退让会把止损推到现价外 4.5%，锁利大幅缩水甚至落到亏损侧。
+        # 现在：第一档不低于 min，后续是固定绝对档位（最远 1.5%），去重。
         _min_trail = float(getattr(self.cfg, "profit_trail_min_pct", 0.3) or 0.3) / 100
+        _steps = []
+        for pct in (0.003, 0.01, 0.015):
+            p = max(pct, _min_trail)
+            if not _steps or abs(p - _steps[-1]) > 1e-12:
+                _steps.append(p)
         cands = []
-        for pct in (_min_trail, max(_min_trail * 2, 0.01), max(_min_trail * 3, 0.015)):
+        for pct in _steps:
             price = px * (1 + pct) if direction == "short" else px * (1 - pct)
             label = f"现价{'上' if direction == 'short' else '下'}{int(pct*1000)/10:g}%"
             better = (price < cur_sl) if direction == "short" else (price > cur_sl)
@@ -1415,7 +1454,8 @@ class Trader:
         log.warning("%s 盈利移损所有档位失败（%s），止损保持 %.8g",
                     sym, _last_err, cur_sl)
         self.ex._critical(
-            f"⚠️ {sym} 盈利移损失败（0.3/1/1.5% 都挂不上）：{_last_err}" + chr(10)
+            f"⚠️ {sym} 盈利移损失败（"
+            + "/".join(f"{p*100:g}" for p in _steps) + "% 都挂不上）：" + _last_err + chr(10)
             + f"   已放入重试队列，当前止损仍在 {cur_sl:.8g}", key=f"pm_fail_{sym}")
         _pmr = getattr(self, "_be_retry", {})
         _pmr[sym] = {"sl": cands[0][1], "retry": 0}
@@ -1424,8 +1464,10 @@ class Trader:
     async def _probe_auto_breakeven(self):
         """2026-12-18：K线主动保本——不依赖频道喊话。
 
-        有 protected 仓时查现价，浮盈 >= auto_be_pct% 就把止损移到成本+0.5%
-        （复用 _handle_breakeven，保留其「不优于当前止损就跳过」的幂等保护）。
+        有 protected / provisional 仓时查现价，浮盈 >= auto_be_pct% 就把止损移到
+        成本+0.5%（复用 _handle_breakeven，保留其「不优于当前止损就跳过」的
+        幂等保护）。2026-12-31 放宽到兜底仓：_handle_profit_move / _be_retry 在
+        12-03 已放宽，这里漏了，导致只有 7%/5% 兜底保护的仓浮盈到 1.5% 仍不上保本。
         只做【收紧保护】，不会平仓；止损仍挂交易所 algo 单。
         返回本轮发出的币安请求次数（premiumIndex 权重 1）。
         """
@@ -1437,7 +1479,8 @@ class Trader:
             return 0
         calls = 0
         for sym, info in pending.items():
-            if info.get("status") != "protected":
+            # 2026-12-31：与 _handle_profit_move / _be_retry 口径一致，兜底仓也保本。
+            if info.get("status", "provisional") not in ("protected", "provisional"):
                 continue
             entry = float(info.get("entry") or 0)
             if entry <= 0:
@@ -1463,7 +1506,9 @@ class Trader:
                 continue
             # 目标保本价 = 成本+0.5%（多）/ 成本-0.5%（空），与频道保本口径一致
             target = entry * 1.005 if direction == "long" else entry * 0.995
-            cur_sl = float(info.get("sl") or 0)
+            # 兜底仓的止损在 provisional_sl（没有 sl 字段），不读会当成 0，
+            # 每轮都重复触发改单烧权重。
+            cur_sl = float(info.get("sl") or info.get("provisional_sl") or 0)
             # 幂等：目标没有优于当前止损就跳过（防止每轮重复改单烧权重）
             if direction == "long" and target <= cur_sl:
                 continue
@@ -1818,7 +1863,7 @@ class Trader:
                     # 2026-12-06：放宽到 provisional —— profit_move 已支持
                     # 兜底仓（用 prov_sl/prov_tp），它失败入队后若这里仍只认
                     # protected，重试项会被立刻 pop，重试永远不执行。
-                    if (not info or info.get("status") not in ("protected", "provisional")
+                    if (not info or info.get("status", "provisional") not in ("protected", "provisional")
                             or item.get("retry", 0) > 3):
                         _be_retry.pop(sym, None)
                         continue

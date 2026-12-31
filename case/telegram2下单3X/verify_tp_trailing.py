@@ -1256,7 +1256,7 @@ async def main():
     check("心跳finally保证刷新", "finally:" in _srcH9
           and "health.beat" in _srcH9)
     check("重试队列支持provisional",
-          'info.get("status") not in ("protected", "provisional")' in _srcH9)
+          'info.get("status", "provisional") not in ("protected", "provisional")' in _srcH9)
     _srcHz9 = open(os.path.join(BOT, "health.py"), encoding="utf-8").read()
     check("health多线程server", "ThreadingHTTPServer" in _srcHz9)
 
@@ -1955,6 +1955,253 @@ async def main():
     check("WS持久帧缓冲处理粘包",
           _op1 == 1 and _op2 == 1 and _pl1 == _f1 and _pl2 == _f2
           and len(_ws._buf) == 0)
+
+    # ================= 2026-12-31 审查修复回归 =================
+    import re as _re31
+    import time as _time31
+
+    def _kv31(path):
+        out = {}
+        for line in open(os.path.join(BOT, path), encoding="utf-8"):
+            m = _re31.match(r"^([a-zA-Z_][a-zA-Z0-9_]*):\s*(.*?)\s*(?:#.*)?$",
+                            line.rstrip())
+            if m:
+                out[m.group(1)] = m.group(2).strip()
+        return out
+
+    _cfg31, _ex31 = _kv31("config.yaml"), _kv31("config.example.yaml")
+    _diff31 = sorted(k for k in set(_cfg31) | set(_ex31)
+                     if _cfg31.get(k) != _ex31.get(k))
+    check("★部署模板与正式配置逐键一致（不再静默回退12-14口径）",
+          not _diff31, f"差异键={_diff31}")
+    _need31 = ("max_sl_pct", "max_slip_pct", "max_funding_rate_pct",
+               "auto_be_pct", "auto_be_check_sec", "profit_trail_min_pct",
+               "pos_check_interval", "max_consecutive_losses")
+    check("正式配置含 12-28 全部新增键", all(k in _cfg31 for k in _need31))
+    check("连亏2 / 巡检600 / 移损呼吸1.5（12-28 正式口径）",
+          _cfg31.get("max_consecutive_losses") == "2"
+          and _cfg31.get("pos_check_interval") == "600"
+          and _cfg31.get("profit_trail_min_pct") == "1.5")
+    _sh31 = open(os.path.join(BOT, "deploy", "setup_full.sh"),
+                 encoding="utf-8").read()
+    check("setup_full.sh 有必填键防呆（缺失即中止）",
+          "REQUIRED_CONFIG_KEYS" in _sh31 and "缺少必填项" in _sh31)
+
+    from ws_market import WS_TESTNET as _WST31
+    check("合约测试网WS域名=stream.binancefuture.com（不是现货测试网）",
+          _WST31 == "stream.binancefuture.com")
+    check("WS锁可重入（_ensure_stream 内 _send_text 失败要二次进锁）",
+          "threading.RLock()" in _wsSrc28)
+    check("WS断线清缓存 + 重连恢复订阅失败会重连",
+          "self._mark.clear()" in _wsSrc28
+          and "self._kline_at.clear()" in _wsSrc28
+          and 'raise RuntimeError("WS 订阅恢复失败，重连")' in _wsSrc28)
+
+    # 按 (币种, 周期) 独立判新鲜度，别用全局 _last_frame
+    _wsK = WsMarket(testnet=False)
+    for _i in range(20):
+        for _s, _base in (("AAAUSDT", 100), ("BBBUSDT", 200)):
+            _wsK._handle(_jsonWS.dumps({"e": "kline", "s": _s,
+                                      "k": {"t": 1000 + _i * 900, "i": "4h",
+                                            "c": str(_base + _i), "x": True}}).encode())
+    _wsK._kline_at[("BBBUSDT", "4h")] = _time31.time() - 120
+    check("★WS K线新鲜度按(币种,周期)独立判定（陈旧key返回None）",
+          _wsK.kline_closes("AAAUSDT", "4h", 17) is not None
+          and _wsK.kline_closes("BBBUSDT", "4h", 17) is None)
+
+    class _BadSock31:
+        def sendall(self, *a):
+            raise OSError("boom")
+    _wsR = WsMarket(testnet=False)
+    _wsR._sock = _BadSock31()
+    _wsR.mark_price("XXXUSDT")
+    check("★WS订阅发送失败回滚登记（下次读价可重试，不静默失效）",
+          "xxxusdt@markPrice@1s" not in _wsR._subs and _wsR._sock is None)
+    _wsR.mark_price("YYYUSDT")
+    check("WS无连接时订阅仅登记、等重连恢复",
+          "yyyusdt@markPrice@1s" in _wsR._subs)
+
+    # 12-28 把 profit_trail_min_pct 调到 1.5 后，档位不应被放大到 3%/4.5%
+    async def _pm_min31(minpct, fail_n):
+        _cfg = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300,
+                               max_signal_age_sec=0,
+                               profit_trail_min_pct=minpct)
+        _ex = _FE10(fail_n)
+        _t = tradermod.Trader(_cfg, _ex, None)
+        await _t._handle_profit_move(SimpleNamespace(symbol="XUSDT"))
+        return _ex.calls
+    _lad31 = await _pm_min31(1.5, 5)
+    check("★盈利移损档位为绝对档位：min=1.5% 时不再放大到3%/4.5%",
+          len(_lad31) == 1 and abs(_lad31[0] - 98.5) < 1e-9, str(_lad31))
+    _lad31b = await _pm_min31(0.3, 2)
+    check("盈利移损 min=0.3% 仍保留 0.3/1/1.5% 逐档退让",
+          len(_lad31b) == 3 and abs(_lad31b[0] - 99.7) < 1e-9
+          and abs(_lad31b[2] - 98.5) < 1e-9, str(_lad31b))
+
+    # 主动保本覆盖 provisional 兜底仓
+    class _FE31:
+        dry_run = False
+        def __init__(self):
+            self.pending = FakePending()
+            self.pending.add("ZUSDT", {"status": "provisional",
+                                       "direction": "long", "entry": 100.0,
+                                       "provisional_sl": 95.0,
+                                       "provisional_tp": 107.0})
+            self.c = SimpleNamespace(get_mark_price=lambda s, force=False: 102.0)
+            self.amends = []
+        def amend_protection(self, sym, tp, sl, tp_all=None, relaxed=False):
+            self.amends.append((tp, sl))
+            return SimpleNamespace(ok=True, error="")
+        def _alert(self, *a, **k): pass
+        def _critical(self, *a, **k): pass
+    _cfgBE = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300,
+                             auto_be_pct=1.5, max_signal_age_sec=0)
+    _exBE = _FE31()
+    _tBE = tradermod.Trader(_cfgBE, _exBE, None)
+    await _tBE._probe_auto_breakeven()
+    check("★主动保本覆盖 provisional 兜底仓（成本+0.5%，止盈沿用）",
+          len(_exBE.amends) == 1 and _exBE.amends[0][0] is None
+          and abs(_exBE.amends[0][1] - 100.5) < 1e-9, str(_exBE.amends))
+
+    # 止损收窄（max_sl_pct）行为覆盖
+    import executor as _exmod31
+    _e31 = object.__new__(_exmod31.Executor)
+    _e31.max_sl_pct = 7.0
+    check("max_sl_pct=7：亏损侧超7%收窄到7%，盈利侧不碰",
+          abs(_e31._clamp_sl_loss_side(90.0, "long", 100.0, "X") - 93.0) < 1e-9
+          and _e31._clamp_sl_loss_side(105.0, "long", 100.0, "X") == 105.0)
+    _tr31 = open(os.path.join(BOT, "trader.py"), encoding="utf-8").read()
+    check("_sl_fallback_chain 死参数 mark_now 已清",
+          "mark_now: float = 0.0" not in _tr31)
+
+    # ================= 2026-12-31（第二轮）dry-run status / 告警 / 资金费方向 =================
+    import tempfile as _tf32
+    from risk import RiskManager as _RM32, RiskLimits as _RL32
+
+    class _FC32:
+        offline = True
+        def __init__(self, mark=100.0):
+            self.mark = mark
+        def get_filters(self, sym): return {"minNotional": 0}
+        def get_balance(self): return {"total": 1000.0, "available": 1000.0}
+        def get_positions(self, sym=None, fresh=False): return []
+        def get_mark_price(self, sym, force=False): return self.mark
+        def round_qty(self, sym, q): return round(q, 3)
+        def cancel_all(self, sym=None): return True
+        def get_open_orders(self, sym=None, strict=False): return []
+        def get_funding_rate(self, sym): return 0.0
+
+    # 端到端：真实 Executor(dry_run) 开仓 → pending 必须有 status/created_at →
+    # TP 到达必须真移损（旧版 dry-run 不写 status，三处判定全被跳过）
+    _tmp32 = _tf32.mkdtemp(prefix="v32_")
+    _exe32 = _exmod31.Executor(
+        _FC32(100.0),
+        _RM32(_RL32(max_position_pct=1.50, max_margin_pct=0.50,
+                    max_total_margin_pct=1.00, max_symbol_exposure_pct=1.50,
+                    daily_loss_limit_pct=0.20, max_leverage=3),
+              state_file=os.path.join(_tmp32, "stats.json")),
+        dry_run=True, state_dir=_tmp32)
+    _r32 = _exe32.open(_exmod31.Signal(symbol="XUSDT", direction="long",
+                                       leverage=3, margin_pct=0.49))
+    _p32 = _exe32.pending.get("XUSDT") or {}
+    check("★dry-run 开仓也写 pending.status/created_at（旧版全缺）",
+          _r32.ok and _p32.get("status") == "provisional"
+          and bool(_p32.get("created_at")),
+          f"ok={_r32.ok} err={_r32.error} status={_p32.get('status')}")
+
+    _cfg32 = SimpleNamespace(tpsl_ttl_sec=90, pos_check_interval=300,
+                             max_signal_age_sec=0, profit_trail_min_pct=1.5)
+    _tr32 = tradermod.Trader(_cfg32, _exe32, None)
+    await _tr32._handle_profit_move(SimpleNamespace(symbol="XUSDT"))
+    _p32b = _exe32.pending.get("XUSDT") or {}
+    check("★端到端：dry-run 兜底仓 TP 到达后真的移损（现价下方1.5%）",
+          _p32b.get("status") == "protected"
+          and abs(float(_p32b.get("sl") or 0) - 98.5) < 1e-6,
+          f"status={_p32b.get('status')} sl={_p32b.get('sl')}")
+
+    # 缺 status 的历史/dry-run 落盘记录按 provisional 兼容
+    class _FE32:
+        dry_run = True
+        def __init__(self, info):
+            self.pending = FakePending()
+            self.pending.add("XUSDT", info)
+            self.calls = []
+            self.c = SimpleNamespace(get_mark_price=lambda s, force=False: 100.0)
+        def amend_protection(self, sym, tp, sl, tp_all=None, relaxed=False):
+            self.calls.append(sl)
+            return SimpleNamespace(ok=True, error="")
+        def _alert(self, *a, **k): pass
+        def _critical(self, *a, **k): pass
+
+    _ex32 = _FE32({"direction": "long", "entry": 100.0,
+                   "provisional_sl": 95.0, "provisional_tp": 107.0})
+    await tradermod.Trader(_cfg32, _ex32, None)._handle_profit_move(
+        SimpleNamespace(symbol="XUSDT"))
+    check("★缺 status 的记录按 provisional 兼容（移损不再被静默跳过）",
+          len(_ex32.calls) == 1 and abs(_ex32.calls[0] - 98.5) < 1e-9,
+          str(_ex32.calls))
+
+    # 告警必须按移损实际结果发（旧版在移损前就报「已自动移损」）
+    class _FE33:
+        dry_run = True
+        def __init__(self, mark):
+            self.pending = FakePending()
+            self.pending.add("XUSDT", {"status": "provisional",
+                                       "direction": "long", "entry": 100.0,
+                                       "provisional_sl": 95.0,
+                                       "provisional_tp": 107.0})
+            self.crit = []
+            self.c = SimpleNamespace(get_mark_price=lambda s, force=False: mark)
+        def amend_protection(self, sym, tp, sl, tp_all=None, relaxed=False):
+            p = self.pending.get(sym) or {}
+            p.update({"status": "protected", "sl": sl})
+            self.pending.add(sym, p)
+            return SimpleNamespace(ok=True, error="")
+        def _alert(self, *a, **k): pass
+        def _critical(self, text, key=""): self.crit.append(text)
+
+    _ev33 = sp.ParsedEvent(sp.TP_HIT, symbol="XUSDT", level=1)
+    _ex33a = _FE33(0.0)          # 现价取不到 → 移损被跳过
+    await tradermod.Trader(_cfg32, _ex33a, None)._handle_tp_hit(_ev33)
+    check("★兜底仓移损失败时告警写【未生效】（不谎报已移损）",
+          len(_ex33a.crit) == 1 and "未生效" in _ex33a.crit[0]
+          and "已自动" not in _ex33a.crit[0], str(_ex33a.crit))
+    _ex33b = _FE33(100.0)        # 现价 100 → 止损 95 → 98.5
+    await tradermod.Trader(_cfg32, _ex33b, None)._handle_tp_hit(_ev33)
+    check("兜底仓移损成功时告警带新旧止损（95 → 98.5）",
+          len(_ex33b.crit) == 1 and "已自动按现价移损锁利" in _ex33b.crit[0]
+          and "95" in _ex33b.crit[0] and "98.5" in _ex33b.crit[0],
+          str(_ex33b.crit))
+
+    # 资金费率方向：正费率多头付 → 正费率禁开多；负费率空头付 → 负费率禁开空
+    class _FCfr:
+        def __init__(self, r): self.r = r
+        def get_funding_rate(self, sym): return self.r
+
+    _efr = object.__new__(_exmod31.Executor)
+    _efr.strict_price_check = True
+    _efr.max_funding_rate_pct = 0.1
+    _fr_bad = []
+    for _rate, _dir, _want_block in ((0.003, "long", True),
+                                     (0.003, "short", False),
+                                     (-0.003, "short", True),
+                                     (-0.003, "long", False),
+                                     (0.0005, "long", False)):
+        _efr.c = _FCfr(_rate)
+        if bool(_efr._funding_adverse("XUSDT", _dir)) != _want_block:
+            _fr_bad.append((_rate, _dir, _want_block))
+    check("★资金费率方向：只拦要付资金费的一侧（正禁多/负禁空）",
+          not _fr_bad, str(_fr_bad))
+
+    # RSI 阈值走配置（原代码硬编码 90/10/80/20）
+    import config as _cfgmod32
+    _c32 = _cfgmod32.Config()
+    check("RSI 阈值可配置且默认仍是 90/10/80/20",
+          (_c32.rsi_extreme_hi, _c32.rsi_extreme_lo,
+           _c32.rsi_overbought, _c32.rsi_oversold) == (90.0, 10.0, 80.0, 20.0))
+    check("RSI 过滤读配置（不再硬编码）",
+          "rsi_overbought" in _tr31 and "rsi_oversold" in _tr31
+          and "rsi > 80 and" not in _tr31)
 
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")

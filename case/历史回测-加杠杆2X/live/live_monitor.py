@@ -432,7 +432,9 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
     th = td + "background:#f0f3f6;font-weight:600;text-align:left;"
     tdr = td + "text-align:right;"
     summary = [
-        ("时间（北京时间）", datetime.datetime.fromtimestamp(now / 1000, CST).strftime("%Y-%m-%d %H:%M")),
+        # [坑86] 邮件头时间与冷却剩余必须用真实发信时刻，不能用 snap["bar_t"]
+        # （最后一根已收盘 K 线时间，最多比当前时间早 1 小时）。
+        ("时间（北京时间）", datetime.datetime.fromtimestamp(int(time.time()), CST).strftime("%Y-%m-%d %H:%M")),
         ("BTC 价格", f"{fmt(price)} USDT"),
         (f"4h EMA{cfg.get('ema_fast', 50)} / EMA{cfg.get('ema_slow', 185)}",
          f"{fmt(snap['ema_fast'])} / {fmt(snap['ema_slow'])}"),
@@ -458,8 +460,17 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
         # 空仓但有信号：给出「若按此方向开仓」的入场价、止损价与参考保证金（本地计算，不查账户）
         _d = 1 if want == "long" else -1
         _atr = snap["atr"]
-        _sl_mult = float(cfg.get("stop_atr", 7.0))
-        _stop = price - _d * _sl_mult * _atr
+        # [坑85] 预估止损必须遵守 max_stop_pct 护栏，与 _today_action()/step()/引擎一致
+        _sl_mult = float(cfg.get("stop_atr", CFG_DEFAULTS["stop_atr"]))
+        _max_sp = float(cfg.get("max_stop_pct", CFG_DEFAULTS["max_stop_pct"]))
+        _sd = (_sl_mult * _atr / price) if (price > 0 and _atr > 0) else 0.0
+        if _sd >= _max_sp and _atr > 0:
+            _eff_sl = _max_sp * price / _atr
+            _sl_tag = f"{_eff_sl:.1f}ATR（{_max_sp*100:.0f}%上限）"
+        else:
+            _eff_sl = _sl_mult
+            _sl_tag = f"{_sl_mult:g}ATR"
+        _stop = price - _d * _eff_sl * _atr
         _buf = float(cfg.get("exchange", {}).get("notional_buffer", 0.97))
         _ref_eq = 1000.0
         _ref_margin = _ref_eq * _buf
@@ -474,13 +485,14 @@ def _build_email_html(now, price, snap, s, want, lev, eq, events, cfg, gap_h=0.0
                         f"≈ {fmt(_ref_margin)} U（可用余额 × {_buf:g}，{lev:g}x 满仓）"))
         summary.append(("参考名义 / 数量",
                         f"≈ {fmt(_ref_notional)} U / ≈ {_ref_qty:.4f} BTC（按现价）"))
-        summary.append((f"止损风险（按 {_sl_mult:g}ATR）",
+        summary.append((f"止损风险（按 {_sl_tag}）",
                         f"价格反向 {_sl_pct:.2f}% → 约 {_eq_risk:.1f}% 权益（{fmt(_ref_eq * _eq_risk / 100)} U/千U）"))
         _order = "止损先于强平" if _sl_pct < _liq_pct else "⚠ 止损宽于强平距离，强平会先触发"
         summary.append((f"强平参考价（{lev:g}x 全仓）",
                         f"≈ {fmt(_liq_px)}（距现价 {_liq_pct:.1f}%，{_order}）"))
-    if s.get("cooldown_until", 0) > now:
-        left = (s["cooldown_until"] - now) / MS[snap["st_iv"]]
+    _now_ms = int(time.time() * 1000)
+    if s.get("cooldown_until", 0) > _now_ms:
+        left = (s["cooldown_until"] - _now_ms) / MS[snap["st_iv"]]
         summary.append(("冷却中", f"还剩 {left:.0f} 根 {snap['st_iv']}"))
     sum_html = "".join(
         f"<tr><td style='{th}'>{k}</td><td style='{td}'>{v}</td></tr>" for k, v in summary)
@@ -818,8 +830,13 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
         f"权益 {fmt(eq)} USDT" + (f"，发生 {len(events)} 个事件" if events else ""))
 
     # ---- 3) 推送（HTML 表格邮件；每日 8 点起、当天未发成功则补发） ----
+    # [坑87] fresh_pend 由 cmd_sync_state 当轮立即执行并清 pending，step() 本身
+    # events=[]，导致「脚本自动开/平仓」反而永远不发信号邮件（只能等次日 8 点汇总）。
+    # 这里把本轮新确认的 pending 也视为信号事件触发推送。
+    fresh_sig = (s.get("pending") in ("long", "short", "exit")
+                 and int(s.get("pending_bar") or 0) == int(snap.get("bar_t") or 0))
     sent_daily = False
-    if events or force_email or is_daily:
+    if events or fresh_sig or force_email or is_daily:
         lev_txt = f"{lev:g}x 合约"
         want_show = want_entry if s.get("mode") == "flat" else want
         if is_daily:
@@ -827,6 +844,10 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
         elif events:
             subj = f"BTC策略信号（{lev_txt}）：" + "；".join(
                 {"ENTER": "开仓", "STOP": "止损", "TREND": "趋势失效平仓"}[e[0]] for e in events)
+        elif fresh_sig:
+            subj = (f"BTC策略信号（{lev_txt}）："
+                    + {"long": "开多", "short": "开空", "exit": "平仓"}[s["pending"]]
+                    + "（信号确认·立即执行）")
         else:
             subj = f"BTC策略信号（{lev_txt}）：状态播报"
         html_body = _build_email_html(now, price, snap, s, want_show, lev, eq, events, cfg, gap_h)

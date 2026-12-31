@@ -292,7 +292,7 @@ def cmd_status(ex, e, cfg):
         else:
             print("  冷却        无")
         flag = os.path.exists(os.path.join(L.HERE, "STOP.flag"))
-        print(f"  停用开关    {'STOP.flag 存在（已停用，sync 会被拒绝）' if flag else '无'}")
+        print(f"  停用开关    {'STOP.flag 存在（已停用开新仓，平仓/止损校对仍放行）' if flag else '无'}")
     except Exception as ex_:
         print(f"  取行情失败：{ex_}")
     print("=== 交易所侧 ===")

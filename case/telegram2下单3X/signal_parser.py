@@ -23,7 +23,7 @@ OPEN = "OPEN"        # 开仓
 TPSL = "TPSL"        # 止盈止损（可能只有一半）
 CLOSE = "CLOSE"      # 明确要求离场
 TP_HIT = "TP_HIT"    # 到达某个止盈目标（TP1/TP2/TP3）
-BREAKEVEN = "BREAKEVEN"  # 移动止损到成本（上方0.3%），止盈不变（2026-11-26；2026-12-11调）
+BREAKEVEN = "BREAKEVEN"  # 移动止损到成本（上方0.5%，2026-12-17 口径），止盈不变
 # 2026-12-02：带币种 + 盈利语境但消息里没写 TP 档位/价位 → 查合约现价移损
 # （做多现价下方0.5/1/1.5%，做空上方），止盈不变。
 PROFIT_MOVE = "PROFIT_MOVE"
@@ -490,7 +490,7 @@ def parse(text: str) -> ParsedEvent:
     direction = detect_direction(t)
     symbol = extract_symbol_near_direction(t) or extract_symbol(t)
 
-    # 2026-11-26：成本损/保本损 = 把止损移到成本上方0.3%，止盈不变。
+    # 2026-11-26：成本损/保本损 = 把止损移到成本上方0.5%（12-17 口径），止盈不变。
     # 频道写法极多（「穩健帶成本損」「成本損帶上」「減倉帶好成本損」「移到保本損」）。
     # 必须带 #币种才执行（无币种无法可靠归属，成本损移错仓很危险）。
     # 排除「扫成本损了/打掉保本了」这类「已经发生」的描述。
@@ -542,7 +542,7 @@ def parse(text: str) -> ParsedEvent:
                 except ValueError:
                     pass
         return ParsedEvent(BREAKEVEN, symbol=norm, raw=raw, be_price=be_price,
-                           note="成本损/保本损→移止损到成本上方0.3%")
+                           note="成本损/保本损→移止损到成本上方0.5%")
 
     # 消息里顺带提到别的币是常态，只记一笔，不跳过（避免误伤正常信号）
     all_syms = [s.upper() for s in SYMBOL_RE.findall(t)
@@ -888,7 +888,7 @@ def parse(text: str) -> ParsedEvent:
         level = 0
         # 2026-12-14（用户确认口径）：这类消息不是「到达」，但也不该什么都不做。
         # 频道喊「接近TP1」时价格通常已经在盈利侧，用户要求按【现价】锁利
-        # （现价下方 0.3% → 挂不上退 1% → 1.5%），至少不会亏。
+        # （现价贴 profit_trail_min_pct 给呼吸空间，绝对档位最远 1.5%），至少不会亏。
         # 复用 PROFIT_MOVE 那套成熟逻辑（含「不优于当前止损就不动」的保护），
         # 是否真的在盈利侧由 trader 再判一次，亏损侧保持原止损不动。
         # 但若这条消息还带了止损价位，说明是改单消息，交给下面 TPSL 分支处理。

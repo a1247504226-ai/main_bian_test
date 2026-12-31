@@ -30,7 +30,9 @@ from typing import Dict, List, Optional, Tuple
 log = logging.getLogger(__name__)
 
 WS_MAINNET = "fstream.binancefuture.com"
-WS_TESTNET = "testnet.binance.vision"
+# 2026-12-31：testnet.binance.vision 是【现货】测试网，不推合约 @markPrice。
+# U 本位合约测试网行情流官方域名是 stream.binancefuture.com（/ws 单流、/stream 组合流）。
+WS_TESTNET = "stream.binancefuture.com"
 
 
 class WsMarket:
@@ -43,11 +45,16 @@ class WsMarket:
         self._sock = None
         # 持久帧缓冲：一次 recv 可能读到多帧，必须跨次 _read_frame 保留余下字节
         self._buf = bytearray()
-        self._lock = threading.Lock()
+        # 2026-12-31：_ensure_stream 持锁调 _send_*，_send_text 失败要就地置空 _sock，
+        # 同一线程会二次进锁 → 必须可重入，否则自锁死。
+        self._lock = threading.RLock()
         # {symbol: (mark_price, funding_rate, recv_ts)}
         self._mark: Dict[str, Tuple[float, Optional[float], float]] = {}
         # {(symbol, interval): {open_time_ms: (close, is_closed)}}
         self._klines: Dict[Tuple[str, str], Dict[int, Tuple[float, bool]]] = {}
+        # 2026-12-31：每个 (币种, 周期) 单独的最后推送时间。
+        # 原来用全局 _last_frame 判新鲜度，只要别的流在推，陈旧 K 线也会被当新鲜返回。
+        self._kline_at: Dict[Tuple[str, str], float] = {}
         # 已请求的动态订阅流名（重连后恢复）+ 最后访问时间（用于淘汰闲置流）
         self._subs: set = set()
         self._sub_at: Dict[str, float] = {}
@@ -103,8 +110,9 @@ class WsMarket:
             bars = self._klines.get(key)
             if not bars:
                 return None
-            # 用最新一根的推送时间近似数据新鲜度（每秒推当前未收盘 K 线）
-            if time.time() - self._last_frame > max_age:
+            # 2026-12-31：按【本 (币种, 周期)】的最后推送时间判新鲜度，
+            # 不再用全局 _last_frame（别的流在推不能证明这条 K 线是新的）。
+            if time.time() - self._kline_at.get(key, 0.0) > max_age:
                 return None
             closes = [c for _t, (c, closed) in sorted(bars.items()) if closed]
         return closes[-need:] if len(closes) >= need else None
@@ -116,8 +124,14 @@ class WsMarket:
             self._sub_at[stream] = now
             if stream not in self._subs:
                 self._subs.add(stream)
-                if not self._stop.is_set():
-                    self._send_subscribe([stream])
+                # 2026-12-31：旧版「先登记再发送」且 _send_text 无异常保护，
+                # 重连窗口里 sendall 抛错 → 订阅已登记却没发出，直到下次断线
+                # 重连才恢复，调用方 try/except 吞异常表现为静默全量回退 REST。
+                # 现在：发送失败就地回滚登记，下次读价会重新登记重试。
+                if not self._stop.is_set() and not self._send_subscribe([stream]):
+                    self._subs.discard(stream)
+                    self._sub_at.pop(stream, None)
+                    self._warn(f"订阅 {stream} 发送失败，已回滚待重试")
             if len(self._subs) > self.MAX_STREAMS:
                 stale = [s for s, t in self._sub_at.items()
                          if s in self._subs and now - t > self.IDLE_UNSUB_SEC]
@@ -145,6 +159,8 @@ class WsMarket:
             if len(bars) > 64:
                 for t in sorted(bars)[:-64]:
                     del bars[t]
+            # REST 种子刚拉到，按本 key 记新鲜度（之后由 WS 帧续期）
+            self._kline_at[key] = time.time()
 
     # ---------------- 内部：连接与帧处理 ----------------
     def _warn(self, msg: str):
@@ -153,25 +169,39 @@ class WsMarket:
             self._last_warn = now
             log.warning("WsMarket: %s", msg)
 
-    def _send_subscribe(self, streams: List[str]):
-        if not streams or self._sock is None:
-            return
-        self._send_text(json.dumps({"method": "SUBSCRIBE", "params": streams, "id": int(time.time())}))
+    def _send_subscribe(self, streams: List[str]) -> bool:
+        """返回订阅是否「已落实」：无连接时算已登记（_connect 会恢复），发送失败返回 False。"""
+        if not streams:
+            return True
+        if self._sock is None:
+            return True     # 登记在 _subs 里，等 _connect 恢复全部订阅
+        return self._send_text(json.dumps(
+            {"method": "SUBSCRIBE", "params": streams, "id": int(time.time())}))
 
-    def _send_unsubscribe(self, streams: List[str]):
+    def _send_unsubscribe(self, streams: List[str]) -> bool:
         if not streams or self._sock is None:
-            return
-        self._send_text(json.dumps({"method": "UNSUBSCRIBE", "params": streams, "id": int(time.time())}))
+            return True
+        return self._send_text(json.dumps(
+            {"method": "UNSUBSCRIBE", "params": streams, "id": int(time.time())}))
 
-    def _send_text(self, text: str):
-        pl = text.encode("utf-8")
-        mask = os.urandom(4)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(pl))
-        n = len(pl)
-        hdr = bytes([0x81, 0x80 | (n if n < 126 else 126)])
-        if n >= 126:
-            hdr += struct.pack("!H", n)
-        self._sock.sendall(hdr + mask + masked)
+    def _send_text(self, text: str) -> bool:
+        """2026-12-31：所有网络写都在后台线程内消化，绝不把异常抛给主流程。"""
+        try:
+            pl = text.encode("utf-8")
+            mask = os.urandom(4)
+            masked = bytes(b ^ mask[i % 4] for i, b in enumerate(pl))
+            n = len(pl)
+            hdr = bytes([0x81, 0x80 | (n if n < 126 else 126)])
+            if n >= 126:
+                hdr += struct.pack("!H", n)
+            self._sock.sendall(hdr + mask + masked)
+            return True
+        except Exception as e:
+            # 连接已废：置空让 _ensure_stream 回滚登记、_run 走重连
+            with self._lock:
+                self._sock = None
+            self._warn(f"订阅帧发送失败 {type(e).__name__}: {str(e)[:80]}")
+            return False
 
     def _send_ping(self):
         if self._sock is None:
@@ -225,8 +255,14 @@ class WsMarket:
         self._buf = bytearray(rest)
         # 只恢复已按需订阅的流（不再订阅全市场广播，省 ~21GB/天流量）
         streams = sorted(self._subs)
-        if streams:
-            self._send_subscribe(streams)
+        # 2026-12-31：恢复订阅失败必须重连，不能「连上了但一条流都没订」地空转
+        if streams and not self._send_subscribe(streams):
+            self._sock = None
+            try:
+                s.close()
+            except Exception:
+                pass
+            raise RuntimeError("WS 订阅恢复失败，重连")
         # 连接建立即算活跃（空订阅时没有行情帧，但连接本身健康）
         self._last_frame = time.time()
         return s
@@ -261,6 +297,7 @@ class WsMarket:
                     key = (sym, k.get("i", ""))
                     bars = self._klines.setdefault(key, {})
                     bars[t] = (c, closed)
+                    self._kline_at[key] = now
                     if len(bars) > 64:
                         for old in sorted(bars)[:-64]:
                             del bars[old]
@@ -304,7 +341,13 @@ class WsMarket:
             except Exception as e:
                 self._warn(f"连接中断 {type(e).__name__}: {str(e)[:100]}")
             finally:
-                self._sock = None
+                # 2026-12-31：断线后缓存一律作废（设计原则「缓存过期/断线返回 None」），
+                # 否则重连期间仍可能用断线前的陈旧标记价/K线；持锁避免与 _ensure_stream 竞态。
+                with self._lock:
+                    self._sock = None
+                    self._mark.clear()
+                    self._kline_at.clear()
+                    self._last_frame = 0.0
                 if s is not None:
                     try:
                         s.close()

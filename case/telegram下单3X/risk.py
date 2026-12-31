@@ -348,9 +348,13 @@ class RiskManager:
         leverage: int,
         open_positions: List[Dict],
         available: Optional[float] = None,
-        light: bool = False,
     ):
-        """开仓前校验。全部通过才返回，否则抛 RiskRejected"""
+        """开仓前校验。全部通过才返回，否则抛 RiskRejected。
+
+        2026-12-31：删掉未使用的 light 参数——轻仓是否占槽位由
+        open_positions 里的 _light 标记决定（见下方「轻仓不占 2 仓槽位」），
+        不需要调用方再传一遍，避免两处口径不一致。
+        """
         # 2026-12-03：开仓前必须重载磁盘状态。CLI 手动平仓记的一笔可能触发
         # 熔断并写盘，常驻进程内存里的 halted 还是 False → 继续下单，
         # 风控被跨进程绕过。record_trade 早就重载了，这里漏了。

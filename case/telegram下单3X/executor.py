@@ -576,6 +576,43 @@ class Executor:
             log.warning("余额检查失败: %s", e)
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    def _funding_adverse(self, sym: str, direction: str) -> str:
+        """资金费率方向过滤（2026-12-31 从 open() 抽出，便于回归覆盖）。
+
+        返回拒绝原因字符串；空字符串 = 放行。
+        口径（币安 U 本位）：正费率=多头付空头 → 正费率超阈值禁开多；
+        负费率=空头付多头 → 负费率超阈值禁开空。只拦要付资金费的那一侧。
+        阈值 max_funding_rate_pct（%/8h）；0 关闭；strict_price_check=False
+        （回放）不查；读取失败一律放行（它只是补充过滤，不能因它丢单）。
+        """
+        _max_fund = float(getattr(self, "max_funding_rate_pct", 0.1) or 0)
+        if _max_fund <= 0 or not self.strict_price_check:
+            return ""
+        try:
+            _fr = self.c.get_funding_rate(sym)  # 小数，如 -0.00257；None=读取失败
+        except Exception as e:
+            log.warning("%s 资金费率读取失败(%s)，跳过该过滤", sym, e)
+            return ""
+        if _fr is None:
+            log.warning("%s 资金费率读取失败（接口无数据），跳过该过滤（不拒单）", sym)
+            return ""
+        _fr_pct = _fr * 100
+        if abs(_fr_pct) <= _max_fund:
+            return ""
+        _adverse = ((_fr > 0 and direction == "long")
+                    or (_fr < 0 and direction == "short"))
+        if not _adverse:
+            log.info("%s 资金费率 %.4f%% 对本方向有利（可收资金费），放行",
+                     sym, _fr_pct)
+            return ""
+        log.warning("🚫 %s 资金费率 %.4f%%/轮（%s）> %.3f%%，拒绝%s"
+                    "（开这一侧每轮要付资金费）",
+                    sym, _fr_pct,
+                    "正费率多头付" if _fr > 0 else "负费率空头付",
+                    _max_fund, "开多" if direction == "long" else "开空")
+        return (f"资金费率 {_fr_pct:.4f}% 对本方向不利（需付资金费），拒绝开仓")
+
     def _clamp_sl_loss_side(self, sl_price, direction: str, entry: float, sym: str):
         """亏损侧止损超过 max_sl_pct 时收窄到该百分比；盈利侧移损不碰。
 
@@ -685,35 +722,15 @@ class Executor:
                                        error=f"滑点 {_slip:.2f}% > {_max_slip:.1f}% 上限，"
                                              f"信号价 {sig.entry:.6g} 当前价 {mark:.6g}，拒绝开仓")
 
-            # 2026-12-21（用户口径）：资金费率方向过滤——
-            # 负费率（空头拥挤、市场看空）禁开多；正费率（多头拥挤）禁开空。
-            # 顺费率方向开仓还能收资金费；逆方向会被资金费持续蚕食（OUSDT/BLESS 就是这样亏的）。
-            # max_funding_rate_pct 同时作为阈值：绝对值超过它才拦（0 关闭）。
-            _max_fund = float(getattr(self, "max_funding_rate_pct", 0.1) or 0)
-            if _max_fund > 0 and self.strict_price_check:
-                try:
-                    _fr = self.c.get_funding_rate(sym)  # 小数，如 -0.00257；None=读取失败
-                    if _fr is None:
-                        log.warning("%s 资金费率读取失败（接口无数据），"
-                                    "跳过该过滤（不拒单）", sym)
-                    else:
-                        _fr_pct = _fr * 100
-                        if abs(_fr_pct) > _max_fund:
-                            # 只拦逆费率方向：负费率禁开多、正费率禁开空。
-                            # 顺方向的单照常放行（还能收资金费）。
-                            _adverse = (_fr < 0 and direction == "long") or (_fr > 0 and direction == "short")
-                            if _adverse:
-                                log.warning("🚫 %s 资金费率方向不利：%.4f%%/轮 > %.3f%%，"
-                                            "拒绝%s（%s）", sym, _fr_pct, _max_fund,
-                                            "开多" if direction == "long" else "开空",
-                                            "负费率禁开多" if _fr < 0 else "正费率禁开空")
-                                return OrderResult(False, sym, direction,
-                                                   error=f"资金费率 {_fr_pct:.4f}% 逆方向，拒绝开仓")
-                            else:
-                                log.info("%s 资金费率 %.4f%% 与方向一致（顺费率，可收资金费），放行",
-                                         sym, _fr_pct)
-                except Exception as e:
-                    log.warning("%s 资金费率读取失败(%s)，跳过该过滤", sym, e)
+            # 2026-12-21（用户口径）：资金费率方向过滤——防多空拥挤被资金费蚕食。
+            # 2026-12-31 修正方向：币安 U 本位口径是【正费率多头付空头、负费率空头付多头】，
+            # 所以会被资金费蚕食的是「正费率开多、负费率开空」；旧版写成
+            # 「负费率禁开多、正费率禁开空」，拦的恰好是能收资金费的方向，与
+            # config 注释（防被资金费蚕食/挤兑）相反。
+            # 逻辑抽到 _funding_adverse() 里，便于回归直接覆盖。
+            _fr_err = self._funding_adverse(sym, direction)
+            if _fr_err:
+                return OrderResult(False, sym, direction, error=_fr_err)
 
             ref_price = sig.entry or mark        # 仅用于日志和信号合理性校验
             notional, margin = self._calc_size(equity, sig)
@@ -816,7 +833,6 @@ class Executor:
                 leverage=sig.leverage,
                 open_positions=positions,
                 available=real_avail,
-                light=bool(sig.light),
             )
 
             # ---------- 3. 真实值方向 + 距离校验 ----------
@@ -883,10 +899,26 @@ class Executor:
                     f"名义 {qty*ref_price:.2f}U 保证金 {margin:.2f}U ({sig.leverage}x)\n"
                     f"   SL {prov_sl:.6g} | TP {prov_tp:.6g} | coid={coid_open}"
                 )
+                # 2026-12-31：dry-run 也必须写完整的 pending（status/created_at），
+                # 否则 _handle_profit_move / _be_retry / _probe_auto_breakeven 三处
+                # 判定拿不到 status → 直接跳过，用 dry-run 观察测试网时兜底仓
+                # 永远不移损/不保本，且回放路径验证不到真实逻辑。
                 if provisional:
                     self.pending.add(sym, {
+                        "created_at": datetime.now().isoformat(timespec="microseconds"),
+                        "status": "provisional",
                         "direction": direction, "entry": ref_price, "qty": qty,
                         "provisional_sl": prov_sl, "provisional_tp": prov_tp,
+                        "leverage": sig.leverage, "dry_run": True,
+                        "light": bool(sig.light),
+                    })
+                else:
+                    self.pending.add(sym, {
+                        "created_at": datetime.now().isoformat(timespec="microseconds"),
+                        "status": "protected",
+                        "direction": direction, "entry": ref_price, "qty": qty,
+                        "tp": prov_tp, "sl": prov_sl,
+                        "tp_all": list(sig.tp_all or ([prov_tp] if prov_tp else [])),
                         "leverage": sig.leverage, "dry_run": True,
                         "light": bool(sig.light),
                     })

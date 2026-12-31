@@ -28,6 +28,21 @@ if [ ! -f "$APP_DIR/config.yaml" ] && [ -f "$APP_DIR/config.example.yaml" ]; the
     echo "[提示] config.yaml 不存在，已从 config.example.yaml 生成（默认测试网）"
 fi
 
+# 2026-12-31：模板与正式配置曾脱节 14 天（example 停在 12-14、正式到 12-28），
+# 新机器静默跑到旧口径（连亏3 / 巡检3小时 / 移损0.3% / 缺 5 个风控键靠
+# dataclass 默认值接管）。这里做必填键防呆：缺任一键直接中止，不静默回退。
+REQUIRED_CONFIG_KEYS="max_sl_pct max_slip_pct max_funding_rate_pct auto_be_pct \
+auto_be_check_sec profit_trail_min_pct pos_check_interval max_consecutive_losses"
+_missing=""
+for _k in $REQUIRED_CONFIG_KEYS; do
+    grep -Eq "^${_k}:" "$APP_DIR/config.yaml" || _missing="$_missing $_k"
+done
+if [ -n "$_missing" ]; then
+    echo "[错误] config.yaml 缺少必填项:$_missing"
+    echo "       请从最新的 config.example.yaml 同步后再部署，避免静默回退旧口径。"
+    exit 1
+fi
+
 # ---------- 从 config.yaml 读本频道参数（避免两个频道搞混） ----------
 read_yaml() {
     grep -E "^$1:" "$APP_DIR/config.yaml" 2>/dev/null | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"'\''' || true
