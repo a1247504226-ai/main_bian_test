@@ -1028,6 +1028,46 @@ CYCLE_WINDOWS = (
 )
 _CYCLE_MONTH = 30.44 * E.DAY_MS            # 与 E.halving_months_since 同一个月定义
 
+# ---- 周期关键事件日（第52轮新增）：在事件日 ±7 天内每天橙色提醒 ----
+# 窗口划分讲「时段」，这里讲「精确日期」。文案必须带「提前加U」和「方向提示」两部分。
+# ⚠ 不设独立的「大底日（H-17m）」事件：历史底 ≈ 上轮减半后 30 月 = 下轮减半前 17 月，
+#   两个锚点只差约 14 天，会重复提醒——统一用「历史熊市底（H+30m）」覆盖两个说法。
+# (相对减半日的月数, 事件名, 一句话说明, 加U+方向提示)
+CYCLE_EVENTS = (
+    (0.0, "减半日",
+     "供给减半，历史上减半后 6~18 个月走出主升",
+     "💰 提前加U备足；方向：主升段环境，多头信号（金叉+站上均线）出现即跟多"),
+    (11.0, "顶部区间入口",
+     "历史顶部集中在减半后 11–18 个月（2017-12、2021-11）",
+     "⛔ 不加U追多；方向：多头持有者开始留意落袋信号（EMA 死叉 / 禁多窗临近），不再新开多"),
+    (17.0, "暴跌段开始",
+     "顶后约 12 个月大跌（2018、2022 主跌段），= 策略禁多窗起点",
+     "💰 提前加U备空头保证金；方向：禁多窗开始，等 EMA 死叉做空信号，不提前裸空、不抄底"),
+    (30.0, "历史熊市底",
+     "2018-12、2022-11 的底都在减半后 29–31 个月（= 下一轮减半前约 17 个月，历史大底）",
+     "💰 开始新一轮分批加U；方向：暴跌期结束进入积累期，空头信号出现照做，同时留意新一轮做多机会"),
+)
+_EVENT_DAYS = 7                            # 事件日前 7 天 ~ 后 7 天内每天提醒
+
+
+def _cycle_events(now_ms):
+    """关键事件倒计时。返回 [(delta_days, 事件名, 预计日期str, 说明, 建议)]，
+    只含 |delta| <= _EVENT_DAYS 的事件（含未来与刚过）；无则空列表。"""
+    step = E.HALVING_EXTRAPOLATE_DAYS * E.DAY_MS
+    dates = list(E.HALVING_DATES_UTC)
+    horizon = now_ms + 1461 * E.DAY_MS
+    while dates[-1] < horizon + 31.0 * _CYCLE_MONTH:
+        dates.append(dates[-1] + step)
+    out = []
+    for h in dates:
+        for m, nm, brief, adv in CYCLE_EVENTS:
+            t = h + m * _CYCLE_MONTH
+            d = int(round((t - now_ms) / float(E.DAY_MS)))
+            if abs(d) <= _EVENT_DAYS:
+                out.append((d, nm, E.fdate(t), brief, adv))
+    out.sort(key=lambda x: x[0])
+    return out
+
 
 def _cycle_windows(now_ms):
     """4 年减半周期日历。返回 (当前窗口, 下一窗口, 未来窗口行, 下次减半 ms)。
@@ -2621,6 +2661,24 @@ def main():
                     state["cycle_window"] = _cwc["name"]
         except Exception as _cwe:
             log("      周期窗口计算失败（不影响主流程）：%s" % str(_cwe)[:120])
+
+        # ---- 关键事件日倒计时（第52轮）：大底/减半/顶入口/暴跌开始/熊市底，----
+        # 事件日 ±7 天内每天橙色提醒（warnings 每次重新构造，无需 state 去重——
+        # 「多提醒几天」就是要连续提醒）；文案带加U提示与方向提示。
+        try:
+            for _ev_d, _ev_nm, _ev_dt, _ev_brief, _ev_adv in _cycle_events(int(time.time() * 1000)):
+                if _ev_d > 0:
+                    _when = "还有 %d 天（预计 %s）" % (_ev_d, _ev_dt)
+                elif _ev_d == 0:
+                    _when = "就是今天（预计 %s）" % _ev_dt
+                else:
+                    _when = "%d 天前（%s），事件窗口内" % (-_ev_d, _ev_dt)
+                warnings.append(
+                    "📅 周期关键日【%s】%s：%s。<br>%s"
+                    % (_ev_nm, _when, _ev_brief, _ev_adv))
+                log("      周期事件：%s %s" % (_ev_nm, _when))
+        except Exception as _eve:
+            log("      周期事件计算失败（不影响主流程）：%s" % str(_eve)[:120])
 
     # ---- 持仓与盈亏 ----
     log("[3/6] 推演当前持仓（成本价 / 现价 / 浮动盈亏）")
