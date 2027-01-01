@@ -142,6 +142,10 @@ DEFAULT_CFG = {
         "long_leg": "fut",
         "regime_ma": 50,          # 只约束多头：收盘价 > SMA(regime_ma) 才允许做多；0 = 关闭
         "warmup": 60, "cache_max_age_hours": 1,
+        # 4 年减半周期·加U日历（第51轮）：邮件常驻「周期窗口」卡片 + 切窗当天橙色提醒。
+        # 窗口划分来自历史 3 个完整周期的统计（底 ≈ 减半前 17 月、顶 ≈ 减半后 11–18 月），
+        # 只做资金安排提醒，不影响任何交易信号。false 可关。
+        "cycle_calendar": True,
         "base_capital_usdt": 1000.0,
         "primary_set": [10, 30],  # 唯一的参数组：双均线 EMA 10/30
         # 空头逆行 5% 市价止损（成本价 × 1.05 买回）。填 0 关闭。
@@ -1002,6 +1006,67 @@ def _fut_tick(cfg):
         return 0.0
 
 
+# ---- 4 年减半周期 · 加U日历（第51轮新增，strategy.cycle_calendar 可关）----
+# 历史三个完整周期的统计（以各次减半日 H 为锚，30.44 天/月）：
+#   顶：H+12.5m（2013）、H+17.3m（2017-12）、H+18m（2021-11）→ 集中在 H+11~H+18
+#   底：H+29.2m（2018-12）、H+30.3m（2022-11）→ 底 ≈ H+30，即下一轮的 H-17m
+# 由此把一个周期切成 4 个窗口（[start, end) 月，相对减半日）。
+# 只做「资金安排」提醒（提前把 U 加进账户），不影响任何交易信号/仓位逻辑。
+CYCLE_WINDOWS = (
+    # (名称, start月, end月, 表格短动作, 卡片完整建议, 是否加U窗)
+    ("底部积累期", -17.0, -6.0, "分批加U建仓",
+     "💰 建议分批加U：历史两次大底（2018-12、2022-11）都在减半前约 17 个月，"
+     "此段逢低分批把资金加进账户，等信号进场", True),
+    ("爆发主升期", -6.0, 11.0, "加U跟涨",
+     "💰 建议提前加U：减半前 6 个月到减半后 11 个月是历史主升段，多头腿吃行情，资金提前备足", True),
+    ("顶部风险期", 11.0, 17.0, "不加U·逢高落袋",
+     "⛔ 不建议加U追高：历史顶部集中在减半后 11–18 个月（2017-12、2021-11），"
+     "此段逢高落袋、严等信号，不做新增资金", False),
+    ("暴跌熊市期", 17.0, 30.0, "加U备空头保证金",
+     "💰 建议提前加U备空头保证金：减半后 17–30 月是大跌高发期（= 策略禁多窗），"
+     "空头腿活跃，资金备足接空头信号", True),
+)
+_CYCLE_MONTH = 30.44 * E.DAY_MS            # 与 E.halving_months_since 同一个月定义
+
+
+def _cycle_windows(now_ms):
+    """4 年减半周期日历。返回 (当前窗口, 下一窗口, 未来窗口行, 下次减半 ms)。
+
+    减半锚点复用 E.HALVING_DATES_UTC + HALVING_EXTRAPOLATE_DAYS 外推（与
+    halving_months_since 同源），实际减半日确定后更新那张表即可整体校准。
+    窗口行 = (start_ms, end_ms, 名称, 短动作, 是否加U窗)，覆盖 now 往后 4 年。
+    """
+    step = E.HALVING_EXTRAPOLATE_DAYS * E.DAY_MS
+    dates = list(E.HALVING_DATES_UTC)
+    horizon = now_ms + 1461 * E.DAY_MS              # 展示视野：未来 4 年
+    while dates[-1] < horizon + 17.0 * _CYCLE_MONTH:  # 保证最后锚点的 H-17m 窗口也生成
+        dates.append(dates[-1] + step)
+    next_h = next((d for d in dates if d > now_ms), None)
+    raw = []
+    for h in dates:
+        for nm, m0, m1, short, adv, fund in CYCLE_WINDOWS:
+            s, e = h + m0 * _CYCLE_MONTH, h + m1 * _CYCLE_MONTH
+            if e <= now_ms - 366 * E.DAY_MS:        # 一年前的旧窗口不进表
+                continue
+            raw.append([s, e, nm, adv, short, fund])
+    raw.sort(key=lambda x: x[0])
+    # 相邻窗口交叠裁齐：底部积累 [H-17m, H-6m) 与前一轮暴跌熊市 [.., H+30m) 有约 0.3 月交叠
+    for i in range(1, len(raw)):
+        if raw[i][0] < raw[i - 1][1]:
+            raw[i][0] = raw[i - 1][1]
+    cur = nxt = None
+    rows = []
+    for s, e, nm, adv, short, fund in raw:
+        w = {"name": nm, "start": s, "end": e, "advice": adv, "fund": fund}
+        if s <= now_ms < e and cur is None:
+            cur = w
+        elif s > now_ms and nxt is None:
+            nxt = w
+        if e > now_ms and s < horizon:
+            rows.append((s, e, nm, short, fund))
+    return cur, nxt, rows, next_h
+
+
 def build_order_plan(pos, cfg, binance, price, snap=None, no_account=False):
     """
     根据目标持仓生成「要做什么」的计划（不执行），供邮件和日志展示。
@@ -1719,6 +1784,63 @@ def build_mail_html(res):
                 'border-radius:0 8px 8px 0;font-size:13px;color:#7a5410;margin-top:12px">'
                 + "<br>".join(res["warnings"]) + "</div>")
 
+    # ---------- 4 年周期 · 加U日历（第51轮新增，strategy.cycle_calendar 可关） ----------
+    # 常驻卡片：当前所处周期窗口 + 未来 4 年窗口表 + 加U建议。只做资金安排参考，
+    # 不改任何信号；切窗当天的橙色提醒走 warnings（见 main）。
+    cycle_html = ""
+    if strict_bool(cfg["strategy"].get("cycle_calendar"), "strategy.cycle_calendar", default=True):
+        try:
+            _now_ms = int(time.time() * 1000)
+            _cur, _nxt, _rows, _nh = _cycle_windows(_now_ms)
+            if _cur:
+                _cur_tag = ('<b style="color:#1e8449">💰 本窗口建议提前加U</b>' if _cur["fund"]
+                            else '<b style="color:#b03a2e">⛔ 本窗口不建议加U追高</b>')
+                _head = ('距下次减半（预计 %s，按区块均值外推 ±3 个月）还有 <b>%d 天</b> · '
+                         '当前【%s】剩余 <b>%d 天</b> · %s'
+                         % (E.fdate(_nh),
+                            max(0, int(round((_nh - _now_ms) / float(E.DAY_MS)))) if _nh else 0,
+                            _cur["name"],
+                            max(0, int(round((_cur["end"] - _now_ms) / float(E.DAY_MS)))),
+                            _cur_tag))
+                _trs = []
+                for s, e, nm, short, fund in _rows:
+                    _is_cur = s <= _now_ms < e
+                    _days = ('进行中 · 剩 %d 天' % max(0, int(round((e - _now_ms) / float(E.DAY_MS))))
+                             if _is_cur else
+                             '还有 %d 天' % max(0, int(round((s - _now_ms) / float(E.DAY_MS)))))
+                    _trs.append(
+                        '<tr style="background:%s"><td style="padding:7px 4px;white-space:nowrap;'
+                        'font-weight:%s">%s</td>'
+                        '<td style="padding:7px 4px;white-space:nowrap">%s ~ %s</td>'
+                        '<td style="padding:7px 4px;white-space:nowrap">%s</td>'
+                        '<td style="padding:7px 4px">%s%s</td></tr>'
+                        % ('#eafaf1' if _is_cur else ('transparent' if fund else '#fbfcfd'),
+                           '700' if _is_cur else '400', nm,
+                           E.fdate(s), E.fdate(e), _days,
+                           '💰 ' if fund else '⛔ ', short))
+                cycle_html = (
+                    '<div style="background:#fff;border-radius:12px;padding:14px 16px;margin-top:12px;'
+                    'font-size:13.5px;color:#3d566e">'
+                    '<div style="font-size:14px;font-weight:700;color:#1c2833;margin-bottom:8px">'
+                    '📅 4 年减半周期 · 加U日历</div>'
+                    '<div style="font-size:12.5px;color:#8a9aab;line-height:1.7">%s</div>'
+                    '<div style="font-size:13px;margin-top:8px;line-height:1.7">%s</div>'
+                    '<table class="tbl" role="presentation" style="margin-top:10px">'
+                    '<colgroup><col style="width:17%%"><col style="width:31%%">'
+                    '<col style="width:19%%"><col style="width:33%%"></colgroup>'
+                    '<tr><th style="text-align:left">窗口</th><th style="text-align:left">区间</th>'
+                    '<th style="text-align:left">倒计时</th><th style="text-align:left">动作</th></tr>'
+                    '%s</table>'
+                    '<div style="color:#8a9aab;font-size:11.5px;margin-top:9px;line-height:1.65">'
+                    '窗口划分依据历史 3 个完整周期统计（2012/2016/2020 年减半：大底在减半前约 17 个月、'
+                    '顶部集中在减半后 11–18 个月、顶后约 12 个月大跌）。「💰」= 建议提前把 U 加进账户的窗口，'
+                    '「⛔」= 不加U追高。周期可能拉长或缩短——这是资金安排参考，不是行情预测，不构成投资建议。</div>'
+                    '</div>'
+                    % (_head, _cur["advice"], "".join(_trs)))
+        except Exception as _cye:
+            cycle_html = ('<div style="color:#8a9aab;font-size:11.5px;margin-top:12px">'
+                          '周期日历渲染失败（不影响其他内容）：%s</div>' % str(_cye)[:120])
+
     # 账户现值的算式 + 这一笔的仓位算式（滚仓口径：名义 = 当时账户权益 × 敞口）
     _acc = pos.get("acc") or pos["base"]
     if pos.get("part_n"):
@@ -1796,6 +1918,7 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
 %(recent)s
 %(orders)s
 %(warn)s
+%(cycle)s
 
 <div style="color:#8a9aab;font-size:11.5px;margin-top:20px;line-height:1.75">
   <b>关于「账户现值」（以下是回测推演，非真实账户）：</b><br>
@@ -1826,6 +1949,8 @@ table{width:100%%;border-collapse:collapse;table-layout:fixed}
 </div>
 
 </div></body></html>""" % {
+        # 周期日历卡（第51轮）：空串 = 开关关闭或渲染失败，不占版面。
+        "cycle": cycle_html,
         # 环境横幅：主网/测试网必须一眼分清，否则切到实盘后邮件措辞和演练一模一样，
         # 用户分不清刚才那笔是虚拟币还是真金白银（上主网前的真实风险）。
         # 用 strict_bool，和 Binance 客户端的环境判定完全一致（避免 "false" 字符串误判）。
@@ -2476,6 +2601,26 @@ def main():
                 "持有多头会在进入窗口后的首次检测按信号平掉。"
                 % (_hm, _h0 - _hm, _h0, _h1))
     log("")
+
+    # ---- 4 年周期窗口切换提醒（第51轮，strategy.cycle_calendar 可关）：----
+    # 切窗当天在 warnings 里带一条橙色提示（state.cycle_window 去重，只报一次）；
+    # 常驻日历卡片在邮件里每次都有，两者互补。只做资金提醒，不影响交易信号。
+    if strict_bool(cfg["strategy"].get("cycle_calendar"), "strategy.cycle_calendar", default=True):
+        try:
+            _cwc, _cwn, _cwr, _cwnh = _cycle_windows(int(time.time() * 1000))
+            if _cwc:
+                log("      周期窗口：【%s】至 %s（距下次减半 %s）"
+                    % (_cwc["name"], fdate(_cwc["end"]),
+                       fdate(_cwnh) if _cwnh else "未知"))
+                if state.get("cycle_window") != _cwc["name"]:
+                    warnings.append(
+                        "🔄 周期窗口切换：进入【%s】（至 %s，距下次减半约 %d 天）—— %s"
+                        % (_cwc["name"], fdate(_cwc["end"]),
+                           max(0, int(round((_cwnh - int(time.time() * 1000)) / float(E.DAY_MS)))) if _cwnh else 0,
+                           _cwc["advice"]))
+                    state["cycle_window"] = _cwc["name"]
+        except Exception as _cwe:
+            log("      周期窗口计算失败（不影响主流程）：%s" % str(_cwe)[:120])
 
     # ---- 持仓与盈亏 ----
     log("[3/6] 推演当前持仓（成本价 / 现价 / 浮动盈亏）")
