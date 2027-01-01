@@ -180,6 +180,8 @@ class ParsedEvent:
     level: int = 0               # TP 级别（TP_HIT 时有效）
     tp_all: List[float] = field(default_factory=list)   # 全部止盈目标
     is_limit: bool = False       # 挂单（限价）信号：频道让你在特定区间挂单等成交
+    entry_low: Optional[float] = None   # 挂单计划进场区间下沿（2027-01-01 限价跟单）
+    entry_high: Optional[float] = None  # 挂单计划进场区间上沿
     sl_move: bool = False        # 止损移位指令（允许止损进盈利区）
     be_price: Optional[float] = None  # 成本损无币种时，消息里提到的价位（供归属核对）
 
@@ -476,6 +478,131 @@ def is_noise(text: str) -> bool:
     return any(k in text for k in NOISE_KEYS)
 
 
+def _strip_tp_sl(t: str) -> str:
+    """剥掉止盈/止损段，剩下的第一个数字区间就是进场区间（挂单计划用）
+
+    必须同时剥掉时间戳：ch1 历史格式每行带 [2026-04-24 16:11:04]，
+    不剥的话「2026-04」会被当成进场区间（挂价 2026 的荒唐单）。
+    """
+    t = re.sub(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?", " ", t)
+    t = re.sub(r"止损[:：]?\s*\d+(?:\.\d+)?", " ",
+               re.sub(r"(?:分批止盈|止盈|上方目标)[:：]?\s*[\d.,\-—~ ]+",
+                      " ", t))
+    return t
+
+
+def _find_entry_range(t2: str):
+    """从剥过止盈止损的文本里找进场区间/单点价，返回 (lo, hi) 或 None
+
+    优先认「(分批)入场/进场：A-B」前缀的区间——否则「杠杆：100x-150x」
+    这类后续数字段可能被误当进场区间（ch1 真实格式）。
+    """
+    m = re.search(
+        r"(?:分批入场|分批进场|入场|进场)[:：]?\s*"
+        r"(\d+(?:\.\d+)?)\s*[-—~]\s*(\d+(?:\.\d+)?)", t2)
+    if not m:
+        m = re.search(
+            r"(\d+(?:\.\d+)?)\s*[-—~]\s*(\d+(?:\.\d+)?)\s*(?:附近)?", t2)
+    if m:
+        lo, hi = sorted((float(m.group(1)), float(m.group(2))))
+        return lo, hi
+    m2 = re.search(r"(\d+(?:\.\d+)?)\s*(?:附近)?\s*挂单买点", t2)
+    if m2:
+        v = float(m2.group(1))
+        return v, v
+    return None
+
+
+def _parse_limit_plan(t: str, raw: str, symbol: str):
+    """挂单/分批计划 → OPEN + is_limit（2027-01-01 限价跟单，用户确认）。
+
+    ch2 402 条候选高度统一，385 条可由价格结构自洽推方向：
+      #BTCUSDT ↗️ 分批進場: 71500-71600 分批止盈: 72300-73000 止損: 71000
+      #SOLUSDT ⤴️（埋伏單）分批進場: 146-149 分批止盈: 156-160 止損: 143
+      #API3 1.68-1.70附近輕倉掛單空，止盈1.62-1.55（无止损形态也有）
+    必须有：币种 + 进场区间（或「挂单买点」单点价）。止盈/止损缺失时
+    成交后按兜底 7%/5% 挂保护（与市价链路缺项口径一致）。
+    方向四信源取交集，任两信源矛盾 → 返回 None（宁可漏单，不能开反方向）：
+      文字（detect_direction + 局部「多单/空单/买点」）
+      emoji（⤴↗📈🐂=多 / ⤵↘📉🐻=空）
+      价格结构（挂单的止损永远在进场区间不利侧：多单止损在下、空单止损在上）
+    """
+    if not symbol:
+        return None
+    norm = normalize_symbol(symbol)
+    if not norm:
+        return None
+
+    # 先剥掉止盈/止损段，防止把止盈区间误当成进场区间
+    t2 = _strip_tp_sl(t)
+    rng = _find_entry_range(t2)
+    if not rng:
+        return None
+    entry_lo, entry_hi = rng
+
+    tp_all: List[float] = []
+    m3 = re.search(r"(?:分批止盈|止盈|上方目标)[:：]?\s*([\d.,\-—~ ]+)", t)
+    if m3:
+        nums = _parse_num_list(m3.group(1))
+        if nums:
+            tp_all = nums
+    sl = None
+    m4 = re.search(r"止损[:：]?\s*(\d+(?:\.\d+)?)", t)
+    if m4:
+        sl = _to_float(m4.group(1))
+
+    # 方向四信源
+    d_text = detect_direction(t)
+    d_local = ""
+    # ch1 真实格式「挂单 空📉 / 挂单 多📈」是空格分隔，detect_direction
+    # 的「挂单空/挂单多」连续词不命中，这里用弹性空格补
+    _has_long = bool(re.search(r"多单|埋伏多|买点|做多|挂单\s*多|限价\s*多", t))
+    _has_short = bool(re.search(r"空单|埋伏空|卖点|做空|挂单\s*空|限价\s*空", t))
+    if _has_long and not _has_short:
+        d_local = "long"
+    elif _has_short and not _has_long:
+        d_local = "short"
+    d_emoji = ""
+    for k in ("⤴", "↗", "📈", "🐂"):
+        if k in t:
+            d_emoji = "long"
+            break
+    for k in ("⤵", "↘", "📉", "🐻"):
+        if k in t:
+            d_emoji = "short"
+            break
+    d_struct = ""
+    if sl is not None:
+        if entry_lo <= sl <= entry_hi:
+            # 止损落在进场区间内 = 结构矛盾/疑似笔误（正常挂单的止损
+            # 绝不会在进场区间内——进场即止损毫无意义），宁漏勿错
+            return None
+        if sl < entry_lo:
+            d_struct = "long"
+        elif sl > entry_hi:
+            d_struct = "short"
+    votes = [d for d in (d_text, d_local, d_emoji, d_struct) if d]
+    if not votes or any(v != votes[0] for v in votes):
+        return None
+    direction = votes[0]
+
+    # 挂单价取保守侧：多单=区间下沿（离止损近、单笔风险小）、空单=上沿。
+    # 频道自己是分批进场，均价≈区间中点；我们单笔跟单取价格更有利的一侧，
+    # 没成交说明行情没走到频道说的回调区，本来就不该追。
+    limit_price = entry_lo if direction == "long" else entry_hi
+    ev = ParsedEvent(
+        OPEN, symbol=norm, direction=direction, raw=raw,
+        entry=limit_price, sl=sl, is_limit=True,
+        entry_low=entry_lo, entry_high=entry_hi,
+        note=(f"挂单计划：区间 {entry_lo}-{entry_hi}，挂 {limit_price}"
+              + (f"，止盈 {tp_all}" if tp_all else "")
+              + (f"，止损 {sl}" if sl is not None else "，无止损(成交后兜底)")))
+    if tp_all:
+        ev.tp = tp_all[-1]
+        ev.tp_all = tp_all
+    return ev
+
+
 def parse(text: str) -> ParsedEvent:
     """解析一条消息"""
     raw = text
@@ -486,6 +613,18 @@ def parse(text: str) -> ParsedEvent:
     # 明确说「不要跟 / 仅供参考 / 已经过了」的直接忽略
     if any(k in t for k in SKIP_KEYS):
         return ParsedEvent(IGNORE, raw=raw, note="消息明确说不要跟")
+
+    # 2027-01-01：挂单/分批计划前置解析（限价跟单）。放在最前面：
+    # 这类消息多数没有方向词（「分批進場/埋伏一波多單」），走不到 OPEN
+    # 分支；「上方目標」这种写法也进不了 TPSL 分支（TP_RE 不认），
+    # 旧版落到最底部被 IGNORE。完整解析成功才放行，失败继续走原流程
+    #（TPSL 分支里还有一道拦截，双保险）。
+    # is_noise 过滤：回忆性描述（「已经离场/恭喜/收益」）里也会提到
+    # 「分批进场 62000」——那是已发生的事，放行会造成误开仓。
+    if re.search(r"埋伏|分批|挂单买点", t) and not is_noise(t):
+        ev = _parse_limit_plan(t, raw, extract_symbol(t))
+        if ev is not None:
+            return ev
 
     direction = detect_direction(t)
     symbol = extract_symbol_near_direction(t) or extract_symbol(t)
@@ -634,6 +773,17 @@ def parse(text: str) -> ParsedEvent:
         # 挂单 = 限价单，频道给的「分批进场：3.13-3.08」是挂单区间。
         # 市价开仓会开在当前价，可能远离区间，所以单独标记出来交给上层决定
         ev.is_limit = "挂单" in t
+        # 2027-01-01：「1.68-1.70附近輕倉掛單空」这类走 OPEN 分支（方向词
+        # 「挂单空」命中），但价格不在方向词后面 → entry 拿不到，挂单链路
+        # 无法用。is_limit 消息补解析进场区间当挂单价（多取下沿/空取上沿，
+        # 与 _parse_limit_plan 口径一致）。
+        if ev.is_limit and ev.entry is None:
+            rng = _find_entry_range(_strip_tp_sl(t))
+            if rng:
+                ev.entry_low, ev.entry_high = rng
+                ev.entry = rng[0] if ev.direction == "long" else rng[1]
+                ev.note = (ev.note + "；" if ev.note else "") + \
+                    f"挂单区间 {rng[0]}-{rng[1]}，挂 {ev.entry}"
         # 少数情况开仓消息里直接带了止盈止损（取最远目标 TP3 挂单，
         # 但必须保留全部目标价：后续 TP1/TP2 到达时要按 tp_all 取对应价位移损，
         # 只存 TP3 会让 TP1 直接按 TP3 移损 → 止损过早/方向错）
@@ -677,7 +827,16 @@ def parse(text: str) -> ParsedEvent:
         # 若我们恰好持着 BTC，amend 会拿这些价去改真实仓位的止盈止损。
         # 2026-12-09：补全词表——「埋伏多单/埋伏空单/埋伏多/埋伏空/分批」
         # 归一化后都不含「埋伏单」三连，旧词表漏掉 17 条真实样本。
-        if re.search(r"埋伏|分批", t):
+        # 2027-01-01：挂单计划不再一律 IGNORE —— 升级为限价跟单（用户确认）。
+        # 完整解析（币种+进场区间+方向自洽）产出 OPEN+is_limit=True，交给
+        # executor.place_limit 挂限价单、housekeeping 检测成交/超时撤单；
+        # 要素缺失或方向矛盾仍 IGNORE（宁可漏单，不能开反方向）。
+        # 注意：挂单计划只产出「新开仓」事件；若我们恰好持着同币种仓位，
+        # 这条不会走到下面的 TPSL amend 逻辑（先 return 了），隔离不变。
+        if re.search(r"埋伏|分批", t) or "挂单买点" in t:
+            ev = _parse_limit_plan(t, raw, symbol)
+            if ev is not None:
+                return ev
             return ParsedEvent(IGNORE, raw=raw, note="挂单计划(埋伏/分批)，非持仓更新")
         # 少数消息会带币种名（#BTCUSDT 止盈：...），有的话就带上，匹配更准
         ev = ParsedEvent(TPSL, raw=raw)

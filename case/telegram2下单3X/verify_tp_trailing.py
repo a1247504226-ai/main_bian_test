@@ -910,6 +910,10 @@ async def main():
     _t1 = _p9.get("XUSDT")["created_at"]
     _p9.add("XUSDT", {"status": "protected", "sl": 1, "tp": 2})
     _t2 = _p9.get("XUSDT")["created_at"]
+    # created_at 用微秒级 datetime.now()：连续两次 add 间隔可能 <1μs
+    # 导致「新仓刷新」断言偶发相等（时钟竞态），sleep 1ms 保证可区分。
+    # 真实运行中两次 add 至少隔一次网络请求，无此风险。
+    await asyncio.sleep(0.001)
     _p9.add("XUSDT", {"status": "provisional", "direction": "long"})
     _t3 = _p9.get("XUSDT")["created_at"]
     check("★amend保留created_at、新仓刷新",
@@ -2202,6 +2206,128 @@ async def main():
     check("RSI 过滤读配置（不再硬编码）",
           "rsi_overbought" in _tr31 and "rsi_oversold" in _tr31
           and "rsi > 80 and" not in _tr31)
+
+    # ================= 2027-01-01 挂单（限价）跟单回归 =================
+    # 1) 解析层：挂单计划 → OPEN+is_limit（方向四信源交集/矛盾拒单）
+    _lp1 = sp.parse("#BTCUSDT ⤴️ 分批進場:  62000-62300 分批止盈:  63000-63800 止損:  61500")
+    check("挂单计划：区间多单挂下沿+tp_all",
+          _lp1.kind == sp.OPEN and _lp1.is_limit and _lp1.direction == "long"
+          and _lp1.entry == 62000.0 and _lp1.sl == 61500.0
+          and _lp1.tp_all == [63000.0, 63800.0],
+          f"{_lp1.kind} dir={_lp1.direction} entry={_lp1.entry} tp_all={_lp1.tp_all}")
+    _lp2 = sp.parse("#BTCUSDT 📉 分批進場:  68500-68800 分批止盈:  67800-67000 止損:  69300")
+    check("挂单计划：区间空单挂上沿",
+          _lp2.kind == sp.OPEN and _lp2.is_limit and _lp2.direction == "short"
+          and _lp2.entry == 68800.0 and _lp2.sl == 69300.0,
+          f"{_lp2.kind} dir={_lp2.direction} entry={_lp2.entry}")
+    _lp3 = sp.parse("#AI 0.46掛單買點，激進直接現價賣入，止盈0.5-0.55，止損0.445")
+    check("挂单计划：「挂单买点」单点形态",
+          _lp3.kind == sp.OPEN and _lp3.is_limit and _lp3.direction == "long"
+          and _lp3.entry == 0.46 and _lp3.sl == 0.445,
+          f"{_lp3.kind} dir={_lp3.direction} entry={_lp3.entry}")
+    _lp4 = sp.parse("#PEOPLE 臨近大選，0.072-0.074附近埋伏一波多單 上方目標0.083-0.09-0.12")
+    check("挂单计划：无止损仍放行（成交后兜底）",
+          _lp4.kind == sp.OPEN and _lp4.is_limit and _lp4.direction == "long"
+          and _lp4.entry == 0.072 and _lp4.sl is None
+          and _lp4.tp_all == [0.083, 0.09, 0.12],
+          f"{_lp4.kind} dir={_lp4.direction} sl={_lp4.sl} tp_all={_lp4.tp_all}")
+    _lp5 = sp.parse("#BTCUSDT ⤴️ 分批進場: 62000-62300 分批止盈: 63000-63800 止損: 63000")
+    check("挂单计划：emoji多但结构空 → 矛盾拒单",
+          _lp5.kind == sp.IGNORE, f"{_lp5.kind} {_lp5.note}")
+    _lp6 = sp.parse("#BTCUSDT ⤴️ 分批進場: 62000-62300 分批止盈: 63000-63800 止損: 62100")
+    check("挂单计划：止损落在进场区间内 → 拒单",
+          _lp6.kind == sp.IGNORE, f"{_lp6.kind} {_lp6.note}")
+    _lp7 = sp.parse("#BTC 分批進場 62000-62300 已經離場 止損 61500")
+    check("挂单计划：回忆性描述（已离场）不再误开仓",
+          _lp7.kind != sp.OPEN, f"{_lp7.kind}")
+    _lp8 = sp.parse("#API3 1.68-1.70附近輕倉掛單空，止盈1.62-1.55")
+    check("挂单计划：OPEN分支「挂单空」补解析区间挂价",
+          _lp8.kind == sp.OPEN and _lp8.is_limit and _lp8.direction == "short"
+          and _lp8.entry == 1.70,
+          f"{_lp8.kind} dir={_lp8.direction} entry={_lp8.entry}")
+    # ch1 历史真实格式（简体+每行时间戳+空格分隔方向词+杠杆段）：
+    # 时间戳不剥会把「2026-04」当进场区间；「分批入场」前缀优先于杠杆段
+    _lp9 = sp.parse("#BTCUSDT    挂单 空📉\n[2026-04-24 16:11:04] 分批入场：78500-79000\n"
+                    "[2026-04-24 16:11:04] 杠杆：100x-150x\n"
+                    "[2026-04-24 16:11:04] 止盈：77000-75500-74000\n"
+                    "[2026-04-24 16:11:04] 止损：80000")
+    check("挂单计划：ch1真实格式（时间戳/空格方向词/杠杆段不干扰）",
+          _lp9.kind == sp.OPEN and _lp9.is_limit
+          and _lp9.direction == "short"
+          and _lp9.entry == 79000.0 and _lp9.sl == 80000.0
+          and _lp9.tp_all == [77000.0, 75500.0, 74000.0],
+          f"{_lp9.kind} dir={_lp9.direction} entry={_lp9.entry} "
+          f"sl={_lp9.sl} tp_all={_lp9.tp_all}")
+
+    # 2) 执行层：真实 Executor(dry_run) 挂单 → working → 触及成交 → 保护
+    _tmp41 = _tf32.mkdtemp(prefix="v41_")
+    _exe41 = _exmod31.Executor(
+        _FC32(100.0),
+        _RM32(_RL32(max_position_pct=1.50, max_margin_pct=0.50,
+                    max_total_margin_pct=1.00, max_symbol_exposure_pct=1.50,
+                    daily_loss_limit_pct=0.20, max_leverage=3),
+              state_file=os.path.join(_tmp41, "stats.json")),
+        dry_run=True, state_dir=_tmp41)
+    _sig41 = _exmod31.Signal(symbol="LUSDT", direction="long",
+                             entry=95.0, tp1=110.0, sl=92.0,
+                             tp_all=[102.0, 110.0], leverage=3, margin_pct=0.10,
+                             light=True, entry_low=95.0, entry_high=96.0)
+    _r41 = _exe41.place_limit(_sig41, 1000.0)
+    _p41 = _exe41.pending.get("LUSDT") or {}
+    check("★place_limit dry-run：写 working 记录（挂价/区间/轻仓）",
+          _r41.ok and _p41.get("status") == "working"
+          and abs(float(_p41.get("limit_price") or 0) - 95.0) < 1e-6
+          and _p41.get("light") is True and _p41.get("dry_run") is True,
+          f"ok={_r41.ok} err={_r41.error} status={_p41.get('status')}")
+    check("check_fill：未触及 → 继续等",
+          _exe41.check_fill("LUSDT", _p41) == "")
+    _exe41.c.mark = 94.0   # 标记价跌破挂单价 95 → 多单成交
+    check("★check_fill：标记价触及挂单价 → filled",
+          _exe41.check_fill("LUSDT", _p41) == "filled")
+    check("★activate_working：成交后挂保护、status=protected",
+          _exe41.activate_working("LUSDT")
+          and (_exe41.pending.get("LUSDT") or {}).get("status") == "protected"
+          and abs(float((_exe41.pending.get("LUSDT") or {}).get("sl") or 0) - 92.0) < 1e-6
+          and abs(float((_exe41.pending.get("LUSDT") or {}).get("tp") or 0) - 110.0) < 1e-6,
+          f"status={(_exe41.pending.get('LUSDT') or {}).get('status')} "
+          f"sl={(_exe41.pending.get('LUSDT') or {}).get('sl')}")
+    _p41b = _exe41.pending.get("LUSDT") or {}
+    check("★成交仓继承 tp_all（后续 TP 到达移损用）",
+          _p41b.get("tp_all") == [102.0, 110.0],
+          f"tp_all={_p41b.get('tp_all')}")
+
+    # 3) 超时撤单 + 平仓信号撤挂单（housekeeping/_handle_close 两条路径）
+    _exe41.pending.add("TUSDT", {
+        "status": "working", "order_type": "LIMIT", "limit_price": 50.0,
+        "direction": "long", "qty": 1.0, "leverage": 3, "sl": None,
+        "tp": None, "tp_all": [], "light": True, "dry_run": True,
+        "created_at": "2020-01-01T00:00:00.000000",   # 远超 4h TTL
+    })
+    _cfg41 = SimpleNamespace(
+        tpsl_ttl_sec=90, pos_check_interval=300, max_signal_age_sec=0,
+        profit_trail_min_pct=1.5, skip_new_if_position_open=False,
+        max_open_positions=2, light_leverage=3, light_margin_pct=0.10,
+        leverage=3, margin_pct=0.49, provisional_sl_pct=5.0,
+        provisional_tp_pct=7.0, limit_order_ttl_sec=14400,
+        skip_limit_orders=False, rsi_extreme_hi=90.0, rsi_extreme_lo=10.0,
+        rsi_overbought=80.0, rsi_oversold=20.0)
+    _tr41 = tradermod.Trader(_cfg41, _exe41, None)
+    await _tr41._check_working_orders({"TUSDT": _exe41.pending.get("TUSDT")})
+    check("★挂单超时 → housekeeping 自动撤销",
+          _exe41.pending.get("TUSDT") is None,
+          f"pending={list(_exe41.pending.all().keys())}")
+    _r41c = _exe41.place_limit(_exmod31.Signal(
+        symbol="CUSDT", direction="long", entry=80.0, sl=78.0, tp1=90.0,
+        tp_all=[90.0], leverage=3, margin_pct=0.10, light=True), 1000.0)
+    check("place_limit 挂第二单成功（working 记录在）",
+          _r41c.ok and (_exe41.pending.get("CUSDT") or {}).get("status") == "working")
+    await _tr41._handle_close(SimpleNamespace(symbol="CUSDT", direction="",
+                                              raw="", level=0, entry=None,
+                                              tp=None, sl=None, tp_all=[],
+                                              is_limit=False, note=""))
+    check("★频道平仓信号 → 同币限价挂单自动撤销",
+          _exe41.pending.get("CUSDT") is None,
+          f"pending={list(_exe41.pending.all().keys())}")
 
     ok = sum(1 for _, v in results if v)
     print(f"\n结果：{ok}/{len(results)} 通过")

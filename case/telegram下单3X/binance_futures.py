@@ -1348,6 +1348,42 @@ class BinanceFutures:
                         log.error("幂等核对持仓也失败: %s", e3)
                 raise
 
+    def limit_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        price: float,
+        client_order_id: str,
+        position_side: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """限价单（GTC）。挂单跟单用：价格不触及就一直挂着等成交。
+
+        与 market_order 同一套持仓模式处理（双向带 positionSide，
+        单向不带），价格按 tick 向下取整（买单不会因取整变贵）。
+        """
+        q = self.round_qty(symbol, quantity)
+        if q <= 0:
+            raise BinanceError(
+                -1, f"{symbol} 限价单数量 {quantity} 取整后为 0"
+                    f"（低于该交易对最小下单量）")
+        p = self.round_price(symbol, price)
+        if p <= 0:
+            raise BinanceError(-1, f"{symbol} 限价单价格 {price} 取整后为 0")
+        params = {
+            "symbol": symbol.upper(),
+            "side": side.upper(),
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "quantity": q,
+            "price": p,
+            "newClientOrderId": client_order_id,
+            "newOrderRespType": "RESULT",
+        }
+        if position_side:
+            params["positionSide"] = position_side.upper()
+        return self._request("POST", "/fapi/v1/order", params, signed=True)
+
     def get_order(self, symbol: str, client_order_id: str) -> Dict[str, Any]:
         """按 clientOrderId 查订单，用于幂等重试后确认实际状态。
         先查普通单，查不到再查 Algo 条件单（止盈止损走 algo 接口）。

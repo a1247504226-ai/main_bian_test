@@ -52,6 +52,9 @@ class Signal:
     light: bool = False
     # 开仓信号自带的全部止盈目标（TP1/TP2/TP3），后续移动止损要用
     tp_all: List[float] = field(default_factory=list)
+    # 挂单计划进场区间（2027-01-01 限价跟单，告警展示/落盘排查用）
+    entry_low: Optional[float] = None
+    entry_high: Optional[float] = None
     # 兜底保护（双向）
     provisional_sl_pct: float = 5.0
     provisional_tp_pct: float = 7.0
@@ -91,6 +94,12 @@ def _coid(prefix: str, sig: Signal) -> str:
     """生成幂等 clientOrderId。币安要求 <36 字符，只允许 .A-Za-z0-9_-"""
     seed = f"{sig.symbol}|{sig.direction}|{sig.signal_id or sig.entry}|{sig.sl}|{sig.tp1}"
     h = hashlib.md5(seed.encode()).hexdigest()[:20]
+    return f"{prefix}{h}"
+
+
+def _coid_info(prefix: str, sym: str, direction: str, seed) -> str:
+    """挂单链路专用的幂等 clientOrderId：没有 Signal 对象时用 pending 字段造"""
+    h = hashlib.md5(f"{sym}|{direction}|{seed}".encode()).hexdigest()[:20]
     return f"{prefix}{h}"
 
 
@@ -301,6 +310,15 @@ class PendingStore:
         """还在等真实止盈止损的（只有兜底保护）"""
         return {k: v for k, v in self._data.items()
                 if v.get("status", "provisional") == "provisional"}
+
+    def working(self) -> Dict[str, Dict[str, Any]]:
+        """限价挂单中、还没成交的（2027-01-01 限价跟单）
+
+        working 不算持仓也不算 provisional：stale() 告警、TP 到达移损、
+        主动保本都不应该碰它（单还没成交，保护无从谈起）。
+        """
+        return {k: v for k, v in self._data.items()
+                if v.get("status") == "working"}
 
     def protected(self) -> Dict[str, Dict[str, Any]]:
         """已挂真实止盈止损、正在跟踪 TP1/TP2 的"""
@@ -612,6 +630,301 @@ class Executor:
                     "正费率多头付" if _fr > 0 else "负费率空头付",
                     _max_fund, "开多" if direction == "long" else "开空")
         return (f"资金费率 {_fr_pct:.4f}% 对本方向不利（需付资金费），拒绝开仓")
+
+    # ------------------------------------------------------------------
+    # 挂单（限价）跟单（2027-01-01，用户确认）
+    # ------------------------------------------------------------------
+    def place_limit(self, sig: Signal, equity: float) -> OrderResult:
+        """挂单计划 → 挂 LIMIT GTC 单等成交。
+
+        与市价 open() 的区别：不立即建仓，先挂限价单；
+        成交后的保护单在 activate_working() 里挂。dry-run 不发真实订单，
+        写 working 记录由 housekeeping 按标记价模拟成交。
+        """
+        sym = sig.symbol
+        direction = sig.direction
+        limit_price = float(sig.entry or 0)
+        if limit_price <= 0 or direction not in ("long", "short"):
+            return OrderResult(False, sym, direction, error="挂单价/方向缺失")
+        notional, margin = self._calc_size(equity, sig)
+        qty = notional / limit_price        # 限价单按挂单价折算数量
+        side = "BUY" if direction == "long" else "SELL"
+        # 挂单价已在成交侧（多单挂价 > 现价 / 空单挂价 < 现价）→ 交易所会
+        # 立即按 taker 成交，等效市价追单。限价的意义就是等回调，拒绝。
+        try:
+            mark = self.c.get_mark_price(sym)
+        except Exception:
+            mark = 0.0
+        if mark > 0:
+            # 挂单价已被现价穿越的两种可能：
+            # a) 行情已回调到位 → 限价单会立即按更优现价成交（比挂价还好）→ 放行
+            # b) 已穿越止损位 → 计划失效 → 拒绝
+            # 无止损参考的挂单：穿越超 3% 按计划失效处理，小额穿越放行
+            _sl = sig.sl
+            if direction == "long" and limit_price > mark:
+                if _sl is not None and mark <= _sl:
+                    return OrderResult(
+                        False, sym, direction,
+                        error=f"现价 {mark:.6g} 已跌破止损 {_sl:.6g}，挂单计划失效，拒绝")
+                if _sl is None and limit_price > mark * 1.03:
+                    return OrderResult(
+                        False, sym, direction,
+                        error=f"现价 {mark:.6g} 已远低于挂单价（>3%）且无止损参考，拒绝")
+                log.info("%s 现价 %.6g 已到挂单区（挂价 %.6g），限价单将按更优现价立即成交",
+                         sym, mark, limit_price)
+            if direction == "short" and limit_price < mark:
+                if _sl is not None and mark >= _sl:
+                    return OrderResult(
+                        False, sym, direction,
+                        error=f"现价 {mark:.6g} 已涨破止损 {_sl:.6g}，挂单计划失效，拒绝")
+                if _sl is None and limit_price < mark * 0.97:
+                    return OrderResult(
+                        False, sym, direction,
+                        error=f"现价 {mark:.6g} 已远高于挂单价（>3%）且无止损参考，拒绝")
+                log.info("%s 现价 %.6g 已到挂单区（挂价 %.6g），限价单将按更优现价立即成交",
+                         sym, mark, limit_price)
+        # 风控：working 挂单不占常规槽位（成交后是 light 仓，与市价常规仓
+        # 正交），这里只按真实持仓做限额检查
+        try:
+            positions = list(self.c.get_positions() or [])
+        except Exception:
+            positions = []
+        self.risk.check_open(
+            symbol=sym, notional=qty * limit_price, margin=margin,
+            equity=equity, leverage=max(1, sig.leverage),
+            open_positions=positions)
+        coid = _coid_info("LM", sym, direction,
+                          f"{limit_price}|{sig.sl}|{sig.tp1}|{sig.signal_id}")
+        info = {
+            "status": "working", "order_type": "LIMIT",
+            "limit_price": limit_price,
+            "entry_low": sig.entry_low, "entry_high": sig.entry_high,
+            "direction": direction, "qty": qty, "leverage": sig.leverage,
+            "sl": sig.sl, "tp": sig.tp1,
+            "tp_all": list(sig.tp_all or []),
+            "light": bool(sig.light),
+            # 兜底百分比随单落盘：activate_working 里没有 Signal，从记录读
+            "prov_sl_pct": sig.provisional_sl_pct,
+            "prov_tp_pct": sig.provisional_tp_pct,
+            "raw": (getattr(sig, "raw", "") or "")[:80],
+        }
+        if self.dry_run:
+            info["dry_run"] = True
+            self.pending.add(sym, info)
+            self._alert(
+                f"📌 [DRY-RUN] {sym} {direction.upper()} 限价挂单\n"
+                f"   挂单价 {limit_price:.6g}"
+                + (f"（区间 {sig.entry_low}-{sig.entry_high}）"
+                   if sig.entry_low else "")
+                + f"\n   SL {sig.sl if sig.sl is not None else '成交后兜底5%'}"
+                f" | TP 末档 {sig.tp1 if sig.tp1 is not None else '成交后兜底7%'}\n"
+                f"   {margin:.2f}U × {sig.leverage}x = {notional:.1f}U 名义\n"
+                f"   成交由巡检按标记价模拟，超时自动撤销")
+            return OrderResult(True, sym, direction, qty, limit_price,
+                               notional, margin, dry_run=True)
+        # live：先清该币历史挂单（幽灵单），再挂限价
+        try:
+            self.c.cancel_all(sym)
+            left = self.c.get_open_orders(sym, strict=True)
+            if left:
+                raise BinanceError(-1, f"仍有 {len(left)} 个挂单未撤掉")
+        except Exception as e:
+            log.error("%s 挂限价单前清理历史挂单失败: %s", sym, e)
+            self._alert(f"⚠️ {sym} 挂单前无法清理历史挂单，已放弃\n"
+                        f"   原因：{e}")
+            return OrderResult(False, sym, direction,
+                               error=f"挂单前清理历史挂单失败: {e}")
+        try:
+            self.c.set_margin_type(sym, isolated=True)
+        except BinanceError as e:
+            if e.code not in (-4048, -4047):
+                raise
+        self.c.set_leverage(sym, max(1, sig.leverage))
+        order = self.c.limit_order(sym, side, qty, limit_price, coid)
+        info["order_id"] = str(order.get("orderId", ""))
+        info["coid"] = coid
+        self.pending.add(sym, info)
+        self._alert(
+            f"📌 {sym} {direction.upper()} 限价挂单已挂\n"
+            f"   挂单价 {limit_price:.6g}"
+            + (f"（区间 {sig.entry_low}-{sig.entry_high}）"
+               if sig.entry_low else "")
+            + f"\n   SL {sig.sl if sig.sl is not None else '成交后兜底5%'}"
+            f" | TP 末档 {sig.tp1 if sig.tp1 is not None else '成交后兜底7%'}\n"
+            f"   {margin:.2f}U × {sig.leverage}x = {notional:.1f}U 名义\n"
+            f"   成交后自动挂保护；超时自动撤销")
+        return OrderResult(True, sym, direction, qty, limit_price,
+                           notional, margin)
+
+    def check_fill(self, sym: str, info: Dict[str, Any]) -> str:
+        """working 挂单成交检测：'filled' / 'gone' / ''（未成交继续等）"""
+        if self.dry_run or info.get("dry_run"):
+            try:
+                mark = self.c.get_mark_price(sym)
+            except Exception:
+                return ""
+            lp = _num(info.get("limit_price"))
+            if mark <= 0 or lp <= 0:
+                return ""
+            d = info.get("direction")
+            if d == "long" and mark <= lp:
+                return "filled"
+            if d == "short" and mark >= lp:
+                return "filled"
+            return ""
+        # live：持仓出现该币 → 成交
+        try:
+            poss = self.c.get_positions() or []
+        except Exception:
+            return ""
+        for p in poss:
+            if (p.get("symbol") or "").upper() == sym.upper():
+                if abs(_num(p.get("positionAmt"))) > 0:
+                    return "filled"
+        # 无持仓 → 订单还在挂吗？不在了 = 被撤（手动/交易所），需清记录
+        try:
+            oos = self.c.get_open_orders(sym, strict=True)
+        except Exception:
+            return ""
+        coid = info.get("coid") or ""
+        for o in oos:
+            if coid and (o.get("clientOrderId") == coid
+                         or str(o.get("orderId")) == str(info.get("order_id"))):
+                return ""
+        return "gone"
+
+    def activate_working(self, sym: str) -> bool:
+        """working 挂单已成交 → 挂保护单 → pending 转 protected/provisional"""
+        info = self.pending.get(sym) or {}
+        if info.get("status") != "working":
+            return False
+        direction = info.get("direction") or ""
+        if direction not in ("long", "short"):
+            return False
+        side = "BUY" if direction == "long" else "SELL"
+        pos_side = "LONG" if direction == "long" else "SHORT"
+        live = not (self.dry_run or info.get("dry_run"))
+        if live:
+            poss = self.c.get_positions() or []
+            pos = next((p for p in poss
+                        if (p.get("symbol") or "").upper() == sym.upper()
+                        and abs(_num(p.get("positionAmt"))) > 0), None)
+            if not pos:
+                log.warning("%s 挂单成交检测误报（无持仓），保持 working", sym)
+                return False
+            # LIMIT GTC 可能部分成交、剩余仍挂着：撤掉剩余，以实际持仓为准
+            try:
+                self.c.cancel_all(sym)
+            except Exception:
+                pass
+            entry = _num(pos.get("entryPrice")) or _num(info.get("limit_price"))
+            qty = abs(_num(pos.get("positionAmt")))
+        else:
+            entry = _num(info.get("limit_price"))
+            qty = _num(info.get("qty"))
+        if entry <= 0 or qty <= 0:
+            log.error("%s 挂单成交但 entry/qty 异常（%s/%s）", sym, entry, qty)
+            return False
+        leverage = max(1, int(info.get("leverage") or 3))
+        # 保护价：信号带真实止损用真实的，缺省兜底 5%；止盈取末档，缺省兜底 7%
+        sl_real = info.get("sl")
+        tp_all = [float(x) for x in (info.get("tp_all") or []) if x]
+        slp = _num(info.get("prov_sl_pct")) or 5.0
+        tpp = _num(info.get("prov_tp_pct")) or 7.0
+        sl_price = (float(sl_real) if sl_real is not None else
+                    (entry * (1 + slp / 100) if direction == "short"
+                     else entry * (1 - slp / 100)))
+        tp_price = (tp_all[-1] if tp_all else
+                    (entry * (1 - tpp / 100) if direction == "short"
+                     else entry * (1 + tpp / 100)))
+        sl_price = self._clamp_sl_loss_side(sl_price, direction, entry, sym)
+        # 止损必须在实际成本的不利侧，否则挂上就平
+        if direction == "long" and not sl_price < entry:
+            self._critical(
+                f"⚠️ {sym} 限价单成交 @{entry:.6g}，但止损 {sl_price:.6g} 不在"
+                f"成本下方（信号止损疑似有误），未挂保护\n"
+                f"   请立即人工处理该仓位！",
+                key=f"limit_sl_side_{sym}")
+            return False
+        if direction == "short" and not sl_price > entry:
+            self._critical(
+                f"⚠️ {sym} 限价单成交 @{entry:.6g}，但止损 {sl_price:.6g} 不在"
+                f"成本上方（信号止损疑似有误），未挂保护\n"
+                f"   请立即人工处理该仓位！",
+                key=f"limit_sl_side_{sym}")
+            return False
+        coid_sl = _coid_info("WSL", sym, direction, f"{entry}|{sl_price}")
+        coid_tp = _coid_info("WTP", sym, direction, f"{entry}|{tp_price}")
+        status_final = "protected" if sl_real is not None else "provisional"
+        if live:
+            # 一侧校验同 open()：价格已穿越的保护单挂上就触发
+            mark = self.c.get_mark_price(sym)
+            sl_ok = sl_price > mark if direction == "short" else sl_price < mark
+            tp_ok = tp_price < mark if direction == "short" else tp_price > mark
+            if not sl_ok:
+                self._critical(
+                    f"⚠️ {sym} 限价单成交 @{entry:.6g}，但止损价 {sl_price:.6g} "
+                    f"已在当前价 {mark:.6g} 错误一侧，跳过挂单\n"
+                    f"   价格已穿越止损位，请立即人工确认！",
+                    key=f"limit_sl_crossed_{sym}")
+                return False
+            r = self.c.stop_loss(sym, pos_side, sl_price, coid_sl)
+            sl_id = str(r.get("orderId", ""))
+            if not sl_id:
+                raise BinanceError(-1, "止损单未能挂上，拒绝留裸仓")
+            tp_id = ""
+            if tp_ok:
+                try:
+                    rr = self.c.take_profit(sym, pos_side, tp_price, coid_tp)
+                    tp_id = str(rr.get("orderId", ""))
+                except Exception as e:
+                    log.error("%s 止盈挂单失败（止损已生效）: %s", sym, e)
+        else:
+            self.dry.add({
+                "symbol": sym,
+                "amount": qty if direction == "long" else -qty,
+                "side": pos_side, "entry": entry, "mark": entry,
+                "leverage": leverage,
+            })
+        self.pending.add(sym, {
+            "status": status_final,
+            "direction": direction, "entry": entry, "qty": qty,
+            "sl": sl_price, "tp": tp_price,
+            "tp_all": tp_all or [tp_price],
+            "leverage": leverage, "light": bool(info.get("light")),
+            "limit_filled_at": datetime.now().isoformat(
+                timespec="microseconds"),
+            **({"dry_run": True} if not live else {}),
+        })
+        self._alert(
+            f"✅ {sym} 限价挂单成交 @ {entry:.6g}（{direction.upper()}）\n"
+            f"   已挂 SL {sl_price:.6g} | TP {tp_price:.6g}"
+            f"{'（末档）' if tp_all else '（兜底7%）'}\n"
+            f"   数量 {qty:.6g}，{'真实止损' if sl_real is not None else '兜底止损5%'}")
+        return True
+
+    def cancel_working(self, sym: str, reason: str = "") -> bool:
+        """撤 working 挂单（超时 / 频道平仓信号 / 更新计划）"""
+        info = self.pending.get(sym) or {}
+        if info.get("status") != "working":
+            return False
+        if not (self.dry_run or info.get("dry_run")):
+            try:
+                self.c.cancel_all(sym)
+                left = self.c.get_open_orders(sym, strict=True)
+                if left:
+                    log.error("%s 撤限价单后仍有 %d 个挂单", sym, len(left))
+                    return False
+            except Exception as e:
+                log.error("%s 撤限价单失败: %s", sym, e)
+                self._critical(f"⚠️ {sym} 限价挂单撤销失败：{e}\n"
+                               f"   请手动撤销，防止意外成交",
+                               key=f"limit_cancel_{sym}")
+                return False
+        self.pending.remove(sym)
+        self._alert(f"🗑 {sym} 限价挂单已撤销"
+                    + (f"（{reason}）" if reason else ""))
+        return True
 
     def _clamp_sl_loss_side(self, sl_price, direction: str, entry: float, sym: str):
         """亏损侧止损超过 max_sl_pct 时收窄到该百分比；盈利侧移损不碰。
@@ -1904,6 +2217,13 @@ class Executor:
         lines = [f"待更新保护单的仓位：{len(data)} 个"]
         for sym, info in data.items():
             flag = f"  ⚠️ 超过 {stale_minutes} 分钟未更新" if sym in stale else ""
+            if info.get("status") == "working":
+                # 限价挂单还没成交：显示挂单价而不是 entry/兜底（都为空）
+                lines.append(
+                    f"  {sym} {info.get('direction','').upper()} "
+                    f"📌限价挂单待成交 price={info.get('limit_price')}"
+                    f"（超时自动撤）")
+                continue
             lines.append(
                 f"  {sym} {info.get('direction','').upper()} "
                 f"entry={info.get('entry')} "

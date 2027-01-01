@@ -32,7 +32,8 @@ fi
 # 新机器静默跑到旧口径（连亏3 / 巡检3小时 / 移损0.3% / 缺 5 个风控键靠
 # dataclass 默认值接管）。这里做必填键防呆：缺任一键直接中止，不静默回退。
 REQUIRED_CONFIG_KEYS="max_sl_pct max_slip_pct max_funding_rate_pct auto_be_pct \
-auto_be_check_sec profit_trail_min_pct pos_check_interval max_consecutive_losses"
+auto_be_check_sec profit_trail_min_pct pos_check_interval max_consecutive_losses \
+skip_limit_orders limit_order_ttl_sec"
 _missing=""
 for _k in $REQUIRED_CONFIG_KEYS; do
     grep -Eq "^${_k}:" "$APP_DIR/config.yaml" || _missing="$_missing $_k"

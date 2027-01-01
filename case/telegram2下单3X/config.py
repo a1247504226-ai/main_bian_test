@@ -75,8 +75,13 @@ class Config:
     light_margin_pct: float = 0.10        # 轻仓保证金=权益的10%
     light_leverage: int = 3               # 轻仓杠杆，默认 3x（和常规一样，只仓位小）
     # 挂单（限价）信号是否跳过。频道发「挂单多 分批进场：3.13-3.08」时，
-    # 市价开仓会开在当前价、偏离区间，默认跳过
+    # 市价开仓会开在当前价、偏离区间。
+    # false = 限价跟单（2027-01-01 用户确认）：挂 LIMIT 单等成交，
+    # 挂单价取区间保守侧（多=下沿/空=上沿），成交后自动挂保护。
     skip_limit_orders: bool = True
+    # 限价挂单超时自动撤销（秒）。频道挂单计划一般几小时内有效，
+    # 挂太久价格结构早已失效。默认 4 小时。
+    limit_order_ttl_sec: int = 14400
     # 有未平仓位就不再开新仓（用户 2026-11-19 定稿，两频道同口径）。
     # 当天没平不开、隔天没平也不开 —— 只要账户还有仓，新信号一律跳过。
     # 2026-12-09：用户改口径——不满仓就能开新仓。
@@ -261,6 +266,7 @@ def load_config(path: str = "config.yaml") -> Config:
         ("BALANCE_ALERT_THRESHOLD", "balance_alert_threshold", float),
         ("BALANCE_ALERT_STEP", "balance_alert_step", float),
         ("SKIP_LIMIT_ORDERS", "skip_limit_orders", _bool),
+        ("LIMIT_ORDER_TTL_SEC", "limit_order_ttl_sec", int),
         ("SKIP_NEW_IF_POSITION_OPEN", "skip_new_if_position_open", _bool),
         ("ALLOW_REVERSE", "allow_reverse", _bool),
         ("POS_CHECK_INTERVAL", "pos_check_interval", int),

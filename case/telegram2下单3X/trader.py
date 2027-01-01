@@ -561,13 +561,23 @@ class Trader:
                 self.stats["ignore"] += 1
                 return
 
-        # 挂单（限价）信号：频道给的「分批进场：3.13-3.08」是挂单区间，
-        # 市价开仓会开在当前价、可能远离区间，默认跳过
-        if ev.is_limit and self.cfg.skip_limit_orders:
-            log.info("跳过 %s（挂单信号，市价开会偏离进场区间）：%s",
-                     sym, ev.raw[:60].replace("\n", " "))
-            self.stats["ignore"] += 1
-            return
+        # 挂单（限价）信号：skip_limit_orders=true 跳过（旧口径）；
+        # false = 限价跟单（2027-01-01 用户确认）：挂 LIMIT 单等成交，
+        # 成交检测/超时撤单在 housekeeping，平仓信号撤单在 _handle_close。
+        # 解析器已保证 is_limit 事件带挂单价（entry）；缺价（如「现价或
+        # 挂单」二选一消息）按旧口径跳过，不猜。
+        if ev.is_limit:
+            if self.cfg.skip_limit_orders:
+                log.info("跳过 %s（挂单信号，市价开会偏离进场区间）：%s",
+                         sym, ev.raw[:60].replace("\n", " "))
+                self.stats["ignore"] += 1
+                return
+            if not ev.entry or not ev.direction:
+                log.info("跳过 %s（挂单信号缺挂单价/方向）：%s",
+                         sym, ev.raw[:60].replace("\n", " "))
+                self.stats["ignore"] += 1
+                return
+            return await self._place_limit_signal(ev, is_light)
 
         # 有仓未平就不开新仓（用户 2026-11-19 定稿：当天/隔天都一样）
         # 2026-12-01：编辑成反方向 = 频道明确要反手，必须豁免这条规则，
@@ -1722,6 +1732,12 @@ class Trader:
                          sym, ev.direction.upper(), cur.upper())
                 self.stats["skip"] += 1
                 return
+        # 2027-01-01：该币有限价挂单 → 平仓信号先撤挂单。
+        # 频道喊出局说明挂单计划作废；不撤的话几小时后成交就是逆频道操作
+        _wk = self.ex.pending.working()
+        if sym in _wk:
+            await asyncio.to_thread(self.ex.cancel_working,
+                                    sym, "频道平仓信号，挂单计划作废")
         log.info("📤 离场信号 %s%s", sym,
                  f"（{ev.direction.upper()}）" if ev.direction else "")
         r = await asyncio.to_thread(self.ex.close, sym, "tg-signal")
@@ -1737,6 +1753,112 @@ class Trader:
             # （close_exc_/close_left_/close_verify_/no_fill），这里再发一封
             # 「离场失败」是重复告警——用户同一事件收到两封邮件。只记日志。
             log.error("离场失败 %s: %s（executor 已发告警邮件）", ev.symbol, r.error)
+
+    # ---------------- 挂单（限价）跟单 ----------------
+    async def _place_limit_signal(self, ev: sp.ParsedEvent, is_light: bool):
+        """挂单计划 → 挂 LIMIT 单等成交（2027-01-01 用户确认）。
+
+        仓位口径：挂单计划一律按轻仓 10% 保证金跟（频道挂单文案固定
+        「注意小倉帶好止損」，定位就是小仓埋伏；成交后是 light 仓，
+        不占 max_open_positions 的常规槽位，与市价常规仓正交）。
+        挂单本身最多同时 2 个（复用 max_open_positions 值），满仓时
+        也能挂——挂单等的是回调，不与市价仓抢槽位。
+        RSI/资金费率过滤不适用于挂单——成交发生在未来，当下查的是
+        过时状态。
+        """
+        sym = ev.symbol
+        if getattr(self.cfg, "skip_new_if_position_open", False):
+            poss = self._open_positions()
+            if poss:
+                log.info("跳过 %s 挂单：账户仍有 %d 个未平仓位（不平不开新仓）",
+                         sym, len(poss))
+                self.stats["ignore"] += 1
+                return
+        working = self.ex.pending.working()
+        if sym in working:
+            await asyncio.to_thread(self.ex.cancel_working,
+                                    sym, "频道更新挂单计划，撤旧挂新")
+            working = self.ex.pending.working()
+        max_pos = int(getattr(self.cfg, "max_open_positions", 2) or 2)
+        if len(working) >= max_pos:
+            log.info("跳过 %s 挂单：已有 %d 个挂单在等成交（上限 %d）",
+                     sym, len(working), max_pos)
+            self.stats["ignore"] += 1
+            return
+        try:
+            bal = await asyncio.to_thread(self.ex.c.get_balance)
+            equity = float(bal.get("total") or 0)
+        except Exception as e:
+            log.warning("%s 挂单前查权益失败: %s，保守放弃", sym, e)
+            self.stats["fail"] += 1
+            return
+        if equity <= 0:
+            log.warning("%s 挂单前查权益为 0，保守放弃", sym)
+            self.stats["fail"] += 1
+            return
+        # 挂单计划一律按轻仓跟（见 docstring）：light 仓不占常规槽位，
+        # 挂单成交不会挤掉市价常规仓，也不受「已满仓」拦截影响
+        use_lev = self.cfg.light_leverage
+        use_margin = self.cfg.light_margin_pct
+        sig = Signal(
+            symbol=sym,
+            direction=ev.direction,
+            entry=ev.entry,
+            tp1=ev.tp,
+            sl=ev.sl,
+            tp_all=list(ev.tp_all or []),
+            leverage=use_lev,
+            margin_pct=use_margin,
+            light=True,
+            entry_low=ev.entry_low,
+            entry_high=ev.entry_high,
+            signal_id=f"tg-{int(time.time() * 1000)}-{os.urandom(2).hex()}",
+            provisional_sl_pct=self.cfg.provisional_sl_pct,
+            provisional_tp_pct=self.cfg.provisional_tp_pct,
+        )
+        r = await asyncio.to_thread(self.ex.place_limit, sig, equity)
+        if r.ok:
+            self.stats["limit_open"] = self.stats.get("limit_open", 0) + 1
+        else:
+            log.warning("%s 限价挂单失败: %s", sym, r.error)
+            self.stats["fail"] += 1
+
+    async def _check_working_orders(self, working: dict):
+        """挂单巡检：成交检测（dry-run 按标记价 / live 查持仓）、超时撤单。
+
+        有 working 挂单时每 15 秒跑一次（成交后要尽快挂保护）；
+        无挂单时零请求。
+        """
+        ttl = int(getattr(self.cfg, "limit_order_ttl_sec", 14400) or 14400)
+        now = time.time()
+        for sym, info in list(working.items()):
+            try:
+                created = info.get("created_at")
+                if created:
+                    age = now - datetime.fromisoformat(created).timestamp()
+                    if age > ttl:
+                        if await asyncio.to_thread(
+                                self.ex.cancel_working, sym,
+                                f"超时 {ttl // 3600} 小时未成交"):
+                            self.stats["limit_timeout"] = \
+                                self.stats.get("limit_timeout", 0) + 1
+                        continue
+                state = await asyncio.to_thread(
+                    self.ex.check_fill, sym, info)
+                if state == "filled":
+                    ok = await asyncio.to_thread(
+                        self.ex.activate_working, sym)
+                    if ok:
+                        self.stats["limit_filled"] = \
+                            self.stats.get("limit_filled", 0) + 1
+                elif state == "gone":
+                    # 订单消失且无持仓：被手动撤/交易所拒，清记录并告警
+                    self.ex.pending.remove(sym)
+                    self.ex._alert(
+                        f"⚠️ {sym} 限价挂单在交易所已不存在（被手动撤销？），"
+                        f"已清掉本地挂单记录")
+            except Exception as e:
+                log.warning("挂单巡检 %s 异常: %s", sym, e)
 
     # ---------------- 定时巡检 ----------------
     async def housekeeping(self):
@@ -1796,6 +1918,13 @@ class Trader:
                             f"⚠️ {sym} 开仓后超过 10 分钟仍未收到真实止盈止损，"
                             f"当前只有兜底保护，请检查频道消息",
                             key=f"tpsl_stale_{sym}")
+                # 限价挂单巡检（2027-01-01）：有 working 挂单时每 15 秒检查
+                # 一次成交/超时；无挂单时零请求。成交后必须尽快挂保护，
+                # 所以不按 pos_check_interval 的 10 分钟节奏。
+                _working = self.ex.pending.working()
+                if _working:
+                    await self._check_working_orders(_working)
+                    api_calls += 1
                 # 重试之前失败的 amend（最多 3 次，超过就告警放弃）
                 # 每轮最多处理 3 个符号：amend 一次 ≈ 14 权重，
                 # 几十个符号同时重试会把 2400/分钟 打爆（418 的来源）
