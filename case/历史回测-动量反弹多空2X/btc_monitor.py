@@ -2912,7 +2912,11 @@ def main():
     state["last_run"] = fdt()
     state["last_bar"] = res["bar_date"]
     if changes:
-        state.setdefault("alerts", []).append({"at": fdt(), "changes": changes})
+        # 第50轮修：state 若被外部改坏（alerts 不是 list），.append 会 AttributeError
+        # 崩掉主流程——违背「告警绝不拖垮主流程」铁律，先归一再追加。
+        if not isinstance(state.get("alerts"), list):
+            state["alerts"] = []
+        state["alerts"].append({"at": fdt(), "changes": changes})
         state["alerts"] = state["alerts"][-50:]
     if _acct_snap is not None:
         state["acct_cache"] = {
