@@ -6,7 +6,7 @@ BTC 趋势策略实盘监测器（选项 B）
   4h EMA50 > EMA185 且 收盘 > EMA185  -> 做多
   4h EMA50 < EMA185 且 收盘 < EMA185  -> 做空
   其余                                -> 空仓
-  做空端深跌过滤：1d 收盘 / 1d SMA200 < short_mayer_min(0.82) 时不开新空
+  做空端深跌过滤：1d 收盘 / 1d SMA200 < short_mayer_min(0.84) 时不开新空
 风控（回测验证）：
   止损 = 7 × ATR(14)（1小时）
   被止损/趋势失效后冷却 60 根 1小时才允许再进场（cooldown_bars）
@@ -58,9 +58,9 @@ MS = {"1h": 3600_000, "4h": 4 * 3600_000, "1d": 86400_000}
 # （=静默关掉深跌过滤），config 缺字段时主程序与 verify.py 会一起用错值，
 # 交叉验证照样报「0 不一致」—— 形成验证盲区。统一到这一处作为唯一来源。
 CFG_DEFAULTS = {
-    "ema_fast": 50, "ema_slow": 185, "stop_atr": 7.0,
+    "ema_fast": 50, "ema_slow": 185, "stop_atr": 6.0,
     "max_stop_pct": 0.25, "cooldown_bars": 60,
-    "short_mayer_min": 0.82, "mayer_ma": 200, "leverage": 2.0,
+    "short_mayer_min": 0.84, "mayer_ma": 200, "leverage": 2.0,
     "signal_timeframe": "1h", "filter_timeframe": "4h",
 }
 
@@ -409,7 +409,7 @@ def _today_action(s, want, price, snap, cfg):
     if mode == "flat" and want in ("long", "short"):
         d = 1 if want == "long" else -1
         atr = snap.get("atr") or 0.0
-        sl_mult = float(cfg.get("stop_atr", 7.0))
+        sl_mult = float(cfg.get("stop_atr", CFG_DEFAULTS["stop_atr"]))
         # [坑79] 预估止损同样遵守 max_stop_pct 护栏（超过则截断，与 step()/引擎一致）
         max_sp = float(cfg.get("max_stop_pct", 0.25))
         sd = (sl_mult * atr / price) if (atr > 0 and price > 0) else 0.0
@@ -731,7 +731,7 @@ def step(cfg, force_email=False, provider=None, price_provider=None):
     lev = float(cfg.get("leverage", 2.0))
     cost = 2.0 * (float(cfg.get("fee", 0.0005)) + float(cfg.get("slip", 0.0003)))
     slip = float(cfg.get("slip", 0.0003))
-    sl_mult = float(cfg.get("stop_atr", 7.0))
+    sl_mult = float(cfg.get("stop_atr", CFG_DEFAULTS["stop_atr"]))
     max_stop_pct = float(cfg.get("max_stop_pct", 0.25))  # [坑72] 与回测引擎 max_stop_pct 对齐
     cd_bars = int(cfg.get("cooldown_bars", 60))   # 与 config.json / 优化口径一致
     cd_ms = cd_bars * MS[snap["st_iv"]]

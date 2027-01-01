@@ -408,7 +408,7 @@ def cmd_sync_state(ex, e, cfg):
     top_lev = float(cfg.get("leverage", 2.0))
     lev = float(e.get("leverage", top_lev))
     margin_type = e.get("margin_type", "CROSSED")
-    sl_mult = float(cfg.get("stop_atr", 7.0))
+    sl_mult = float(cfg.get("stop_atr", L.CFG_DEFAULTS["stop_atr"]))
     buf = float(e.get("notional_buffer", 0.97))
 
     # [坑71] 行情新鲜度必须先于 L.step() 检查：旧版先 step() 再判断 age_h，

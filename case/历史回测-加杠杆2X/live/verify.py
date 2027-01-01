@@ -105,7 +105,7 @@ def replay():
 
     # 从 config.json 读参数，避免写死 cooldown 导致改配置后验证失配
     cd = int(cfg.get("cooldown_bars", 60))
-    sl = float(cfg.get("stop_atr", 7.0))
+    sl = float(cfg.get("stop_atr", L.CFG_DEFAULTS["stop_atr"]))
     lev = float(cfg.get("leverage", 2.0))
     smin = float(cfg.get("short_mayer_min", L.CFG_DEFAULTS["short_mayer_min"]) or 0.0)
     msp = float(cfg.get("max_stop_pct", 0.25))
