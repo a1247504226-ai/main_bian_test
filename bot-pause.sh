@@ -167,10 +167,18 @@ do_resume() {
         done < "$STATE_DIR/enabled-state.bak"
     fi
 
-    # 3) 启动服务与定时器
+    # 3) 启动服务与定时器（只启动备份里原本 enabled 的，别把闲置的也拉起来）
     systemctl start tradebot tradebot2 >> "$LOG" 2>&1 || true
     for t in "${TIMERS[@]}"; do
-        systemctl list-unit-files "$t" >/dev/null 2>&1 && systemctl start "$t" >> "$LOG" 2>&1 || true
+        systemctl list-unit-files "$t" >/dev/null 2>&1 || continue
+        if [ -f "$STATE_DIR/enabled-state.bak" ]; then
+            # 备份里写的是 enabled 才启动（disabled 的保持原样）
+            if grep -qE "^timer ${t} enabled$" "$STATE_DIR/enabled-state.bak"; then
+                systemctl start "$t" >> "$LOG" 2>&1 || true
+            fi
+        else
+            systemctl start "$t" >> "$LOG" 2>&1 || true
+        fi
     done
 
     rm -f "$MARK" "$BASE/.bot_pause_active"
