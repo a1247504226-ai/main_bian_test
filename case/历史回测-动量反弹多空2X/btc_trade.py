@@ -1191,7 +1191,7 @@ def config_problems(cfg):
 
     # 敞口上限：必须 > 0；允许 exposure_cap > leverage（cap 仅作计算上限，回测保证金闸门
     # 与实盘 short_size_factor 都会把有效敞口截到杠杆上限，两边同口径、不再静默分叉。
-    # 第35轮已改 lev=3 ≥ cap=2.5，实际敞口 2.50× 与回测零误差）。
+    # 第50轮已改 lev=3 / cap=3.0，实盘 sf=0.99 → 名义 2.97×，与回测 3.0× 差 1%）。
     try:
         cap = float(s.get("exposure_cap"))
     except Exception:

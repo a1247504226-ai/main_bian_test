@@ -134,7 +134,7 @@ DEFAULT_CFG = {
         "proxy": "",
     },
     "strategy": {
-        "symbol": "BTCUSDT", "vt": 0.06, "exposure_cap": 2.5, "atr_n": 7,
+        "symbol": "BTCUSDT", "vt": 0.07, "exposure_cap": 3.0, "atr_n": 7,
         # 减半后 17–30 月禁多（只禁多不反手，空头照做）；0/0 关闭
         "halving_long_blackout_start": 17, "halving_long_blackout_end": 30,
         # 多头载体：btc_strategy 读的是 strategy.long_leg（以前默认值错放在
@@ -191,8 +191,8 @@ def crossed_liq_pct(cfg, expo=None):
     """CROSSED 全仓强平逆行 ≈ (权益 − 维持保证金) / 名义 = 1/名义倍数 − MMR。
 
     与逐仓（保证金/名义 = 1/杠杆）不同：全仓下未占用的权益缓冲也能一起扛亏，
-    所以强平线由【名义倍数】决定，不由杠杆决定。lev=3/cap=2.5 时名义 2.50×，
-    全仓强平 ≈ 1/2.5 − 0.5% = 39.5%（≈40%），而逐仓保守线是 1/3 = 33.3%。
+    所以强平线由【名义倍数】决定，不由杠杆决定。lev=3/cap=3.0 时实盘名义 2.97×，
+    全仓强平 ≈ 1/2.97 − 0.5% = 33.2%，逐仓保守线是 1/3 = 33.3%（基本一致）。
     """
     try:
         lev = max(float(cfg["binance"].get("leverage") or 1.0), 1.0)
@@ -861,7 +861,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
 def short_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     """
     空头腿风控：按 L× 逐仓保守线 入场价 ×(1+1/L) 估算（实际 CROSSED 全仓由名义倍数决定，
-    cap=2.5/lev=3 下全仓约 +39.5%，比逐仓 +33.3% 更靠后；用保守值告警更安全）。
+    cap=3.0/lev=3 下全仓约 +33.2%，与逐仓 +33.3% 基本一致；用保守值告警更安全）。
     用本轮空头区间的最高价估算最大逆行与安全边际。
 
     entry_px / entry_i 传了就用它（止损后当天重开会改变成本价，
@@ -899,7 +899,7 @@ def short_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
 def long_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     """
     合约多头腿风控：按 L× 逐仓保守线 入场价 ×(1 − 1/L) 估算（实际 CROSSED 全仓由名义倍数决定，
-    cap=2.5/lev=3 下全仓约 −39.5%，比逐仓 −33.3% 更靠后；用保守值告警更安全）。
+    cap=3.0/lev=3 下全仓约 −33.2%，与逐仓 −33.3% 基本一致；用保守值告警更安全）。
     用本轮多头区间的最低价估算最大逆行与安全边际。
 
     与 short_risk 完全对称：
