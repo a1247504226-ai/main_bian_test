@@ -39,6 +39,7 @@
 """
 
 import csv
+import datetime
 import json
 import math
 import os
@@ -558,6 +559,16 @@ def cycle_phase_at(ts_ms):
 def cycle_phase(bars):
     """整段 K 线的相位数组（+1 牛市 / -1 熊市），供引擎相位门控使用。"""
     return [cycle_phase_at(b["t"]) for b in bars]
+
+
+def cycle_phase_date(ymd):
+    """'YYYY-MM-DD' 对应的周期相位（UTC），与 cycle_phase_at 同口径。
+    供实盘 _execute 在只有 bar_date 时做相位门控。"""
+    try:
+        dt = datetime.datetime.strptime(ymd, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return 0
+    return cycle_phase_at(int(dt.timestamp() * 1000))
 # ==============================================================================
 # 3. 绩效统计
 # ==============================================================================

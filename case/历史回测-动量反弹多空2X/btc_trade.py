@@ -2315,6 +2315,7 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
         return not s_err
 
     snap = None
+    phase_gate_done = False
     for rd in range(1, max_rounds + 1):
         try:
             snap = snapshot(bnc, price)
@@ -2362,6 +2363,30 @@ def _execute(cfg, bnc, target_dir, expo, price, bar_date, sig_label,
             save_trade_state(tst)
             return False, rounds + [{"round": rd, "actions": [],
                                      "notes": ["第 %d 轮读账户失败：%s" % (rd, e)]}], snap
+        # 周期相位门控（第55轮修，与回测引擎 cycle_phase_at 同口径）：
+        # 牛市 [底,顶) 不开新空、熊市不开新多；只拦新开仓方向，已有仓照常按自身
+        # 止损 / EMA 离场。⚠ 必须按【真实账户持仓】判定，不能用引擎模拟持仓：
+        # btc_trade.main 的 target_of 返回原始 sig[-1]，若账户空仓、处于牛市且
+        # 原始信号为 -1，没有这道闸就会在牛市开新空（违背用户拍板的周期规则）。
+        if rd == 1 and not phase_gate_done:
+            phase_gate_done = True
+            _ph = E.cycle_phase_date(bar_date)
+            _st = _step_size()
+            _amt = to_float(snap.get("fut_amt"), 0.0)
+            _held = 1 if _amt > _st * 0.5 else (-1 if _amt < -_st * 0.5 else 0)
+            _raw = int(target_dir)
+            if _ph != 0 and ((_raw > 0 and _ph < 0) or (_raw < 0 and _ph > 0)):
+                if _held == _raw:
+                    M.log("      ✓ 周期相位门控：%s 已有%s头，按「只拦新开仓」维持，"
+                          "等自身止损 / EMA 离场"
+                          % ("牛市" if _ph > 0 else "熊市", "空" if _held < 0 else "多"))
+                else:
+                    M.log("      ⛔ 周期相位门控：%s 不开%s新仓，目标 %s → 空仓"
+                          % ("牛市" if _ph > 0 else "熊市",
+                             "空" if _raw < 0 else "多", sig_label))
+                    target_dir = 0
+                    eff_mfd = None
+                    sig_label = M.sig_text(0)
         # 多头止损触发后的锁仓状态机（条件单由交易所实时触发，这里只管等信号翻转）。
         # ⚠ 同轮刚由 _sync_stop 击穿平多并写锁时 stop_closed["v"]=True 且 target_dir 已置 0，
         #   此时不能再调 guard（会拿 0 != locked_sig 误判「信号翻转」而立刻解锁）。
@@ -2805,6 +2830,10 @@ def show_status(cfg, bnc, bar_date, sig_label, target_dir, expo, price):
     snap = snapshot(bnc, price)
     M.log("")
     M.log("【账户快照】")
+    _ph_s = E.cycle_phase_date(bar_date)
+    M.log("  周期相位：%s（顶=减半+%d月、底=减半−%d月；只拦新开仓）"
+          % ("牛市 [底,顶) 只做多" if _ph_s > 0 else "熊市 [顶,底) 只做空",
+             E.CYCLE_HALF_MONTHS, E.CYCLE_HALF_MONTHS))
     M.log("  连接：%s" % bnc.endpoint_label())
     # 双腿走合约时不显示现货（账户里本来就没有），免得每次都说「现货 0」
     if not E.LONG_ON_FUT or snap["spot_qty"] > 0 or snap["usdt_total"] > 0:
