@@ -13,6 +13,7 @@ set -u
 REPO="git@github.com:a1247504226-ai/main_bian_test.git"
 PAUSE_FLAG="/home/botuser/.bot_pause_active"
 TMP=$(mktemp -d)
+chmod 777 "$TMP"   # botuser 要能写入这个临时目录（否则 git clone 报 Permission denied）
 trap 'rm -rf "$TMP"' EXIT
 
 # 1) 自愈 auto_update_all.sh / bot-pause.sh 与自身（botuser 持有 GitHub deploy key）

@@ -106,14 +106,15 @@ do_pause() {
     local f="$STATE_DIR/crontab.botuser.new"
     crontab -l -u botuser 2>/dev/null > "$f" || true
     if grep -qE 'tradebot|tradebot2|live_weekly_report|live-weekly-report' "$f"; then
-        sed -i -E 's|^([^#].*(tradebot|tradebot2|live_weekly_report|live-weekly-report).*)$|# [bot-pause] \1|' "$f"
+        # 用 awk 注释（不用 sed 的 | 分隔符：cron 行里本身有 |，会和分隔符冲突）
+        awk '/tradebot|tradebot2|live_weekly_report|live-weekly-report/ && !/^[[:space:]]*#/ {print "# [bot-pause] " $0; next} {print}' "$f" > "$f.2" && mv "$f.2" "$f"
         crontab -u botuser "$f" 2>> "$LOG" || true
         log "已注释 botuser crontab 中的实盘任务（healthcheck / 周报）"
     fi
     local fr="$STATE_DIR/crontab.root.new"
     crontab -l -u root 2>/dev/null > "$fr" || true
     if grep -qE 'btc_monitor|BTC_Strategy_DailyCheck' "$fr"; then
-        sed -i -E 's|^([^#].*(btc_monitor|BTC_Strategy_DailyCheck).*)$|# [bot-pause] \1|' "$fr"
+        awk '/btc_monitor|BTC_Strategy_DailyCheck/ && !/^[[:space:]]*#/ {print "# [bot-pause] " $0; next} {print}' "$fr" > "$fr.2" && mv "$fr.2" "$fr"
         crontab -u root "$fr" 2>> "$LOG" || true
         log "已注释 root crontab 中的 btc_monitor（BTC 日线策略）"
     fi
