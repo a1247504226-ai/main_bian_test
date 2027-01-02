@@ -1028,6 +1028,13 @@ CYCLE_WINDOWS = (
 )
 _CYCLE_MONTH = 30.44 * E.DAY_MS            # 与 E.halving_months_since 同一个月定义
 
+
+def _cycle_txt(s):
+    """第49轮修：禁多窗设为 0/0 关闭时，不再在日历文案里谎称「= 策略禁多窗」。"""
+    if (E.HALVING_BLACKOUT_START, E.HALVING_BLACKOUT_END) == (0, 0):
+        return s.replace("（= 策略禁多窗）", "").replace("（= 禁多窗起点）", "")
+    return s
+
 # ---- 周期关键事件/区域提醒（第52轮新增，第53/54轮按用户反馈调整）----
 # 用户明确：核心是**牛顶、熊底两个时间点/区域**——牛顶给明确日期（单日事件），
 # 熊底保持区域（区间内每天提醒）。单日事件 = 前后 7 天提醒。
@@ -1066,15 +1073,15 @@ def _cycle_events(now_ms):
             if m0 == m1:                                   # 单日事件
                 d = int(round((s - now_ms) / float(E.DAY_MS)))
                 if abs(d) <= _EVENT_DAYS:
-                    out.append(("day", d, nm, E.fdate(s), brief, adv))
+                    out.append(("day", d, nm, E.fdate(s), _cycle_txt(brief), _cycle_txt(adv)))
             else:                                          # 区域事件
                 ds = int(round((s - now_ms) / float(E.DAY_MS)))
                 de = int(round((e - now_ms) / float(E.DAY_MS)))
                 rng = "%s ~ %s" % (E.fdate(s), E.fdate(e))
                 if 0 <= ds <= _EVENT_DAYS:
-                    out.append(("zone_in", ds, nm, rng, brief, adv))
+                    out.append(("zone_in", ds, nm, rng, _cycle_txt(brief), _cycle_txt(adv)))
                 elif ds < 0 <= de:
-                    out.append(("zone", de, nm, rng, brief, adv))   # delta=剩余天数
+                    out.append(("zone", de, nm, rng, _cycle_txt(brief), _cycle_txt(adv)))  # delta=剩余天数
     out.sort(key=lambda x: (x[0] != "zone", x[1]))          # 进行中的排最前
     return out
 
@@ -1098,7 +1105,7 @@ def _cycle_windows(now_ms):
             s, e = h + m0 * _CYCLE_MONTH, h + m1 * _CYCLE_MONTH
             if e <= now_ms - 366 * E.DAY_MS:        # 一年前的旧窗口不进表
                 continue
-            raw.append([s, e, nm, adv, short, fund])
+            raw.append([s, e, nm, _cycle_txt(adv), short, fund])
     raw.sort(key=lambda x: x[0])
     # 相邻窗口交叠裁齐：底部积累 [H-17m, H-6m) 与前一轮暴跌熊市 [.., H+30m) 有约 0.3 月交叠
     for i in range(1, len(raw)):
@@ -2953,6 +2960,12 @@ def main():
             state["participate_from"] = _prev_participate_from
         log("      ↩ 本轮未真实下单（%s），已回滚参与起点翻转（不计入账户）"
             % ("执行计划读取账户失败" if _plan_blocked else "下单闸拦截"))
+        # 第49轮修：orders/notes 是回滚前按「已参与」生成的，必须重算，否则邮件
+        # 执行计划仍写开仓/挂止损，与「尚未参与·本轮无需操作」及标题「·未参与」矛盾。
+        if bnc is not None and _acct_snap is not None:
+            orders, notes = build_order_plan(pos, cfg, bnc, ref_price, snap=_acct_snap)
+        else:
+            orders, notes = build_order_plan(pos, cfg, bnc, ref_price, no_account=True)
 
     if _enabled_ok and live and not _need_account:
         log("[6/6] 本轮无信号变化（也无需核对账户）→ 不查币安账户、不下单（省 API 权重）。")

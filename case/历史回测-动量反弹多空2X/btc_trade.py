@@ -3047,7 +3047,7 @@ def main():
     if clock_off is None:
         M.log("  ⚠ 无法与币安服务器对时，本机时钟可能不准 → 拒绝下单"
               "（避免把未收盘日线当成已收盘）")
-        if live:
+        if live_flag:                       # 第49轮修：main 内变量名是 live_flag，不是 live
             M.log("=" * 100)
             return 9
         clock_off = 0
