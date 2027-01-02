@@ -239,7 +239,7 @@ else
                 btc_log "已从 master 补回 btc_strategy_config_guard.py"
             fi
             # 防快照回滚自愈：只同步白名单参数，绝不触碰主网密钥/邮箱/数据
-            python3 /home/botuser/btc_strategy_config_guard.py "$BTC_APP/monitor_config.json" "$BTC_SRC/monitor_config.json" >>"$BTC_LOG" 2>&1 \
+            python3 /home/botuser/btc_strategy_config_guard.py "$BTC_APP/monitor_config.json" "$BTC_SRC/monitor_config.example.json" >>"$BTC_LOG" 2>&1 \
                 && btc_log "配置自愈校验完成" || btc_log "⚠ 配置自愈校验异常，请人工检查"
         fi
     fi

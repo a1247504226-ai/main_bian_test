@@ -26,6 +26,7 @@ SYNC_KEYS = [
     ("binance", "leverage"),
     ("binance", "use_testnet"),
     ("binance", "auto_stop_order"),
+    ("strategy", "vt"),
     ("strategy", "exposure_cap"),
     ("strategy", "atr_n"),
     ("strategy", "halving_long_blackout_start"),
