@@ -1219,34 +1219,14 @@ def config_problems(cfg):
         bad.append("strategy.long_stop=%s 非法：须为 0（关闭）或 0~1 之间的价格逆行比例"
                    % s.get("long_stop"))
 
-    # 减半禁多窗口：0/0 关闭，其余必须 0 <= start < end <= 60（与 btc_strategy 同口径）
+    # 周期对称相位（第53轮，取代旧 17–30 禁多 / 熊底禁空）：顶=减半+half月、底=减半-half月
     try:
-        _h0 = int(s.get("halving_long_blackout_start", 17))
-        _h1 = int(s.get("halving_long_blackout_end", 30))
+        _chm = int(s.get("cycle_half_months", 17))
     except (TypeError, ValueError):
-        _h0, _h1 = -1, -1
-    if not ((_h0 == 0 and _h1 == 0) or (0 <= _h0 < _h1 <= 60)):
-        bad.append("strategy.halving_long_blackout_start/end=%s/%s 非法：须为 0/0（关闭）"
-                   "或满足 0 ≤ start < end ≤ 60（当前配置会被引擎静默忽略回退到 17/30）"
-                   % (s.get("halving_long_blackout_start"), s.get("halving_long_blackout_end")))
-    # 熊底不做空（第52轮）：0 = 关闭；否则 month 须 0~60、dd 须 (0,1)
-    try:
-        _bbs = float(s.get("bear_bottom_start_month", 30))
-    except (TypeError, ValueError):
-        _bbs = -1.0
-    try:
-        _bbd = float(s.get("bear_bottom_dd", 0.65))
-    except (TypeError, ValueError):
-        _bbd = -1.0
-    if not (0 <= _bbs <= 60):
-        bad.append("strategy.bear_bottom_start_month=%s 非法：须为 0（关闭）或 0~60 的月数"
-                   % s.get("bear_bottom_start_month"))
-    if not (0 <= _bbd < 1):
-        bad.append("strategy.bear_bottom_dd=%s 非法：须为 0（关闭）或 0~1 之间的回撤比例"
-                   % s.get("bear_bottom_dd"))
-    if _bbs > 0 and not (0 < _bbd < 1):
-        bad.append("strategy.bear_bottom_dd=%s：start_month>0 时 dd 必须在 (0,1)，"
-                   "否则熊底禁空静默失效（要关闭请把两者都设 0）" % s.get("bear_bottom_dd"))
+        _chm = -1
+    if not (1 <= _chm <= 60):
+        bad.append("strategy.cycle_half_months=%s 非法：须为 1~60 的月数（现行 17）"
+                   % s.get("cycle_half_months"))
 
     # 波动率目标：0/负数 → 敞口恒为 0，策略静默永不开仓
     try:
@@ -3100,8 +3080,7 @@ def main():
     # 否则配置缺 regime_ma 时实盘无过滤、回测仍 SMA50 过滤，信号静默分叉。
     sig = M.regime_long(bars, E.sig_ema_cross(bars, fast, slow),
                         st.get("regime_ma", E.REGIME_MA))
-    sig = E.halving_blackout(bars, sig)
-    sig = E.bear_bottom_short_block(bars, sig)
+    # 周期相位门控在 E.backtest_hybrid / 实盘目标内部按「新开仓方向」执行
     bar_date = M.fdate(bars[-1]["t"])
     price = bars[-1]["close"]
     # 价格必须是个正数：下面 target_notional / price 会除零，NaN/Inf 会算出垃圾数量。
