@@ -31,6 +31,8 @@ SYNC_KEYS = [
     ("strategy", "atr_n"),
     ("strategy", "halving_long_blackout_start"),
     ("strategy", "halving_long_blackout_end"),
+    ("strategy", "bear_bottom_start_month"),
+    ("strategy", "bear_bottom_dd"),
     ("strategy", "long_stop"),
 ]
 # 本机实盘固定开启的开关（模板为安全默认 false，不照抄）

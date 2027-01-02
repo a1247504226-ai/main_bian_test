@@ -137,6 +137,9 @@ DEFAULT_CFG = {
         "symbol": "BTCUSDT", "vt": 0.07, "exposure_cap": 3.0, "atr_n": 7,
         # 减半后 17–30 月禁多（只禁多不反手，空头照做）；0/0 关闭
         "halving_long_blackout_start": 17, "halving_long_blackout_end": 30,
+        # 熊底不做空（第52轮）：减半后 30 月起且距峰回撤 ≥65% 认定熊底 →
+        # 空头信号清 0 并锁到下一轮顶部窗口（下一减半+17月）。与回测引擎同口径。
+        "bear_bottom_start_month": 30, "bear_bottom_dd": 0.65,
         # 多头载体：btc_strategy 读的是 strategy.long_leg（以前默认值错放在
         # binance 段里 → 配置缺字段时改了也没人认）。
         "long_leg": "fut",
@@ -540,6 +543,7 @@ def derive_position(bars, sig, cfg, tag, pending=False, next_bar=None, since=Non
     lev = float(cfg["binance"]["leverage"])
     sig = regime_long(bars, sig, st.get("regime_ma", E.REGIME_MA))   # 幂等：调用方已过滤也无妨
     sig = E.halving_blackout(bars, sig)                              # 减半周期禁多，与回测同口径
+    sig = E.bear_bottom_short_block(bars, sig)                       # 熊底禁空，与回测同口径
     res = E.backtest_hybrid(bars, sig, E.CAPITAL, L=lev,
                             exposure_cap=st["exposure_cap"], vt=st["vt"],
                             atr_n=st["atr_n"], warmup=st["warmup"],
@@ -875,6 +879,7 @@ def short_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     lev = float(cfg["binance"]["leverage"])
     sig = regime_long(bars, sig, cfg["strategy"].get("regime_ma", E.REGIME_MA))
     sig = E.halving_blackout(bars, sig)
+    sig = E.bear_bottom_short_block(bars, sig)
     line = 1.0 / lev
     if sig[-1] >= 0:
         return None
@@ -910,6 +915,7 @@ def long_risk(bars, sig, cfg, entry_px=None, entry_i=None, today_bar=None):
     lev = float(cfg["binance"]["leverage"])
     sig = regime_long(bars, sig, cfg["strategy"].get("regime_ma", E.REGIME_MA))
     sig = E.halving_blackout(bars, sig)
+    sig = E.bear_bottom_short_block(bars, sig)
     line = 1.0 / lev
     if sig[-1] <= 0:
         return None
@@ -1538,6 +1544,11 @@ def build_mail_html(res):
     rma = cfg["strategy"].get("regime_ma", E.REGIME_MA)
     regime_txt = ("SMA%d 只约束多头（收盘价在均线下方时不开多、空头照做）" % int(rma)
                   if rma else "无长期均线过滤")
+    # 熊底禁空状态（第52轮）：生效中就在邮件规则行里带一句，让「为什么不做空」看得见。
+    _bb = res.get("bear_bottom")
+    if _bb and _bb.get("active"):
+        regime_txt += ("；熊底已确认（%s 距峰回撤 %.0f%%）→ 禁空至 %s 恢复"
+                       % (_bb["trig"], _bb["dd"] * 100, _bb["until"]))
     # 均线周期从配置取，别硬编码 10/30 —— 改了 primary_set 后标题/卡片要跟着变
     _pset = cfg["strategy"].get("primary_set") or [10, 30]
     try:
@@ -2621,6 +2632,7 @@ def main():
         return 1
     sig = regime_long(bars, E.sig_ema_cross(bars, fast, slow), rma)
     sig = E.halving_blackout(bars, sig)
+    sig = E.bear_bottom_short_block(bars, sig)
     log("      参数：双均线 EMA %d/%d" % (fast, slow))
     if rma:
         log("      趋势过滤：SMA%d 只约束多头（收盘价在均线下方时不开多、空头照做）" % int(rma))
@@ -2657,6 +2669,32 @@ def main():
                 "→ 届时禁多、不抄底；可留意做空机会但必须等 EMA 死叉信号，不要提前反手。"
                 "持有多头会在进入窗口后的首次检测按信号平掉。"
                 % (_hm, _h0 - _hm, _h0, _h1))
+    # 熊底不做空（第52轮，与回测 E.bear_bottom_short_block 同口径）：状态与触发日进日志，
+    # 生效中在邮件规则行说明（见 regime_txt）；触发当天加一条橙色提醒（state 去重防刷屏）。
+    _bbs = float(cfg["strategy"].get("bear_bottom_start_month") or 0)
+    _bbd = float(cfg["strategy"].get("bear_bottom_dd") or 0)
+    if _bbs > 0 and 0 < _bbd < 1:
+        _bb = E.bear_bottom_info(bars)
+        if _bb["active"]:
+            log("      熊底不做空：已触发（%s，距峰回撤 %.1f%% ≥ %.0f%%）→ 空头锁定，%s 恢复做空"
+                % (_bb["trig"], _bb["dd"] * 100, _bbd * 100, _bb["until"]))
+            _bb_state = state.setdefault("bear_bottom_notice", {})
+            if _bb_state.get("trig") != _bb["trig"]:
+                # 只在真的会发邮件时才登记「已提醒」（--no-mail/--dump-html 演练不落盘，
+                # 否则正式运行会漏发这条一次性提醒）。
+                if not no_mail:
+                    _bb_state["trig"] = _bb["trig"]
+                    save_state(state)
+                warnings.append(
+                    "⚠ 熊底已确认（%s，距峰回撤 %.1f%% ≥ %.0f%%）→ 按「熊底不做空」规则："
+                    "空头信号清 0，<b>已持空头会在下次检测按信号平仓锁定利润</b>；"
+                    "整个牛市不再做空，%s（下一轮顶部窗口开启）才恢复。"
+                    % (_bb["trig"], _bb["dd"] * 100, _bbd * 100, _bb["until"]))
+        else:
+            log("      熊底不做空：未触发（减半后 %.1f 月、距峰回撤 %.1f%%，阈值 %d 月 / %.0f%%）"
+                % (E.halving_months_since(bars[-1]["t"]),
+                   (1.0 - bars[-1]["close"] / max(b["close"] for b in bars)) * 100,
+                   int(_bbs), _bbd * 100))
     log("")
 
     # ---- 4 年周期窗口切换提醒（第51轮，strategy.cycle_calendar 可关）：----
@@ -3067,6 +3105,11 @@ def main():
     # 标题刻意做短：QQ 邮箱等客户端标题栏很窄，长标题会被截成「...持有做」，
     # 关键信息（日期/信号/是否变仓）反而看不到。完整策略名和详情都在邮件正文里。
     # 需要自定义短标签可配 email.subject_tag（默认 BTC）。
+    # 熊底禁空状态在这里算好放进 res（build_mail_html 没有 bars 作用域）。
+    _bb_cfg_main = (float(cfg["strategy"].get("bear_bottom_start_month") or 0),
+                    float(cfg["strategy"].get("bear_bottom_dd") or 0))
+    res["bear_bottom"] = (E.bear_bottom_info(bars)
+                          if (_bb_cfg_main[0] > 0 and 0 < _bb_cfg_main[1] < 1) else None)
     tag = cfg["email"].get("subject_tag") or "BTC"
     _d = res["bar_date"]
     _short_date = _d[5:] if len(_d) >= 10 else _d      # 2026-11-22 -> 11-22

@@ -45,6 +45,8 @@
     "atr_n": 7,
     "halving_long_blackout_start": 17,
     "halving_long_blackout_end": 30,
+    "bear_bottom_start_month": 30,
+    "bear_bottom_dd": 0.65,
     "short_stop": 0.05,
     "long_stop": 0.2,
     "regime_ma": 50,

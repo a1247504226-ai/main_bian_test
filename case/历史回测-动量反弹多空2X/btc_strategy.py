@@ -89,6 +89,18 @@ HALVING_DATES_UTC = (
     1713571200000,   # 2024-04-20 00:00 UTC
 )
 HALVING_EXTRAPOLATE_DAYS = 1421
+# 熊底不做空（第52轮落地，周期规则的另一半，与「牛顶禁多」对称）：
+# 减半后第 BEAR_BOTTOM_START 个月起，收盘价距历史最高收盘回撤 ≥ BEAR_BOTTOM_DD
+# 视为熊底确认 → 空头信号清 0（已持空头按信号平仓），并锁到下一轮周期的顶部窗口
+# 开启（下一减半 + 17 个月）才恢复做空 —— 整个牛市不再做空。
+# 历史 3 次触发（熊底 29.2 / 30.3 / 31.5 月、距峰回撤 84% / 78% / 68%）：
+#   2019-01-09 / 2022-11-11 / 2026-12-05，全部落在真实底部 ±1 个月内。
+# dd=65%：必须低于历史最浅底（2026 的 67.6%）才能全部接住；m=30 与禁多窗口终点对齐。
+# 参数平台宽（m 29–31 × dd 55–75% 全部优于基线、OOS 2023+ 一致改善 49~54%）；
+# ⚠ 收益集中在 3 次周期事件，块自助 P=59% 不达日频 95% 门槛 —— 这是用户拍板的
+#   结构性周期规则（「熊底不做空，牛顶不做多」），不是统计调参，引用时要带上这个口径。
+BEAR_BOTTOM_START = 30       # 减半后第几个月开始检查熊底；0 = 关闭
+BEAR_BOTTOM_DD = 0.65        # 距历史最高收盘的回撤阈值；0 = 关闭
 SHORT_STOP = 0.05           # 空头固定止损（None = 关闭；现行 0.05 = 逆行 5% 平仓）
                             # ⚠ 内置默认必须跟现行口径：配置读取失败/解析异常时
                             #   _apply_monitor_config 会 return，用这里的默认值继续跑，
@@ -171,6 +183,7 @@ def _apply_monitor_config():
     global VT, EXPOSURE_CAP, WARMUP, REGIME_MA, LEVERAGE, CAPITAL
     global PRIMARY_SET, ATR_N, CFG_SOURCE, SHORT_STOP, LONG_STOP, LONG_ON_FUT
     global MARGIN_TYPE, MARGIN_CN, HALVING_BLACKOUT_START, HALVING_BLACKOUT_END
+    global BEAR_BOTTOM_START, BEAR_BOTTOM_DD
     if not os.path.exists(CFG_PATH):
         return
     try:
@@ -205,6 +218,10 @@ def _apply_monitor_config():
     _h1 = int(_f(s, "halving_long_blackout_end", HALVING_BLACKOUT_END))
     if (_h0 == 0 and _h1 == 0) or (0 <= _h0 < _h1 <= 60):
         HALVING_BLACKOUT_START, HALVING_BLACKOUT_END = _h0, _h1
+    _bbs = int(_f(s, "bear_bottom_start_month", BEAR_BOTTOM_START))
+    _bbd = _f(s, "bear_bottom_dd", BEAR_BOTTOM_DD)
+    if 0 <= _bbs <= 60 and 0 <= _bbd < 1:
+        BEAR_BOTTOM_START, BEAR_BOTTOM_DD = _bbs, _bbd
     # 下面三个当分母用过，必须挡住 0 和负数，否则会除零或算出负的名义仓位
     _cap = _f(s, "base_capital_usdt", CAPITAL)
     CAPITAL = _cap if _cap > 0 else CAPITAL
@@ -548,6 +565,83 @@ def halving_blackout(bars, sig, start_m=None, end_m=None):
         if sig[i] > 0 and s0 <= halving_months_since(b["t"]) < s1:
             out[i] = 0
     return out
+
+
+def bear_bottom_short_block(bars, sig, m0=None, dd_thr=None):
+    """熊底不做空：减半后第 BEAR_BOTTOM_START 个月起，收盘价距历史最高收盘
+    回撤 ≥ BEAR_BOTTOM_DD 时认定熊底确认，空头信号清 0（已持空头会按信号翻转平仓），
+    并锁定到下一轮周期的顶部窗口开启（下一减半 + 17 个月）才恢复做空。
+
+    与 halving_blackout 同为结构性周期过滤（牛顶禁多 / 熊底禁空），引擎、独立审计、
+    实盘三处同口径。无前视：峰值与触发只用当日及之前的收盘价。
+    BEAR_BOTTOM_START 或 BEAR_BOTTOM_DD 任一为 0 时整体关闭。
+    如果某一轮熊市回撤浅于阈值（未触发），则不干预 —— 退回 EMA 信号自身裁决，
+    属保守设计（只在确认的深熊底才禁空）。
+    """
+    s0 = BEAR_BOTTOM_START if m0 is None else int(m0)
+    dt = BEAR_BOTTOM_DD if dd_thr is None else float(dd_thr)
+    if not s0 or not dt or s0 <= 0 or not (0 < dt < 1):
+        return list(sig)
+    out = list(sig)
+    ath = 0.0
+    block_until = -1
+    step = HALVING_EXTRAPOLATE_DAYS * DAY_MS
+    month = 30.44 * DAY_MS
+    top_m = HALVING_BLACKOUT_START if HALVING_BLACKOUT_START else 17
+    for i, b in enumerate(bars):
+        ath = max(ath, b["close"])
+        if block_until > 0 and b["t"] >= block_until:
+            block_until = -1
+        if (block_until < 0 and ath > 0
+                and halving_months_since(b["t"]) >= s0
+                and 1.0 - b["close"] / ath >= dt):
+            # 锁到下一轮减半 + 顶部窗口起点：用「触发当时」的最近减半日外推，
+            # 不能每根重算（否则 h 跨入下一轮后 block_until 被无限顺延，永不解锁）。
+            dates = list(HALVING_DATES_UTC)
+            while b["t"] >= dates[-1] + step:
+                dates.append(dates[-1] + step)
+            h = max(x for x in dates if x <= b["t"])
+            block_until = h + step + top_m * month
+        if block_until > b["t"] and out[i] < 0:
+            out[i] = 0
+    return out
+
+
+def bear_bottom_info(bars, m0=None, dd_thr=None):
+    """当前熊底禁空状态（供监控/邮件展示）：返回 dict(active, trig, until, dd)。
+    未启用或未触发时 active=False。与 bear_bottom_short_block 同一状态机。"""
+    s0 = BEAR_BOTTOM_START if m0 is None else int(m0)
+    dt = BEAR_BOTTOM_DD if dd_thr is None else float(dd_thr)
+    info = {"active": False, "trig": None, "until": None, "dd": 0.0}
+    if not s0 or not dt or s0 <= 0 or not (0 < dt < 1):
+        return info
+    ath = 0.0
+    block_until = -1
+    trig_i = -1
+    step = HALVING_EXTRAPOLATE_DAYS * DAY_MS
+    month = 30.44 * DAY_MS
+    top_m = HALVING_BLACKOUT_START if HALVING_BLACKOUT_START else 17
+    for i, b in enumerate(bars):
+        ath = max(ath, b["close"])
+        if block_until > 0 and b["t"] >= block_until:
+            block_until = -1
+            trig_i = -1
+        if (block_until < 0 and ath > 0
+                and halving_months_since(b["t"]) >= s0
+                and 1.0 - b["close"] / ath >= dt):
+            dates = list(HALVING_DATES_UTC)
+            while b["t"] >= dates[-1] + step:
+                dates.append(dates[-1] + step)
+            h = max(x for x in dates if x <= b["t"])
+            block_until = h + step + top_m * month
+            trig_i = i
+            info["dd"] = 1.0 - b["close"] / ath
+    if block_until > bars[-1]["t"] and trig_i >= 0:
+        info["active"] = True
+        info["trig"] = fdate(bars[trig_i]["t"])
+        info["until"] = fdate(block_until)
+        info["dd"] = 1.0 - bars[-1]["close"] / ath
+    return info
 
 
 
@@ -1150,6 +1244,9 @@ def main():
                ["减半禁多窗口", ("减半后 %d–%d 月禁多（只禁多不反手）"
                              % (HALVING_BLACKOUT_START, HALVING_BLACKOUT_END))
                 if (HALVING_BLACKOUT_START and HALVING_BLACKOUT_END) else "关闭"],
+               ["熊底禁空", ("减半后 %d 月起且距峰回撤 ≥ %.0f%% 触发，锁到下一轮顶部窗口"
+                          % (BEAR_BOTTOM_START, BEAR_BOTTOM_DD * 100))
+                if (BEAR_BOTTOM_START and BEAR_BOTTOM_DD) else "关闭"],
                ["波动率目标", "%.2f" % VT], ["敞口上限", "%.2f" % EXPOSURE_CAP],
                ["ATR窗口", ATR_N],
                ["空头止损", ("价格逆行 %.0f%% 市价买回，下一根立即重进"
@@ -1167,6 +1264,7 @@ def main():
     sig_raw = sig_ema_cross(bars, PRIMARY_SET[0], PRIMARY_SET[1])
     sig = regime_long(bars, sig_raw, REGIME_MA)
     sig = halving_blackout(bars, sig)
+    sig = bear_bottom_short_block(bars, sig)
     r = backtest_hybrid(bars, sig, capital=CAPITAL, L=LEVERAGE)
     ts = trade_stats(r["trades"])
     st = r["stats"]
@@ -1445,8 +1543,9 @@ def main():
     log("【第 6 步】参数样本外检验（walk-forward，只用过去 5 年选参）")
     rets = {}
     for k in PARAM_SETS:
-        # 必须与现行策略同口径（含减半禁多），否则样本外检验评估的是另一套策略。
-        sg = halving_blackout(bars, regime_long(bars, sig_ema_cross(bars, k[0], k[1]), REGIME_MA))
+        # 必须与现行策略同口径（含减半禁多 + 熊底禁空），否则样本外检验评估的是另一套策略。
+        sg = bear_bottom_short_block(
+            bars, halving_blackout(bars, regime_long(bars, sig_ema_cross(bars, k[0], k[1]), REGIME_MA)))
         rets[k] = daily_returns(backtest_hybrid(bars, sg, capital=CAPITAL, L=LEVERAGE)["equity"])
     ymap = yearly_map(bars)
     wf_eq, picks = walk_forward_equity(rets, PARAM_SETS, ymap, WARMUP, n, 5)
@@ -1693,6 +1792,9 @@ def main():
         % (REGIME_MA,
            ("；减半后 %d–%d 月禁多（空头照做）" % (HALVING_BLACKOUT_START, HALVING_BLACKOUT_END))
            if (HALVING_BLACKOUT_START and HALVING_BLACKOUT_END) else ""))
+    log("       周期对称规则：减半后 %d 月起且距峰回撤 ≥ %.0f%% 认定熊底 → 禁空锁到下一轮顶部窗口%s"
+        % (BEAR_BOTTOM_START, BEAR_BOTTOM_DD * 100,
+           "" if (BEAR_BOTTOM_START and BEAR_BOTTOM_DD) else "（关闭）"))
     log("   3) 载体：%s" % ("双腿均走合约 %g× %s（付资金费）" % (LEVERAGE, MARGIN_CN)
                             if LONG_ON_FUT else
                             "多头走现货（省资金费）、空头走合约 %g× %s" % (LEVERAGE, MARGIN_CN)))
