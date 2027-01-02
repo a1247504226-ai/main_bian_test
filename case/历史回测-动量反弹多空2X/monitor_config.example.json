@@ -39,7 +39,7 @@
   "strategy": {
     "_说明": "与 btc_strategy.py 回测口径保持一致。base_capital_usdt 是邮件里所有成本/盈亏的计算基准（滚仓起点）。primary_set 是唯一的一组均线参数。regime_ma 是长期均线过滤：只约束多头，收盘价在 SMA(regime_ma) 下方时不开多、空头照做；设 0 关闭。participate_from_next_trade=true 表示当前这笔你没有参与、不计入账户，等下一次仓位变化时再按本金开始计算。 short_stop 是空头固定止损：0.05 = 空头逆行 5% 就市价平仓（默认 0.05，填 0 关闭）。long_stop 是多头价格逆行止损：0.20 = 逆行 20% 由 Algo SELL closePosition 条件单实时平仓，并锁仓到下次信号翻转（0 关闭）。 long_leg 决定多头载体：'spot' = 现货（不付资金费，敞口最多 1.0）；'fut' = 合约（付资金费，敞口可 >1，有爆仓线）。敞口上限 exposure_cap > 1 时必须是 'fut'。 vt 是仓位总旋钮：名义 = 权益 × min(exposure_cap, vt/当日波动率)。vt 越大仓位越重。",
     "symbol": "BTCUSDT",
-    "vt": 0.07,
+    "vt": 0.092,
     "exposure_cap": 3.0,
     "long_leg": "fut",
     "atr_n": 7,
