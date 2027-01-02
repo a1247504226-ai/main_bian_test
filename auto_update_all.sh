@@ -36,6 +36,16 @@ fi
 
 echo "===== 开始检查更新（一次拉取，四个白名单）====="
 
+# 停用模式（bot-pause.sh now 写的标记）：只同步代码，不重启任何服务。
+# 这样停用期间代码仍保持最新，但不会因为「发现代码变化 -> 重启 tradebot」把实盘又拉起来。
+PAUSE_FLAG="$BASE/.bot_pause_active"
+if [ -f "$PAUSE_FLAG" ]; then
+    PAUSE_MODE=1
+    echo "[bot-pause] 检测到停用标记 $PAUSE_FLAG：本次只同步代码，不重启服务"
+else
+    PAUSE_MODE=0
+fi
+
 # ---------- 1. 一次 clone 到临时目录 ----------
 TMP="$(mktemp -d)"
 chmod 777 "$TMP"
@@ -142,6 +152,10 @@ for PAIR in "bot_ch1:case/telegram下单3X" "bot_ch2:case/telegram2下单3X"; do
     log "代码文件已替换（.env.bot / config.yaml / session / state 均未动）"
 
     # 重启 + 健康检查
+    if [ "${PAUSE_MODE:-0}" = "1" ]; then
+        log "停用模式：代码已更新，不重启 $SERVICE（bot-pause 停用中）"
+        continue
+    fi
     if ! systemctl is-active --quiet "$SERVICE"; then
         log "服务当前未运行，代码已更新，不自动启动（避免意外开仓）"
         continue
